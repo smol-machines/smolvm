@@ -183,6 +183,7 @@ pub fn create_tcp_channel() -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acceptor::tests::free_port;
     use std::io::Read;
     use std::net::{Ipv4Addr, TcpListener};
     use std::thread;
@@ -200,14 +201,6 @@ mod tests {
         )
         .unwrap();
         (listeners, port, receiver)
-    }
-
-    fn free_port() -> u16 {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
     }
 
     fn accepted_guest_port(port: u16, receiver: &mpsc::Receiver<AcceptedTcpConnection>) -> u16 {

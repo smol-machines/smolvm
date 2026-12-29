@@ -226,9 +226,27 @@ impl UdsListener {
     /// The caller is responsible for removing any stale socket file first
     /// (matching `UnixListener::bind` semantics, which also fail on EADDRINUSE).
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::bind_socket(Socket::new(Domain::UNIX, Type::STREAM, None)?, path)
+    }
+
+    /// [`Self::bind`] with a socket file that never has more access than
+    /// `mode`. The file takes the mode of the unbound socket, so the umask,
+    /// which would also apply to what other threads create meanwhile, is left
+    /// alone.
+    #[cfg(target_os = "linux")]
+    pub fn bind_with_mode(path: impl AsRef<Path>, mode: u32) -> io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+        let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        // SAFETY: fchmod on a descriptor this function owns.
+        if unsafe { libc::fchmod(sock.as_raw_fd(), mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Self::bind_socket(sock, path)
+    }
+
+    fn bind_socket(sock: Socket, path: impl AsRef<Path>) -> io::Result<Self> {
         let address = krun_socket::SocketPath::new(path)?;
         let addr = SockAddr::unix(address.path())?;
-        let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         sock.bind(&addr)?;
         sock.listen(128)?;
         Ok(Self { inner: sock })

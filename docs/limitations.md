@@ -5,6 +5,7 @@
 * macOS: binary must be signed with Hypervisor.framework entitlements (`com.apple.security.hypervisor`). The shipped release is; a re-signed or freshly built binary silently loses it and every VM start then fails with `krun_start_enter returned: -22 (EINVAL)`. Re-sign it (ad-hoc is fine): `codesign --force --sign - --entitlements hv.entitlements <smolvm-bin>` where `hv.entitlements` is a plist containing `<key>com.apple.security.hypervisor</key><true/>`.
 * GPU acceleration: what each host needs is in [GPU Acceleration, host requirements](gpu.md#host-requirements).
 * Windows: `--net` works the same as on other platforms (virtio-net with inbound port-forwarding; TSI for outbound-only VMs), as do `machine exec` / interactive sessions. Checkpoints and pause/resume are supported. A branch must use `--freeze-source` because continuing its source is not implemented. Checkpoint capture rejects active virtiofs DAX mappings. Vulkan `--gpu` is unavailable, and `--cuda` works. Pack *create* needs `storage-template.ext4` / `overlay-template.ext4` next to `smolvm.exe` (Windows has no host `mkfs.ext4`). A pack whose image holds a file name Windows cannot store as written (a `:` as in Debian's `/var/lib/dpkg/info/<package>:amd64.list`, another reserved character or device name, or two names that differ only in case) has its layers unpacked inside each new machine instead of once on the host, so the first start of each machine from it takes longer.
+* Published ports listen on the host's loopback. To reach one from another computer, name the host address in the mapping: `-p 192.168.1.10:8080:80`, or `0.0.0.0:8080:80` for every interface (in a Smolfile, `ports = ["192.168.1.10:8080:80"]`). `SMOLVM_PUBLISH_ADDR` is for fleet nodes, not for this: it moves every published port, and it also puts the host in fleet mode, where machines cannot reach private addresses (the LAN, the host's own addresses) and `allow_private` does not re-open them.
 
 ## Host mounts
 
@@ -42,7 +43,13 @@ buffered virtiofs path.
   the guest's connection is reset and the machine log names the limit.
   Virtio-net also caps a machine at 65,536 open TCP connections
   (`SMOLVM_TCP_RELAY_CAPACITY`, 1 to 1,048,576 on the host process); a connect
-  past it is refused and the machine log says so. Outbound connections leave
+  past it is refused and the machine log says so. Behind an egress interceptor
+  or decider, 256 of a machine's connections wait for its answer at a time and
+  the rest wait their turn. It caps a machine at 4,096
+  open UDP flows (one per guest source port and destination; a flow closes
+  60 s after its last datagram), because each holds a host UDP port that no
+  other socket on the host can use meanwhile; a datagram that would open one
+  more is dropped and the machine log says so. Outbound connections leave
   from the host's own local ports, which every machine on the host shares: a
   closed connection keeps its port for the TCP TIME-WAIT (60 s on Linux, 30 s
   on macOS, whose range is 16,384 ports), so a guest that opens and closes

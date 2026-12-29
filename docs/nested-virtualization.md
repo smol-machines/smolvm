@@ -14,6 +14,16 @@ otherwise the machine fails to start. Over the API, `nestedVirt` is refused
 unless the server was started with `serve start --allow-nested-virt`. A
 Smolfile cannot turn it on.
 
+Nor can a checkpoint. One captured from a `--nested` machine resumes with the
+extensions, so restoring it needs `--nested` again, and is refused without it:
+
+```sh
+smolvm machine create --name agent2 --from agent.checkpoint --nested
+```
+
+Over the API the restore is held to `--allow-nested-virt`, as any other nested
+machine is.
+
 ## Guest memory on a Mac
 
 On a Mac, back a nested guest's memory with 2 MiB pages. With ordinary 4 KiB

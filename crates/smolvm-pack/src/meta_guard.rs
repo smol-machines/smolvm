@@ -10,6 +10,11 @@
 //! through and fails the read at the header of any such member larger than
 //! [`MAX_META_MEMBER_BYTES`], before the crate allocates for it.
 //!
+//! This is the early refusal, not the bound: the crate holds the same members
+//! to the same size where it reads them (`EntryFields::read_all` in
+//! `vendor/tar`), which also covers an archive built so that this reader and
+//! the crate disagree on where a header is.
+//!
 //! To find each header it must know how long every member's data is, so it also
 //! reads a PAX `size` record (which overrides the next entry's length) and steps
 //! over GNU sparse extension headers, as the crate does.
@@ -36,7 +41,7 @@ enum State {
 }
 
 /// Wraps a tar stream; see the module docs.
-pub(crate) struct MetaMemberGuard<R> {
+pub struct MetaMemberGuard<R> {
     inner: R,
     state: State,
     block: [u8; BLOCK],
@@ -248,7 +253,7 @@ impl<R: Read + io::Seek> io::Seek for MetaMemberGuard<R> {
 
 /// A tar archive over `reader` whose metadata members are held to
 /// [`MAX_META_MEMBER_BYTES`] before the `tar` crate reads them.
-pub(crate) fn guarded_archive<R: Read>(reader: R) -> tar::Archive<MetaMemberGuard<R>> {
+pub fn guarded_archive<R: Read>(reader: R) -> tar::Archive<MetaMemberGuard<R>> {
     tar::Archive::new(MetaMemberGuard::new(reader))
 }
 
@@ -352,6 +357,36 @@ mod tests {
         header.set_cksum();
         let mut bytes = header.as_bytes().to_vec();
         bytes.extend_from_slice(&[b'a'; 4096]);
+        let err = entries(&bytes).unwrap_err();
+        assert!(err.to_string().contains("over the"), "{err}");
+    }
+
+    /// The limit does not rest on this reader and the crate agreeing where
+    /// the headers are. Of two PAX `size` records the crate takes the first
+    /// and this reader the last, so the long-name header below sits where this
+    /// reader sees the data of `empty`; the crate's own limit refuses it.
+    #[test]
+    fn an_oversized_long_name_passed_off_as_data_is_refused() {
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("size", b"0".as_slice()), ("size", b"1024".as_slice())])
+            .unwrap();
+        let mut bytes = builder.into_inner().unwrap();
+        bytes.truncate(bytes.len() - 1024);
+        let mut empty = tar::Header::new_ustar();
+        empty.set_size(0);
+        empty.set_mode(0o644);
+        empty.set_path("empty").unwrap();
+        empty.set_cksum();
+        bytes.extend_from_slice(empty.as_bytes());
+        let mut long_name = tar::Header::new_gnu();
+        long_name.set_entry_type(tar::EntryType::GNULongName);
+        long_name.set_size(MAX_META_MEMBER_BYTES + 1);
+        long_name.set_path("././@LongLink").unwrap();
+        long_name.set_cksum();
+        bytes.extend_from_slice(long_name.as_bytes());
+        // A name of NUL bytes: blocks this reader passes as archive padding.
+        bytes.extend_from_slice(&[0u8; 4096]);
         let err = entries(&bytes).unwrap_err();
         assert!(err.to_string().contains("over the"), "{err}");
     }

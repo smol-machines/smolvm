@@ -288,7 +288,7 @@ fn discard(store: &Path, name: &std::ffi::OsStr) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     }
-    if let Err(error) = std::fs::remove_dir_all(&target) {
+    if let Err(error) = crate::util::remove_dir_all_flat(&target) {
         // The next run empties the trash.
         tracing::warn!(path = %target.display(), %error, "could not delete a forgotten checkpoint");
     }
@@ -575,17 +575,19 @@ fn scan(store: &Path, keep: &Keep) -> io::Result<(Vec<Entry>, Vec<String>)> {
 fn sweep_leftovers(store: &Path) {
     if let Ok(listing) = std::fs::read_dir(store.join(TRASH)) {
         for item in listing.flatten() {
-            let _ = std::fs::remove_dir_all(item.path());
+            let _ = crate::util::remove_dir_all_flat(&item.path());
         }
     }
     let now = SystemTime::now();
     if let Ok(listing) = std::fs::read_dir(store.join("staging")) {
         for item in listing.flatten() {
-            let stale = item.file_name().to_string_lossy().starts_with(".import-")
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            let stale = (name.starts_with(".import-") || name.starts_with(".index-"))
                 && modified(&item.path())
                     .is_some_and(|at| now.duration_since(at).unwrap_or_default() >= STALE_STAGING);
             if stale {
-                let _ = std::fs::remove_dir_all(item.path());
+                let _ = crate::util::remove_dir_all_flat(&item.path());
             }
         }
     }

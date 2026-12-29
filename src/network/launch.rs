@@ -178,14 +178,10 @@ pub fn plan_launch_network_with(
             outbound: false,
         };
     }
-    // Ports and the host service are inbound paths; everything else here is a
-    // request for egress, possibly narrowed by its own allow-list.
-    let outbound = resources.network
-        || has_cidr_policy
-        || has_dns_filter
-        || has_fabric
-        || has_guest_subnet
-        || has_credentials;
+    // The subnet chooses link addressing. Creation already sets network for
+    // an explicit subnet, but that address survives a later egress block.
+    let outbound =
+        resources.network || has_cidr_policy || has_dns_filter || has_fabric || has_credentials;
 
     // Published ports need the inbound path, which only virtio-net provides.
     // When the caller didn't pick a backend explicitly, default to virtio-net
@@ -600,8 +596,12 @@ mod tests {
     #[test]
     fn guest_subnet_implies_virtio_net() {
         let mut resources = resources();
+        resources.network = false;
         resources.guest_subnet = Some("10.200.0.0/30".into());
         let plan = plan_launch_network(&resources, None, 0);
+        assert!(!plan.outbound);
+        resources.network = true;
+        assert!(plan_launch_network(&resources, None, 0).outbound);
         assert_eq!(plan.backend, EffectiveNetworkBackend::VirtioNet);
         assert!(validate_requested_network_backend(&resources, None, 0).is_ok());
 

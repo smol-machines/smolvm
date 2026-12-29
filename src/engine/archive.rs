@@ -85,8 +85,15 @@ async fn end_session(mut session: FilesSession) {
     .await
     {
         Ok(Ok(AgentResponse::Ok { .. })) => {}
-        reply => tracing::warn!(
-            ?reply,
+        // Its error or its variant name: `{:?}` would print every byte of a
+        // reply the guest chose.
+        Ok(Ok(reply)) => tracing::warn!(
+            reply = %super::runtime::error_text(&reply)
+                .unwrap_or_else(|| reply.log_summary().to_string()),
+            "could not release the container inspection namespace"
+        ),
+        failed => tracing::warn!(
+            ?failed,
             "could not release the container inspection namespace"
         ),
     }
@@ -262,7 +269,7 @@ async fn open_files_machine(engine: &Arc<Engine>, c: &Arc<Container>) -> ApiResu
             image_lease: None,
         };
         (machine.socket, machine.image_lease) =
-            super::containers::guest_machine(engine, &record, &host).await?;
+            super::containers::guest_machine(engine, c, &host).await?;
         return Ok(machine);
     }
     // A machine still shutting down after its command exited must be down
@@ -490,7 +497,8 @@ pub(crate) async fn get_archive(
                 }
                 Ok(other) => (
                     Err(std::io::Error::other(format!(
-                        "unexpected archive response: {other:?}"
+                        "unexpected archive response: {}",
+                        other.log_summary()
                     ))),
                     true,
                 ),
@@ -781,7 +789,8 @@ async fn upload(socket: &std::path::Path, path: &str, source: &std::path::Path) 
         AgentResponse::Ok { .. } => Ok(()),
         other => Err(ApiError::internal(format!(
             "upload archive: {}",
-            super::runtime::error_text(&other).unwrap_or_else(|| format!("{other:?}"))
+            super::runtime::error_text(&other)
+                .unwrap_or_else(|| format!("unexpected response: {}", other.log_summary()))
         ))),
     };
     writer
@@ -833,7 +842,6 @@ pub(crate) async fn container_diff(
     c: &Arc<Container>,
     out: &std::path::Path,
 ) -> ApiResult<()> {
-    use tokio::io::AsyncWriteExt as _;
     let machine = files_machine(engine, c).await?;
     let overlay_id = super::containers::overlay_id(&c.record());
     let (mut reader, mut writer) = super::runtime::connect(&machine.socket)
@@ -843,9 +851,26 @@ pub(crate) async fn container_diff(
         .send(&AgentRequest::ContainerDiff { overlay_id })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    // A layer over the image limit could not be stored as an image anyway.
+    let limit = crate::data::image_source::max_archive_bytes();
+    receive_diff(&mut reader, out, limit).await?;
+    machine.finish().await;
+    Ok(())
+}
+
+/// Receive the layer a guest streams for `ContainerDiff` into `out`. The guest
+/// decides how much it sends and when it says `done`, so the chunk that takes
+/// the layer over `limit` is refused before it is written.
+async fn receive_diff(
+    reader: &mut super::runtime::AgentReader,
+    out: &std::path::Path,
+    limit: u64,
+) -> ApiResult<()> {
+    use tokio::io::AsyncWriteExt as _;
     let mut file = tokio::fs::File::create(out)
         .await
         .map_err(|e| ApiError::internal(format!("write the layer: {e}")))?;
+    let mut total = 0u64;
     loop {
         match reader
             .recv()
@@ -853,6 +878,15 @@ pub(crate) async fn container_diff(
             .map_err(|e| ApiError::internal(e.to_string()))?
         {
             AgentResponse::DataChunk { data, done } => {
+                total = total
+                    .checked_add(data.len() as u64)
+                    .filter(|total| *total <= limit)
+                    .ok_or_else(|| {
+                        ApiError::internal(format!(
+                            "the container's changes are over the {limit}-byte image limit \
+                             (SMOLVM_MAX_IMAGE_BYTES)"
+                        ))
+                    })?;
                 file.write_all(&data)
                     .await
                     .map_err(|e| ApiError::internal(format!("write the layer: {e}")))?;
@@ -865,13 +899,16 @@ pub(crate) async fn container_diff(
                     "read the container's changes: {message}"
                 )))
             }
-            _ => {}
+            _ => {
+                return Err(ApiError::internal(
+                    "read the container's changes: unexpected reply from the machine",
+                ))
+            }
         }
     }
     file.flush()
         .await
         .map_err(|e| ApiError::internal(format!("write the layer: {e}")))?;
-    machine.finish().await;
     Ok(())
 }
 
@@ -1265,5 +1302,47 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A guest agent that answers `ContainerDiff` with `chunk` over and over,
+    /// saying `done` with the `last` one if there is to be a last one.
+    fn diff_guest(socket: &std::path::Path, chunk: &'static [u8], last: Option<usize>) {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for sent in 1.. {
+                let done = last == Some(sent);
+                let reply = smolvm_protocol::Envelope::new(AgentResponse::DataChunk {
+                    data: chunk.to_vec(),
+                    done,
+                });
+                let frame = smolvm_protocol::encode_message(&reply).unwrap();
+                if stream.write_all(&frame).await.is_err() || done {
+                    break;
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_container_diff_over_the_limit_is_refused_while_receiving() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("diff.tar");
+
+        let socket = temp.path().join("honest.sock");
+        diff_guest(&socket, b"12345", Some(2));
+        let (mut reader, _writer) = crate::engine::runtime::connect(&socket).await.unwrap();
+        receive_diff(&mut reader, &path, 10).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"1234512345");
+
+        // A guest that never says `done` is stopped at the limit, not when
+        // the disk is full.
+        let socket = temp.path().join("endless.sock");
+        diff_guest(&socket, b"12345", None);
+        let (mut reader, _writer) = crate::engine::runtime::connect(&socket).await.unwrap();
+        let error = receive_diff(&mut reader, &path, 9).await.unwrap_err();
+        assert!(error.message.contains("image limit"), "{}", error.message);
+        assert!(std::fs::metadata(&path).unwrap().len() <= 9);
     }
 }

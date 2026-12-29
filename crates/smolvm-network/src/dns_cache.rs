@@ -302,7 +302,10 @@ fn cache_lifetime(answer: &[u8]) -> Option<(Duration, Vec<usize>)> {
 
 /// Remove the EDNS COOKIE option (RFC 7873) from a guest query. Cookies are per hop: a query sent upstream on
 /// behalf of several guests, or answered from the cache, must not bring one guest's cookie back to another, which a
-/// resolver checking cookies (c-ares, so curl) drops. A packet it cannot read is left as it is.
+/// resolver checking cookies (c-ares, so curl) drops. A packet it cannot read is left as it is, and so is one whose
+/// question name is compressed: the egress policy read that name through its pointer, which may lead into the
+/// options, and removing bytes there would put another name under it. Such a query is never shared or cached
+/// ([`Query::parse`]), so its cookie only comes back to the guest that sent it.
 pub fn strip_cookie(packet: &mut Vec<u8>) {
     let Some((start, end)) = opt_rdata(packet) else {
         return;
@@ -330,7 +333,8 @@ pub fn strip_cookie(packet: &mut Vec<u8>) {
     packet.splice(start..end, kept);
 }
 
-/// Where the OPT record's options are in `packet`, if it has one.
+/// Where the OPT record's options are in `packet`, if it has one and its question names are written out in full (so
+/// that none of them can depend on bytes at or after the options).
 fn opt_rdata(packet: &[u8]) -> Option<(usize, usize)> {
     if packet.len() < HEADER_LEN {
         return None;
@@ -338,7 +342,7 @@ fn opt_rdata(packet: &[u8]) -> Option<(usize, usize)> {
     let (qd, an, ns, ar) = counts(packet);
     let mut offset = HEADER_LEN;
     for _ in 0..qd {
-        offset = skip_name(packet, offset)?.checked_add(4)?;
+        offset = skip_uncompressed_name(packet, offset)?.checked_add(4)?;
     }
     for index in 0..u32::from(an) + u32::from(ns) + u32::from(ar) {
         let (rtype, _, end) = parse_rr(packet, offset)?;
@@ -526,6 +530,25 @@ pub(crate) mod tests {
             strip_cookie(&mut untouched);
             assert_eq!(untouched, before);
         }
+    }
+
+    #[test]
+    fn a_question_that_points_into_the_options_keeps_its_name() {
+        // The question is a pointer to the COOKIE option's data, which spells `a.example`; the next option's data
+        // spells `b.example` and would move under the pointer if the cookie were removed.
+        let options = [
+            [&[0, 10, 0, 11][..], &name("a.example")].concat(),
+            [&[0xfd, 0xe9, 0, 11][..], &name("b.example")].concat(),
+        ]
+        .concat();
+        let mut q = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0xc0, 33, 0, 1, 0, 1];
+        q.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, options.len() as u8]);
+        q.extend_from_slice(&options);
+        assert_eq!(crate::dns::question_name(&q).as_deref(), Some("a.example"));
+        assert!(Query::parse(&q, UP).is_none(), "never cached or shared");
+        let before = q.clone();
+        strip_cookie(&mut q);
+        assert_eq!(q, before);
     }
 
     #[test]

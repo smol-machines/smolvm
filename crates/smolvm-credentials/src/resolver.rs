@@ -22,7 +22,9 @@ pub struct CredentialRequest {
     pub host: String,
     pub port: u16,
     pub method: String,
-    /// Request path and query.
+    /// Request path and query, as sent to the host: dot segments (`..`, also
+    /// spelled `%2e%2e`) are already resolved and `\` already reads as `/`,
+    /// whatever the guest wrote.
     pub path: String,
 }
 

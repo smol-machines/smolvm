@@ -334,7 +334,7 @@ impl PoolAdmissionState {
         // only after every resident slot has completed once in this window.
         let completion_rate =
             (active > 0 && completed >= u64::from(active) && elapsed.as_secs_f64() > 0.0)
-                .then(|| completed as f64 / elapsed.as_secs_f64());
+                .then_some(completed as f64 / elapsed.as_secs_f64());
         let score = Score {
             gpu_utilization_percent: mean_gpu,
             completion_rate,

@@ -52,6 +52,11 @@ pub const DEVICE_PROFILE_MOUNT_OWNERSHIP: &str = "smolvm-basic-mount-ownership-v
 pub const DEVICE_PROFILE_PACKED_MOUNT_OWNERSHIP: &str = "smolvm-packed-layers-mount-ownership-v1";
 /// Ownership-aware mounts alongside a carried image archive device.
 pub const DEVICE_PROFILE_ARCHIVE_MOUNT_OWNERSHIP: &str = "smolvm-image-archive-mount-ownership-v1";
+/// A guest with buckets or account filesystems mounted, whatever its image
+/// layers and mount ownership: a reader of this profile knows all of the above.
+/// Older ones refuse it instead of forgetting the mounts, which would leave the
+/// restored machine starting without them later.
+pub const DEVICE_PROFILE_REMOTE_VOLUMES: &str = "smolvm-remote-volumes-v1";
 /// Device profiles understood by this reader; this does not reserve capacity
 /// or waive the CPU, runtime ABI, archive, and device checks during restore.
 pub const SUPPORTED_DEVICE_PROFILES: &[&str] = &[
@@ -61,6 +66,7 @@ pub const SUPPORTED_DEVICE_PROFILES: &[&str] = &[
     DEVICE_PROFILE_MOUNT_OWNERSHIP,
     DEVICE_PROFILE_PACKED_MOUNT_OWNERSHIP,
     DEVICE_PROFILE_ARCHIVE_MOUNT_OWNERSHIP,
+    DEVICE_PROFILE_REMOTE_VOLUMES,
 ];
 const IMAGE_ARCHIVE_ASSET: &str = "checkpoint/image-archive.tar";
 const FIXED_MEMORY_OVERHEAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -817,6 +823,216 @@ fn connect_control(path: &Path) -> std::result::Result<crate::platform::uds::Uds
         .map_err(|e| e.to_string())
 }
 
+/// How long a VMM may keep the host waiting for the RAM of its checkpoint
+/// stream beyond what the bytes it has sent allow.
+const MEMORY_STREAM_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+/// The slowest a VMM may send that RAM: every this many bytes received allow
+/// the host another second of waiting.
+const MEMORY_STREAM_MIN_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
+/// The most a VMM may keep the host waiting on one stream in all, and all it
+/// has to get its RAM ready to send: what a save command gets for its reply.
+const MEMORY_STREAM_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How often a waiting read looks at the time.
+const MEMORY_STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A VMM's checkpoint RAM stream, read against an allowance for the whole
+/// stream rather than a timeout for each `recv`.
+///
+/// The machine's own user serves the stream, and the capture reads its RAM
+/// while holding resources every machine shares (a compression slot, a
+/// request thread). A timeout per `recv` let one byte every few minutes hold
+/// them for good. Only the time spent waiting on the VMM counts, so a slow
+/// disk or a queue for a compression slot on the host never fails a capture.
+///
+/// A VMM is silent while it completes its copy of the RAM and scans it for
+/// the sparse map, which takes as long as the RAM is large: until the capture
+/// sets `memory_due` the stream is held only to [`MEMORY_STREAM_MAX_WAIT`].
+/// From then on the VMM has nothing left to work out, and must keep sending.
+struct MemoryStream {
+    socket: crate::platform::uds::UdsStream,
+    /// Shared with the capture: what reads the RAM borrows the stream itself.
+    memory_due: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Time spent waiting on the VMM before its RAM was due.
+    preparing: std::time::Duration,
+    /// Time spent waiting on it since, and the bytes that came of it.
+    waited: std::time::Duration,
+    received: u64,
+}
+
+impl MemoryStream {
+    fn new(socket: crate::platform::uds::UdsStream) -> std::io::Result<Self> {
+        // Set once, before the request: Darwin rejects SO_RCVTIMEO after the
+        // peer closes, even with its reply still buffered.
+        socket.set_read_timeout(Some(MEMORY_STREAM_POLL))?;
+        Ok(Self {
+            socket,
+            memory_due: Default::default(),
+            preparing: std::time::Duration::ZERO,
+            waited: std::time::Duration::ZERO,
+            received: 0,
+        })
+    }
+
+    /// How long the VMM may have kept the host waiting for its RAM by now.
+    fn allowance(&self) -> std::time::Duration {
+        let earned =
+            std::time::Duration::from_secs(self.received / MEMORY_STREAM_MIN_BYTES_PER_SEC);
+        MEMORY_STREAM_GRACE
+            .saturating_add(earned)
+            .min(MEMORY_STREAM_MAX_WAIT.saturating_sub(self.preparing))
+    }
+}
+
+impl Read for MemoryStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let memory_due = self.memory_due.load(std::sync::atomic::Ordering::Relaxed);
+            let (waited, allowance) = if memory_due {
+                (self.waited, self.allowance())
+            } else {
+                (self.preparing, MEMORY_STREAM_MAX_WAIT)
+            };
+            if waited >= allowance {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the machine's checkpoint memory stream stalled",
+                ));
+            }
+            let started = std::time::Instant::now();
+            let read = self.socket.read(buffer);
+            if memory_due {
+                self.waited += started.elapsed();
+                self.received += *read.as_ref().unwrap_or(&0) as u64;
+            } else {
+                self.preparing += started.elapsed();
+            }
+            match read {
+                Ok(count) => return Ok(count),
+                // The poll interval passed with nothing to read.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod memory_stream_tests {
+    use super::*;
+    use crate::platform::uds::UdsStream;
+
+    /// A VMM that sends a byte now and then restarted the 30-minute timeout
+    /// of each `recv`, and held a host-wide compression slot for as long as
+    /// it liked.
+    #[test]
+    fn a_dripped_stream_fails_once_its_allowance_is_spent() {
+        let (host, mut vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream
+            .memory_due
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        stream.waited = MEMORY_STREAM_GRACE - std::time::Duration::from_secs(2);
+        let drip = std::thread::spawn(move || {
+            while vmm.write_all(b"x").is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = stream.read_exact(&mut [0; 4096]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        drop(stream);
+        drip.join().unwrap();
+    }
+
+    #[test]
+    fn a_stream_earns_waiting_time_with_the_bytes_it_sends() {
+        let (host, mut vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream
+            .memory_due
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(stream.allowance(), MEMORY_STREAM_GRACE);
+        let sent = 2 * MEMORY_STREAM_MIN_BYTES_PER_SEC as usize;
+        let sender = std::thread::spawn(move || {
+            vmm.write_all(&vec![7; sent]).unwrap();
+            vmm.write_all(b"OK\n").unwrap();
+        });
+        let mut memory = vec![0; sent];
+        stream.read_exact(&mut memory).unwrap();
+        assert!(memory.iter().all(|byte| *byte == 7));
+        assert_eq!(
+            stream.allowance(),
+            MEMORY_STREAM_GRACE + std::time::Duration::from_secs(2)
+        );
+        // The VMM's closing reply and end of stream still arrive.
+        let mut reply = String::new();
+        stream
+            .by_ref()
+            .take(4096)
+            .read_to_string(&mut reply)
+            .unwrap();
+        assert_eq!(reply, "OK\n");
+        sender.join().unwrap();
+        // However much arrives, the wait stays within a save command's.
+        stream.received = u64::MAX;
+        assert_eq!(stream.allowance(), MEMORY_STREAM_MAX_WAIT);
+    }
+
+    #[test]
+    fn a_silent_stream_fails_at_the_grace() {
+        let (host, _vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream
+            .memory_due
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        stream.waited = MEMORY_STREAM_GRACE - std::time::Duration::from_millis(1500);
+        let error = stream.read_exact(&mut [0; 16]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(stream.waited >= MEMORY_STREAM_GRACE);
+    }
+
+    /// A VMM copies its RAM and scans it for the sparse map before it sends
+    /// either, in silence and for as long as the RAM takes. Failing it at the
+    /// grace would refuse every large machine's checkpoint.
+    #[test]
+    fn a_vmm_preparing_its_memory_is_not_held_to_the_grace() {
+        let (host, mut vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream.preparing = 10 * MEMORY_STREAM_GRACE;
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            vmm.write_all(b"map").unwrap();
+        });
+        stream.read_exact(&mut [0; 3]).unwrap();
+        sender.join().unwrap();
+        assert!(stream.preparing > 10 * MEMORY_STREAM_GRACE);
+        // The grace starts when the RAM is due.
+        stream
+            .memory_due
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(stream.waited, std::time::Duration::ZERO);
+        assert_eq!(stream.allowance(), MEMORY_STREAM_GRACE);
+        // What the preparation took still counts towards the most it may wait.
+        stream.preparing = MEMORY_STREAM_MAX_WAIT - std::time::Duration::from_secs(1);
+        assert_eq!(stream.allowance(), std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_vmm_that_never_has_its_memory_ready_fails_at_the_most_it_may_wait() {
+        let (host, _vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream.preparing = MEMORY_STREAM_MAX_WAIT - std::time::Duration::from_millis(1500);
+        let error = stream.read_exact(&mut [0; 16]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(stream.preparing >= MEMORY_STREAM_MAX_WAIT);
+    }
+}
+
 // FINISH_SAVE consumes and closes its output file before replying. Only use
 // this handoff after that reply, under the source lock. Taking ownership of the
 // inode prevents the isolated VMM uid from reopening it after publication.
@@ -1075,6 +1291,26 @@ pub struct CaptureOptions {
     pub lib_dir: Option<PathBuf>,
     /// Directory containing the guest agent root filesystem.
     pub rootfs_dir: Option<PathBuf>,
+    /// For a machine whose storage disk is a volume: name a snapshot of the
+    /// volume instead of carrying what it holds. Smaller and quicker, but the
+    /// checkpoint then restores only while that volume exists.
+    pub name_storage_volume: bool,
+    /// For a machine whose storage disk is a volume: keep the disk in the
+    /// volume store under this name, a volume of the caller's in the
+    /// machine's namespace, instead of carrying what it holds. The checkpoint
+    /// restores for as long as the caller keeps that volume, whatever becomes
+    /// of the machine. The volume is the caller's to delete, also where the
+    /// capture then fails.
+    pub keep_storage_volume_as: Option<String>,
+    /// The same for the machine's other volumes, by where it mounts them. One
+    /// not named here is only named by the checkpoint, at a snapshot of it,
+    /// and the checkpoint then restores only while that volume exists.
+    pub keep_volumes_as: std::collections::BTreeMap<String, String>,
+    /// Leave the machine's RAM out of a store capture and hold it for the host
+    /// that will restore it to fetch ([`crate::memory_handoff`]). The
+    /// checkpoint restores only with it. Ignored where this host serves no
+    /// peers; [`CaptureResult::held_memory`] says whether it was done.
+    pub hold_memory: bool,
 }
 
 /// Timings and size returned by a completed portable checkpoint capture.
@@ -1088,6 +1324,12 @@ pub struct CaptureResult {
     pub source_pause: std::time::Duration,
     /// Complete capture and compression time.
     pub elapsed: std::time::Duration,
+    /// Whether the machine's disk was kept as the volume
+    /// [`CaptureOptions::keep_storage_volume_as`] names.
+    pub storage_volume_kept: bool,
+    /// The machine's RAM, held apart from the checkpoint
+    /// ([`CaptureOptions::hold_memory`]).
+    pub held_memory: Option<crate::memory_handoff::Ticket>,
 }
 
 /// Restore a portable live checkpoint into a new stopped machine record.
@@ -1125,7 +1367,7 @@ pub fn resolve_generation(artifact: &Path, at: Option<&str>) -> Result<Option<St
 /// unpack it into a private directory checkpoint and return that directory;
 /// restore and export then treat it exactly like a stored checkpoint. `None`
 /// for directories and classic single-generation files.
-pub fn unpack_history_file(artifact: &Path) -> Result<Option<tempfile::TempDir>> {
+pub fn unpack_history_file(artifact: &Path) -> Result<Option<crate::util::ForeignTempDir>> {
     if !artifact.is_file() {
         return Ok(None);
     }
@@ -1136,7 +1378,9 @@ pub fn unpack_history_file(artifact: &Path) -> Result<Option<tempfile::TempDir>>
 
 /// [`unpack_history_file`] for a file whose checksum the caller has already
 /// verified, so the file is read only once more.
-pub fn unpack_verified_history_file(artifact: &Path) -> Result<Option<tempfile::TempDir>> {
+pub fn unpack_verified_history_file(
+    artifact: &Path,
+) -> Result<Option<crate::util::ForeignTempDir>> {
     let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact)
         .map_err(|error| Error::agent("read checkpoint manifest", error.to_string()))?;
     let Some(checkpoint) = manifest.checkpoint.as_ref() else {
@@ -1150,10 +1394,11 @@ pub fn unpack_verified_history_file(artifact: &Path) -> Result<Option<tempfile::
     let root = crate::agent::vm_cache_root().join("checkpoint-unpack");
     std::fs::create_dir_all(&root)
         .map_err(|error| Error::agent("prepare checkpoint unpack", error.to_string()))?;
-    let directory = tempfile::Builder::new()
+    let directory: crate::util::ForeignTempDir = tempfile::Builder::new()
         .prefix(".unpack-")
         .tempdir_in(&root)
-        .map_err(|error| Error::agent("prepare checkpoint unpack", error.to_string()))?;
+        .map_err(|error| Error::agent("prepare checkpoint unpack", error.to_string()))?
+        .into();
     smolvm_pack::extract::unpack_checkpoint_history(artifact, &footer, directory.path())
         .map_err(|error| Error::agent("unpack checkpoint history", error.to_string()))?;
     if !directory.path().join("checkpoint.json").is_file() {
@@ -1162,6 +1407,8 @@ pub fn unpack_verified_history_file(artifact: &Path) -> Result<Option<tempfile::
             "the file's payload is not a checkpoint store",
         ));
     }
+    crate::checkpoint_store::check_import_entries(directory.path())
+        .map_err(|error| Error::agent("unpack checkpoint history", error.to_string()))?;
     crate::checkpoint_store::check_import_budget(directory.path())
         .map_err(|error| Error::agent("unpack checkpoint history", error.to_string()))?;
     Ok(Some(directory))
@@ -1257,7 +1504,7 @@ pub fn restore_from_path_with(
             format!("{} is not a checkpoint", artifact.display()),
         )
     })?;
-    validate_compatibility(checkpoint)?;
+    validate_restorable(checkpoint)?;
     crate::platform::ensure_artifact_arch_matches_host(&manifest.platform)?;
     if let Some(cache) = &checkpoint.cache_disk {
         return Err(Error::config(
@@ -1318,7 +1565,12 @@ pub fn restore_from_path_with(
         // A clone of each volume the checkpoint was taken with, for this
         // machine alone, at the snapshot the checkpoint is of.
         #[cfg(unix)]
-        crate::mighty_volume::clone_for_restore(&vm_data, name, &checkpoint.volumes)?;
+        crate::mighty_volume::clone_for_restore(
+            &vm_data,
+            name,
+            &checkpoint.volumes,
+            Default::default(),
+        )?;
         log_phase(name, "restore_install", &mut phase);
         discard_transport_pack(&vm_data)?;
         if let Some((sidecar, reference)) = attach_cached_checkpoint_pack(name, checkpoint)? {
@@ -1787,9 +2039,10 @@ fn staging_root(options: &CaptureOptions) -> Result<PathBuf> {
 /// that died: no capture or transfer runs that long.
 const ABANDONED_SCRATCH_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
-/// Delete the `checkpoint-staging-*` and `checkpoint-transfer-*` directories,
-/// and tmpfs RAM capture directories, that a capture killed midway left
-/// behind. A restart or a host reset used to leave them forever (~135 GB on a
+/// Delete the `checkpoint-staging-*`, `checkpoint-transfer-*` and
+/// `machine-export-*` directories, and tmpfs RAM capture directories, that a
+/// capture or a machine export killed midway left behind. A restart or a host
+/// reset used to leave them forever (~135 GB on a
 /// node after the 2026-11-09 and 11-10 resets). Only entries untouched for
 /// [`ABANDONED_SCRATCH_AGE`] go, so a capture another process is running now
 /// keeps its scratch. Returns how many were removed.
@@ -1801,7 +2054,11 @@ pub fn sweep_abandoned_checkpoint_scratch() -> usize {
     if let Some(root) = root {
         removed += sweep_abandoned_scratch_in(
             &root,
-            &["checkpoint-staging-", "checkpoint-transfer-"],
+            &[
+                "checkpoint-staging-",
+                "checkpoint-transfer-",
+                "machine-export-",
+            ],
             ABANDONED_SCRATCH_AGE,
         );
     }
@@ -2200,6 +2457,7 @@ fn capture_device_profile(vm: &VmRecord) -> &'static str {
         vm.packed_layer_source().is_some(),
         vm.packed_layer_source().is_none() && vm.local_image_layers_dir().is_some(),
         &checkpoint_host_mounts(vm),
+        !vm.remote_volumes.is_empty(),
     )
 }
 
@@ -2207,7 +2465,11 @@ fn checkpoint_device_profile(
     packed: bool,
     archive: bool,
     mounts: &[smolvm_pack::format::CheckpointHostMount],
+    remote_volumes: bool,
 ) -> &'static str {
+    if remote_volumes {
+        return DEVICE_PROFILE_REMOTE_VOLUMES;
+    }
     let owned = mounts
         .iter()
         .any(|mount| mount.recorded_ownership || mount.owner.is_some());
@@ -2307,6 +2569,7 @@ pub(crate) fn capture_to_path_with_source_release(
         false,
         |_| Ok(()),
         None,
+        None,
         crate::checkpoint_store::WriteOptions::default(),
     )
 }
@@ -2365,37 +2628,107 @@ pub(crate) fn capture_to_path_deferring_retention(
         false,
         |_| Ok(()),
         Some(&mut deferred),
+        None,
         crate::checkpoint_store::WriteOptions::default(),
     )?;
     Ok((result, deferred))
 }
 
-/// Capture a live checkpoint into the content-addressed `store`, publishing
-/// the stored checkpoint directory at `output`. Only chunks the store lacks
-/// are compressed and written; no ancestor generations are retained in it.
+/// A stored checkpoint complete in its staging directory, readable there, and
+/// not yet durable or published. Dropping it, like a crash, leaves the store
+/// as it was: staging is not a checkpoint, and an abandoned one is pruned.
+pub(crate) struct UnpublishedCheckpoint {
+    directory: tempfile::TempDir,
+    writer: crate::checkpoint_store::Writer,
+    output: PathBuf,
+    store: Option<PathBuf>,
+    record: crate::checkpoint_store::LineageRecord,
+}
+
+impl UnpublishedCheckpoint {
+    /// Where the checkpoint can be read until it is published.
+    pub(crate) fn directory(&self) -> &Path {
+        self.directory.path()
+    }
+
+    /// Make the checkpoint durable, then publish it and record its lineage;
+    /// with `keep_imported`, not over an identical one already held.
+    fn publish(mut self, keep_imported: bool) -> Result<()> {
+        self.writer
+            .sync(self.directory.path())
+            .map_err(|e| Error::agent("finish checkpoint index", e.to_string()))?;
+        crate::checkpoint_store::publish(self.directory.path(), &self.output)
+            .map_err(|e| Error::agent("publish stored checkpoint", e.to_string()))?;
+        if let Some(store) = self.store.as_ref() {
+            self.record.path = self
+                .output
+                .canonicalize()
+                .unwrap_or_else(|_| self.output.clone())
+                .to_string_lossy()
+                .into_owned();
+            let recorded = if keep_imported {
+                crate::checkpoint_delta::record_unless_held(store, &self.record)
+            } else {
+                crate::checkpoint_store::record_lineage(store, &self.record).map(|()| true)
+            };
+            match recorded {
+                Ok(true) => {}
+                // The store names the copy it held, and nothing names this one.
+                Ok(false) => {
+                    let _ = crate::util::remove_dir_all_flat(&self.output);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "checkpoint lineage not recorded in store");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the checkpoint durable and publish it, after which the machine's
+    /// next capture is a delta of it. A restore here may have imported the
+    /// checkpoint's artifact meanwhile: that copy is then the one kept, since
+    /// the restored machines and their extracted tree are tied to it.
+    pub(crate) fn publish_as_head(self) -> Result<()> {
+        let (name, id) = (self.record.machine.clone(), self.record.id.clone());
+        self.publish(true)?;
+        set_checkpoint_head(&name, &id);
+        Ok(())
+    }
+}
+
+/// Capture a live checkpoint into the content-addressed `store`, for the
+/// caller to publish at `output`. Only chunks the store lacks are compressed
+/// and written; no ancestor generations are retained in it.
 pub(crate) fn capture_to_store(
     name: &str,
     output: &Path,
     store: &Path,
+    options: CaptureOptions,
     release_source: impl FnOnce(),
-) -> Result<CaptureResult> {
-    capture_with_completion(
+) -> Result<(CaptureResult, UnpublishedCheckpoint)> {
+    let mut unpublished = None;
+    let result = capture_with_completion(
         name,
         output,
         &CaptureOptions {
             store_dir: Some(store.to_path_buf()),
-            ..Default::default()
+            ..options
         },
         0,
         release_source,
         false,
         |_| Ok(()),
         None,
+        Some(&mut unpublished),
         crate::checkpoint_store::WriteOptions {
             trust_existing_objects: true,
             defer_object_sync: true,
         },
-    )
+    )?;
+    let unpublished = unpublished
+        .ok_or_else(|| Error::agent("stored checkpoint", "the capture staged no checkpoint"))?;
+    Ok((result, unpublished))
 }
 
 /// Durable lifecycle boundaries for an owner coordinating a pause.
@@ -2415,6 +2748,10 @@ pub fn capture_and_stop_to_path(
     options: &CaptureOptions,
     publish_resume_point: impl FnMut(PauseCaptureStage) -> Result<()>,
 ) -> Result<CaptureResult> {
+    // What the last resume was held to is the last pause's: the volumes are
+    // recorded anew when this one stops the machine.
+    #[cfg(unix)]
+    crate::mighty_volume::forget_pause(&crate::agent::vm_data_dir(name))?;
     capture_with_completion(
         name,
         output,
@@ -2423,6 +2760,7 @@ pub fn capture_and_stop_to_path(
         || {},
         true,
         publish_resume_point,
+        None,
         None,
         crate::checkpoint_store::WriteOptions::default(),
     )
@@ -2438,6 +2776,7 @@ fn capture_with_completion(
     stop_after_capture: bool,
     mut publish_resume_point: impl FnMut(PauseCaptureStage) -> Result<()>,
     defer_retain: Option<&mut Option<DeferredRetain>>,
+    defer_publish: Option<&mut Option<UnpublishedCheckpoint>>,
     writer_options: crate::checkpoint_store::WriteOptions,
 ) -> Result<CaptureResult> {
     let started = std::time::Instant::now();
@@ -2461,18 +2800,22 @@ fn capture_with_completion(
         ));
     }
 
+    // Only a store capture can go without its RAM, and only while it runs on.
+    let hold_memory = options.hold_memory
+        && options.store_dir.is_some()
+        && !stop_after_capture
+        && crate::memory_handoff::available();
     // Fail before staging runtime assets when the source is already known to
     // be ineligible. The source is revalidated under the cross-process lock
     // immediately before capture so this fast preflight is never trusted for
     // the consistency boundary.
     let (_, frozen) = validated_capture_source(name, options.host_mounts, stop_after_capture)?;
-    // A frozen source stays frozen for its branches: it cannot be stopped by a
-    // pause, and its RAM is captured whole rather than streamed into a store.
-    if frozen && (stop_after_capture || options.store_dir.is_some()) {
+    // A frozen source stays frozen for its branches: a pause cannot stop it.
+    if frozen && stop_after_capture {
         return Err(Error::agent_conflict(
             "checkpoint machine",
             format!(
-                "machine '{name}' is frozen as a branch base; it can only be captured as a full standalone checkpoint"
+                "machine '{name}' is frozen as a branch base; it can be checkpointed but not paused"
             ),
         ));
     }
@@ -2523,8 +2866,16 @@ fn capture_with_completion(
             let capture_root = store.join("staging");
             std::fs::create_dir_all(&capture_root)
                 .map_err(|e| Error::agent("create checkpoint staging", e.to_string()))?;
-            let directory = tempfile::Builder::new()
-                .prefix(".checkpoint-")
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".checkpoint-");
+            // Published as it is staged, and a stored checkpoint is the
+            // machine's RAM and disks: never another user's to read.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let directory = builder
                 .tempdir_in(capture_root)
                 .map_err(|e| Error::agent("stage stored checkpoint", e.to_string()))?;
             let writer = crate::checkpoint_store::Writer::new_with_options(
@@ -2573,7 +2924,16 @@ fn capture_with_completion(
     // fork can never overlap or produce two competing source generations.
     // Hold it through the RAM worker: its cgroup reservation must not race a
     // fork resizing the same scope. Release before packaging and compression.
-    let mut source_lock = Some(crate::agent::fork::lock_fork_source(name)?);
+    // RAM captured before may still be on its way to another host, and the VMM
+    // keeps one captured image at a time: wait for that without the lock.
+    let mut source_lock = loop {
+        crate::memory_handoff::wait_until_sent(name);
+        let lock = crate::agent::fork::lock_fork_source(name)?;
+        if !crate::memory_handoff::is_busy(name) {
+            break Some(lock);
+        }
+    };
+    let mut memory_hold = hold_memory.then(|| crate::memory_handoff::reserve(name));
     let mut release_source = Some(release_source);
     let (config, still_frozen) =
         validated_capture_source(name, options.host_mounts, stop_after_capture)?;
@@ -2587,6 +2947,9 @@ fn capture_with_completion(
         .vms
         .get(name)
         .expect("validated checkpoint source must remain in its loaded config");
+    // Resolve the pack under the source lock, before freezing the guest or
+    // recording a pause. A missing input must leave execution untouched.
+    let packed_layers = checkpoint_packed_layers(name, vm)?;
     // The capture reads the disk files, so lazily restored ones are filled
     // first, while the guest still runs.
     #[cfg(unix)]
@@ -2720,6 +3083,10 @@ fn capture_with_completion(
             release_free_guest_memory(name, &control, stop_after_capture);
         }
         log_phase(name, "capture_free_memory_hint", &mut phase);
+        if stop_after_capture {
+            crate::remote_volume::hold_filesystems(name, &vm.remote_volumes);
+            log_phase(name, "capture_hold_filesystems", &mut phase);
+        }
     }
     if stop_after_capture {
         remove_paused_disks_marker(&crate::agent::vm_data_dir(name))?;
@@ -2870,19 +3237,32 @@ fn capture_with_completion(
     #[cfg(not(unix))]
     let mut pins: Option<LayerPins> = None;
     let mut linked_heads = std::collections::HashMap::new();
-    let (checkpoint_disks, deferred_backings) = stage_disk_chains_with_links(
+    // A storage disk on a volume is not among the machine's files: what it
+    // holds is copied from the volume once the source runs again. A pause
+    // keeps the volume, and one asked to names it, or a clone of it.
+    #[cfg(unix)]
+    let carries_storage_volume = !stop_after_capture
+        && !options.name_storage_volume
+        && options.keep_storage_volume_as.is_none()
+        && crate::mighty_volume::storage_disk_on_volume(&crate::agent::vm_data_dir(name));
+    #[cfg(not(unix))]
+    let carries_storage_volume = false;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let (mut checkpoint_disks, deferred_backings) = stage_disk_chains_with_links(
         &crate::agent::vm_data_dir(name),
         &snapshot_dir,
         pins.as_mut(),
         stored.is_some().then_some(&mut linked_heads),
         cache_disk.as_ref().map(|(base, _)| base.as_path()),
+        stop_after_capture && stored.is_none() && !retain,
+        carries_storage_volume,
     )?;
     // Its volumes too, at this same boundary: a snapshot of each, which waits
     // for what the volume has not yet sent to its store. A pause takes none:
     // the machine stops and its volumes stay as they are, and the artifact
     // names them for whoever resumes it, here or on another host.
     #[cfg(unix)]
-    let checkpoint_volumes = if stop_after_capture {
+    let mut checkpoint_volumes = if stop_after_capture {
         crate::mighty_volume::of_paused(&crate::agent::vm_data_dir(name))?
     } else {
         crate::mighty_volume::snapshot_for_checkpoint(&crate::agent::vm_data_dir(name))?
@@ -2892,6 +3272,39 @@ fn capture_with_completion(
     if !stop_after_capture {
         pause.resume()?;
     }
+    #[cfg(unix)]
+    let storage_copy = if carries_storage_volume {
+        let copy = crate::mighty_volume::StorageDiskCopy::at_checkpoint(
+            &crate::agent::vm_data_dir(name),
+            &mut checkpoint_volumes,
+        )?;
+        checkpoint_disks.insert(0, copied_storage_disk(copy.size()?)?);
+        Some(copy)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let storage_volume_kept = match options.keep_storage_volume_as.as_deref() {
+        Some(kept) if !stop_after_capture => crate::mighty_volume::keep_volume(
+            &crate::agent::vm_data_dir(name),
+            &mut checkpoint_volumes,
+            "/",
+            kept,
+        )?,
+        _ => false,
+    };
+    #[cfg(unix)]
+    for (path, kept) in &options.keep_volumes_as {
+        let dir = crate::agent::vm_data_dir(name);
+        if !crate::mighty_volume::keep_volume(&dir, &mut checkpoint_volumes, path, kept)? {
+            return Err(Error::config(
+                "checkpoint volume names",
+                format!("the machine has no volume at '{path}'"),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let storage_volume_kept = false;
     log_phase(
         name,
         if stop_after_capture {
@@ -2916,18 +3329,21 @@ fn capture_with_completion(
     // changes alone.
     let resumed_base = resumed_base.filter(|_| prepared);
     let mut sparse_socket = if prepared && sparse_capable {
-        let mut stream = connect_control(&pause.control)
+        let stream = connect_control(&pause.control)
             .map_err(|e| Error::agent("connect sparse checkpoint stream", e))?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(30 * 60)))
+        let mut stream = MemoryStream::new(stream)
             .map_err(|e| Error::agent("configure sparse checkpoint stream", e.to_string()))?;
         match &resumed_base {
             Some((_, device, inode)) => writeln!(
-                stream,
+                stream.socket,
                 "FINISH_SAVE_DELTA {device} {inode} {}",
                 runtime_snapshot.display()
             ),
-            None => writeln!(stream, "FINISH_SAVE_SPARSE {}", runtime_snapshot.display()),
+            None => writeln!(
+                stream.socket,
+                "FINISH_SAVE_SPARSE {}",
+                runtime_snapshot.display()
+            ),
         }
         .map_err(|e| Error::agent("request sparse checkpoint stream", e.to_string()))?;
         Some(stream)
@@ -2935,10 +3351,15 @@ fn capture_with_completion(
         None
     };
     let mut streamed_memory = match sparse_socket.as_mut() {
-        Some(stream) => Some(
-            smolvm_pack::checkpoint_stream::CheckpointStream::read(stream, max_memory_image)
-                .map_err(|e| Error::agent("read sparse checkpoint boundary", e.to_string()))?,
-        ),
+        Some(stream) => {
+            let memory_due = stream.memory_due.clone();
+            let memory =
+                smolvm_pack::checkpoint_stream::CheckpointStream::read(stream, max_memory_image)
+                    .map_err(|e| Error::agent("read sparse checkpoint boundary", e.to_string()))?;
+            // The VMM has scanned its RAM to send that map: only the RAM follows.
+            memory_due.store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(memory)
+        }
         None => None,
     };
     // Retention needs the unpacked RAM image the streamed path never writes, so
@@ -3002,23 +3423,55 @@ fn capture_with_completion(
     }
 
     let mut stored = stored;
+    let hold_memory = hold_memory && (streamed_memory.is_some() || !prepared);
+    // RAM the VMM saved to a file, held for another host as it is.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut held_file: Option<crate::memory_handoff::Input> = None;
     let stored_memory = if let Some((_, writer)) = stored.as_mut() {
-        if let Some(stream) = streamed_memory.as_mut() {
+        if hold_memory {
+            #[cfg(target_os = "linux")]
+            if !prepared {
+                let file = runtime_snapshot_file(&capture_dir, "memory.bin")
+                    .map_err(|e| Error::agent("read checkpoint memory", e.to_string()))?;
+                let input = crate::memory_handoff::Input::file(file)
+                    .map_err(|e| Error::agent("read checkpoint memory", e.to_string()))?;
+                if input.image_len() == 0 || input.image_len() > max_memory_image {
+                    return Err(Error::agent(
+                        "hold checkpoint memory",
+                        "checkpoint RAM image exceeds configured memory layout",
+                    ));
+                }
+                held_file = Some(input);
+            }
+            None
+        } else if let Some(stream) = streamed_memory.as_mut() {
             let memory = writer
                 .ingest_sparse_memory(stream)
                 .map_err(|e| Error::agent("store sparse checkpoint memory", e.to_string()))?;
             pause.prepared_save = None;
             Some(memory)
         } else if prepared {
-            let mut stream = connect_control(&pause.control)
+            let stream = connect_control(&pause.control)
                 .map_err(|e| Error::agent("connect checkpoint stream", e))?;
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(30 * 60)))
+            let mut stream = MemoryStream::new(stream)
                 .map_err(|e| Error::agent("configure checkpoint stream", e.to_string()))?;
-            writeln!(stream, "FINISH_SAVE_STREAM {}", runtime_snapshot.display())
-                .map_err(|e| Error::agent("request checkpoint stream", e.to_string()))?;
+            writeln!(
+                stream.socket,
+                "FINISH_SAVE_STREAM {}",
+                runtime_snapshot.display()
+            )
+            .map_err(|e| Error::agent("request checkpoint stream", e.to_string()))?;
+            // This stream has no map: the VMM sends nothing until its copy of
+            // the RAM is complete, and the RAM straight after its first byte.
+            let mut first = [0; 1];
+            stream
+                .read_exact(&mut first)
+                .map_err(|e| Error::agent("store checkpoint memory", e.to_string()))?;
+            stream
+                .memory_due
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let memory = writer
-                .ingest_memory(&mut stream, max_memory_image)
+                .ingest_memory(&mut first.as_slice().chain(&mut stream), max_memory_image)
                 .map_err(|e| Error::agent("store checkpoint memory", e.to_string()))?;
             let mut reply = String::new();
             stream
@@ -3080,7 +3533,9 @@ fn capture_with_completion(
     }
     // Export sparse files after resume; streamed RAM is already in the store.
     for file in ["checkpoint.bin", "memory.bin", "manifest.bin"] {
-        if file == "memory.bin" && (stored_memory.is_some() || streamed_memory.is_some()) {
+        if file == "memory.bin"
+            && (stored_memory.is_some() || streamed_memory.is_some() || held_file.is_some())
+        {
             continue;
         }
         if let Some(stream) = &streamed_memory {
@@ -3152,7 +3607,6 @@ fn capture_with_completion(
     manifest.entrypoint = vm.entrypoint.clone();
     manifest.cpus = vm.cpus;
     manifest.mem = vm.mem;
-    let packed_layers = checkpoint_packed_layers(name, vm)?;
     let host_image = checkpoint_host_image(vm, &snapshot_dir)?;
     let credential_ca = checkpoint_credential_ca(name, vm, &snapshot_dir)?;
     let host_mounts = if options.host_mounts {
@@ -3160,8 +3614,17 @@ fn capture_with_completion(
     } else {
         Vec::new()
     };
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut storage_gib = vm
+        .storage_gb
+        .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
+    // A volume has the size it was made with, whatever the record says.
+    #[cfg(unix)]
+    if let Some(copy) = &storage_copy {
+        storage_gib = copy.size()?.div_ceil(1 << 30);
+    }
     manifest.checkpoint = Some(PortableCheckpointManifest {
-        memory_kept_beside: streamed_memory.is_some() && kept_memory.is_some(),
+        memory_kept_beside: hold_memory || (streamed_memory.is_some() && kept_memory.is_some()),
         volumes: checkpoint_volumes,
         version: FORMAT_VERSION,
         runtime_abi: captured_runtime_abi(&host_platform, &snapshot_dir.join("checkpoint.bin"))?
@@ -3174,10 +3637,7 @@ fn capture_with_completion(
         // Persist the effective sizes, not the optional user overrides. This
         // keeps the artifact self-describing if runtime defaults change before
         // it is restored on another host.
-        storage_gib: Some(
-            vm.storage_gb
-                .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB),
-        ),
+        storage_gib: Some(storage_gib),
         overlay_gib: Some(
             vm.overlay_gb
                 .unwrap_or(crate::storage::DEFAULT_OVERLAY_SIZE_GIB),
@@ -3195,6 +3655,7 @@ fn capture_with_completion(
                 .as_ref()
                 .is_some_and(|image| image.archive.is_some()),
             &host_mounts,
+            !vm.remote_volumes.is_empty(),
         )
         .to_string(),
         state: describe_asset(
@@ -3217,6 +3678,11 @@ fn capture_with_completion(
                     size: stream.memory_len(),
                     sha256: String::new(),
                 },
+                None if held_file.is_some() => CheckpointAsset {
+                    path: "checkpoint/memory.bin".into(),
+                    size: held_file.as_ref().map_or(0, |input| input.image_len()),
+                    sha256: String::new(),
+                },
                 None => describe_sparse_asset(
                     &snapshot_dir.join("memory.bin"),
                     "checkpoint/memory.bin",
@@ -3231,6 +3697,7 @@ fn capture_with_completion(
         workload: checkpoint_workload(name, vm),
         network: Some(checkpoint_network(vm)),
         host_mounts,
+        remote_volumes: crate::remote_volume::describe(&vm.remote_volumes),
         packed_layers,
         host_image,
         lineage: Some(smolvm_pack::format::CheckpointLineage {
@@ -3267,6 +3734,11 @@ fn capture_with_completion(
         drop(source_lock.take());
         release_source.take().unwrap()();
     }
+    #[cfg(unix)]
+    if let Some(copy) = storage_copy {
+        copy.write_to(&snapshot_dir.join("disks/storage/0"))?;
+        log_phase(name, "capture_storage_volume", &mut phase);
+    }
 
     if let Some((directory, mut writer)) = stored {
         // A restored machine's read-only disk bases are inodes of the tree
@@ -3278,7 +3750,11 @@ fn capture_with_completion(
         let mut files = writer
             .ingest_tree_known(&staging_dir, &known, &linked_heads)
             .map_err(|e| Error::agent("store checkpoint assets", e.to_string()))?;
-        files.push(stored_memory.expect("stored capture has a RAM index"));
+        match stored_memory {
+            Some(memory) => files.push(memory),
+            None if hold_memory => {}
+            None => unreachable!("stored capture has a RAM index"),
+        }
         log_phase(name, "capture_store_assets", &mut phase);
         // Only compressed objects and the index are published. Keeping these
         // assets inside owned staging also makes interrupted captures reclaimable.
@@ -3315,7 +3791,7 @@ fn capture_with_completion(
             }
         }
         let stats = writer
-            .finish(directory.path(), manifest, files)
+            .write_index(directory.path(), manifest, files)
             .map_err(|e| Error::agent("finish checkpoint index", e.to_string()))?;
         tracing::info!(
             new_logical_bytes = stats.new_logical_bytes,
@@ -3324,26 +3800,30 @@ fn capture_with_completion(
             zero_bytes = stats.zero_bytes,
             "checkpoint objects stored"
         );
-        crate::checkpoint_store::publish(directory.path(), output)
-            .map_err(|e| Error::agent("publish stored checkpoint", e.to_string()))?;
-        log_phase(name, "capture_store_publish", &mut phase);
-        if let Some(store) = store.as_ref() {
-            let published = output
-                .canonicalize()
-                .unwrap_or_else(|_| output.to_path_buf());
-            if let Err(error) = crate::checkpoint_store::record_lineage(
-                store,
-                &crate::checkpoint_store::LineageRecord {
-                    id: checkpoint_id.clone(),
-                    parent: vm.checkpoint_head.clone(),
-                    machine: name.to_string(),
-                    created_at: checkpoint_created_at.clone(),
-                    path: published.to_string_lossy().into_owned(),
-                },
-            ) {
-                tracing::warn!(%error, "checkpoint lineage not recorded in store");
+        let unpublished = UnpublishedCheckpoint {
+            directory,
+            writer,
+            output: output.to_path_buf(),
+            store,
+            record: crate::checkpoint_store::LineageRecord {
+                id: checkpoint_id.clone(),
+                parent: vm.checkpoint_head.clone(),
+                machine: name.to_string(),
+                created_at: checkpoint_created_at.clone(),
+                path: String::new(),
+            },
+        };
+        let published = match defer_publish {
+            Some(deferred) => {
+                *deferred = Some(unpublished);
+                false
             }
-        }
+            None => {
+                unpublished.publish(false)?;
+                log_phase(name, "capture_store_publish", &mut phase);
+                true
+            }
+        };
         if stop_after_capture {
             publish_resume_point(PauseCaptureStage::Durable)?;
             pause.stop(name)?;
@@ -3353,8 +3833,46 @@ fn capture_with_completion(
                 captured_disks.as_deref(),
             );
         }
-        set_checkpoint_head(name, &checkpoint_id);
+        if published {
+            set_checkpoint_head(name, &checkpoint_id);
+        }
+        let held_memory = if hold_memory {
+            let input = match (held_file, streamed_memory.take()) {
+                (Some(input), _) => input,
+                (None, Some(stream)) => {
+                    let len = stream.memory_len();
+                    let ranges = stream.into_ranges().ok_or_else(|| {
+                        Error::agent("hold checkpoint memory", "the RAM stream was already read")
+                    })?;
+                    let socket = sparse_socket
+                        .take()
+                        .expect("streamed RAM comes from its socket");
+                    crate::memory_handoff::Input::stream(len, ranges, Box::new(socket))
+                }
+                (None, None) => unreachable!("held RAM is streamed or saved to a file"),
+            };
+            // The VMM finishes the save as it is read, or drops it when its
+            // socket closes. Until then its memory is accounted for, and the
+            // directory it writes its own files to is kept.
+            pause.prepared_save = None;
+            #[cfg(target_os = "linux")]
+            let accounted = memory_reservation.take();
+            let reservation = memory_hold.take().expect("reserved before the capture");
+            Some(crate::memory_handoff::hold(
+                reservation,
+                input,
+                move || {
+                    #[cfg(target_os = "linux")]
+                    drop(accounted);
+                    drop(runtime_capture);
+                },
+            )?)
+        } else {
+            None
+        };
         return Ok(CaptureResult {
+            held_memory,
+            storage_volume_kept,
             size_bytes: stats.new_bytes,
             reused_bytes: stats.reused_bytes,
             source_pause: if stop_after_capture {
@@ -3511,6 +4029,8 @@ fn capture_with_completion(
             .as_ref(),
     );
     Ok(CaptureResult {
+        held_memory: None,
+        storage_volume_kept,
         reused_bytes: 0,
         size_bytes: info.total_size,
         source_pause: if stop_after_capture {
@@ -4439,6 +4959,10 @@ impl RestoredHostImage {
 /// device and keys its flattened image on the archive's size and time, so the
 /// restore needs the same image at the same size and time. Returns `None` when
 /// the checkpoint has no host-fetched image.
+///
+/// The checkpoint names the reference, so `auth` is a login the caller passed
+/// for this restore and never `PullAuth::FromConfig`: this host's saved logins
+/// are not the file's to use (see `VmRecord::image_from_artifact`).
 pub async fn fetch_checkpoint_host_image(
     checkpoint: &PortableCheckpointManifest,
     auth: &crate::registry::PullAuth,
@@ -4466,8 +4990,15 @@ pub async fn fetch_checkpoint_host_image(
             Error::agent(
                 "restore checkpoint",
                 format!(
-                    "fetch {} for the restored machine's image: {error}",
-                    host.reference
+                    "fetch {} for the restored machine's image: {error}{}",
+                    host.reference,
+                    match auth {
+                        crate::registry::PullAuth::Anonymous =>
+                            ". This older checkpoint does not carry its image, and a checkpoint \
+                             cannot use the registry logins saved on this host; if the image is \
+                             private, take a new checkpoint of the machine, which carries it",
+                        _ => "",
+                    }
                 ),
             )
         })?;
@@ -4478,7 +5009,8 @@ pub async fn fetch_checkpoint_host_image(
         .map(Some)
 }
 
-/// [`fetch_checkpoint_host_image`] for a synchronous caller.
+/// [`fetch_checkpoint_host_image`] for a synchronous caller, who has no login
+/// to pass: the image is fetched as anyone could fetch it.
 pub fn fetch_checkpoint_host_image_blocking(
     checkpoint: &PortableCheckpointManifest,
 ) -> Result<Option<RestoredHostImage>> {
@@ -4491,7 +5023,10 @@ pub fn fetch_checkpoint_host_image_blocking(
         .map_err(|error| Error::agent("restore checkpoint", error.to_string()))?
         .block_on(fetch_checkpoint_host_image(
             checkpoint,
-            &crate::registry::PullAuth::FromConfig,
+            // The file chose the reference and its guest gets the image: a
+            // login saved on this host would fetch a private image for
+            // whoever wrote the file.
+            &crate::registry::PullAuth::Anonymous,
         ))
 }
 
@@ -4643,6 +5178,26 @@ fn serve_checkpoint_host_image(
     })
 }
 
+// A registry blob can age out while its extracted layers are still mounted.
+// Only use a completed shared extraction tied to the exact digest the machine
+// booted from. A registry tag alone could now identify a different pack.
+fn evicted_registry_pack(
+    sidecar: &Path,
+    shared: &Path,
+    registry_ref: Option<&str>,
+) -> Option<(String, u32)> {
+    registry_ref.filter(|s| !s.is_empty())?;
+    let digest = smolvm_pack::extract::read_shared_artifact_sha256(shared).ok()?;
+    if sidecar.file_name()?.to_str()? != format!("sha256_{digest}")
+        || !smolvm_pack::extract::is_extracted(shared)
+        || !crate::agent::shared_layers_populated(&shared.join("layers"))
+    {
+        return None;
+    }
+    let checksum = u32::from_str_radix(shared.file_name()?.to_str()?, 16).ok()?;
+    Some((digest, checksum))
+}
+
 /// Identify the pack a machine mounts its image layers from, if any, so a
 /// restore can attach the same layers again.
 fn checkpoint_packed_layers(name: &str, vm: &VmRecord) -> Result<Option<CheckpointPackedLayers>> {
@@ -4653,38 +5208,47 @@ fn checkpoint_packed_layers(name: &str, vm: &VmRecord) -> Result<Option<Checkpoi
         return Ok(None);
     };
     let sidecar = Path::new(sidecar);
-    let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
-        .map_err(|error| Error::agent("read pack footer", error.to_string()))?;
-    // The shared store records the artifact digest when it extracts a pack;
-    // hash the sidecar only when that record is unavailable.
-    let recorded =
-        crate::agent::read_shared_pack_pointer(&crate::agent::machine_layers_cache_dir(name))
-            .and_then(|shared| smolvm_pack::extract::read_shared_artifact_sha256(&shared).ok());
-    let artifact_sha256 = match recorded {
-        Some(digest) => digest,
-        None => sha256_file(sidecar)?,
+    let layers_cache_dir = crate::agent::machine_layers_cache_dir(name);
+    #[cfg(target_os = "linux")]
+    crate::agent::reclaim_shared_pack_pointer(&layers_cache_dir, sidecar);
+    let shared = crate::agent::read_shared_pack_pointer(&layers_cache_dir);
+    let (artifact_sha256, footer_checksum) = if sidecar.try_exists()? {
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
+            .map_err(|error| Error::agent("read pack footer", error.to_string()))?;
+        let recorded = shared
+            .as_ref()
+            .and_then(|shared| smolvm_pack::extract::read_shared_artifact_sha256(shared).ok());
+        let artifact_sha256 = match recorded {
+            Some(digest) => digest,
+            None => sha256_file(sidecar)?,
+        };
+        let digest = format!(
+            "sha256:{}",
+            artifact_sha256
+                .trim_start_matches("sha256:")
+                .to_ascii_lowercase()
+        );
+        let cache = smolvm_registry::BlobCache::open_default()
+            .map_err(|error| Error::agent("open pack cache", error.to_string()))?;
+        if cache.get(&digest).is_none() {
+            cache
+                .put_file_verified(&digest, sidecar)
+                .map_err(|error| Error::agent("cache checkpoint pack", error.to_string()))?;
+        }
+        (artifact_sha256, footer.checksum)
+    } else {
+        shared.as_deref().and_then(|path| evicted_registry_pack(sidecar, path, vm.source_registry_ref.as_deref()))
+            .ok_or_else(|| Error::agent_conflict("checkpoint machine",
+                "the source pack is missing and its identity cannot be recovered from the mounted layers. Restore the original pack and retry"))?
     };
-    let digest = format!(
-        "sha256:{}",
-        artifact_sha256
-            .trim_start_matches("sha256:")
-            .to_ascii_lowercase()
-    );
-    let cache = smolvm_registry::BlobCache::open_default()
-        .map_err(|error| Error::agent("open pack cache", error.to_string()))?;
-    if cache.get(&digest).is_none() {
-        cache
-            .put_file_verified(&digest, sidecar)
-            .map_err(|error| Error::agent("cache checkpoint pack", error.to_string()))?;
-    }
     // The window this machine's running guest booted with, when recorded for
     // its current VMM; otherwise restores use the legacy window.
     let dax_window_bytes = vm.pid.zip(vm.pid_start_time).and_then(|(pid, start)| {
         crate::agent::virtiofs::running_window(&crate::agent::vm_data_dir(name), pid as u32, start)
     });
     Ok(Some(CheckpointPackedLayers {
-        artifact_sha256: digest.trim_start_matches("sha256:").to_string(),
-        footer_checksum: footer.checksum,
+        artifact_sha256,
+        footer_checksum,
         registry_ref: vm.source_registry_ref.clone(),
         dax_window_bytes,
     }))
@@ -4837,8 +5401,12 @@ fn restore_extract_filter_with_rootfs(
 pub fn materialize_pack_layers_with_options(
     name: &str,
     sidecar: &Path,
-    options: smolvm_pack::extract::SharedExtractOptions,
+    mut options: smolvm_pack::extract::SharedExtractOptions,
 ) -> Result<()> {
+    // The machine boots this host's agent. One restored while it runs may have
+    // the image's layers mounted as the host unpacked them, or its own copy of
+    // them: the entry chosen for this version serves both.
+    options.agent_version = Some(env!("CARGO_PKG_VERSION"));
     let cache_dir = crate::agent::machine_layers_cache_dir(name);
     let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
         .map_err(|error| Error::agent("read sidecar footer", error.to_string()))?;
@@ -4873,9 +5441,15 @@ pub fn materialize_pack_layers_with_options(
         std::fs::create_dir_all(&cache_dir)
             .map_err(|error| Error::agent("point at prepared checkpoint", error.to_string()))?;
         // Beside the machine's data, which its VMM may own: replaced, never
-        // written through a link at the name.
+        // written through a link at the name, and kept from that owner as a
+        // lease's pointer is (one handed to it would not be followed).
         let pointer = crate::agent::shared_pack_pointer_path(&cache_dir);
-        crate::nofollow::replace_file(&pointer, prepared.as_os_str().as_encoded_bytes(), 0o644)
+        #[cfg(target_os = "linux")]
+        let published = crate::artifact_cache::atomic_publish_pointer(&pointer, &prepared);
+        #[cfg(not(target_os = "linux"))]
+        let published =
+            crate::nofollow::replace_file(&pointer, prepared.as_os_str().as_encoded_bytes(), 0o644);
+        published
             .map_err(|error| Error::agent("point at prepared checkpoint", error.to_string()))?;
         return Ok(());
     }
@@ -4944,8 +5518,10 @@ pub fn validate_capture_profile(vm: &VmRecord, host_mounts: bool) -> Result<()> 
 
 /// [`validate_capture_profile`], and whether the capture stops the machine (a
 /// pause): its mighty volumes then stay where they are, attached to nothing
-/// until it is resumed, and need no capture of their own.
-fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -> Result<()> {
+/// until it is resumed, and need no capture of their own. A bucket or account
+/// filesystem goes along too: its client is in the saved memory and carries on
+/// as the same writer, which a copy that runs beside the original must not.
+fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, stops: bool) -> Result<()> {
     let mut unsupported = Vec::new();
     if vm.network_backend == Some(crate::network::NetworkBackend::Host) {
         unsupported.push("host networking");
@@ -4956,8 +5532,8 @@ fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -
     if !vm.published_sockets.is_empty() {
         unsupported.push("published sockets");
     }
-    if !vm.remote_volumes.is_empty() {
-        unsupported.push("remote volumes");
+    if !vm.remote_volumes.is_empty() && !stops {
+        unsupported.push("a mounted filesystem or bucket");
     }
     if !vm.secret_refs.is_empty() {
         unsupported.push("host secret references");
@@ -5005,10 +5581,11 @@ fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -
     if unsupported.is_empty() {
         return Ok(());
     }
-    Err(Error::config(
+    // The machine's own settings, not a fault: nothing was saved and it runs on.
+    Err(Error::agent_conflict(
         "checkpoint machine",
         format!(
-            "the initial portable checkpoint profile does not support {}; stop or detach these resources before capture",
+            "a running machine cannot be saved with {}; `machine stop` keeps its disks",
             unsupported.join(", ")
         ),
     ))
@@ -5383,6 +5960,24 @@ fn checkpoint_disk_roles(cache: bool) -> Vec<(&'static str, &'static str)> {
     roles
 }
 
+/// The storage disk of a machine that keeps it on a volume, as a checkpoint
+/// carries it: one raw image of what the volume held, `size` bytes long.
+#[cfg(unix)]
+fn copied_storage_disk(size: u64) -> Result<CheckpointDisk> {
+    Ok(CheckpointDisk {
+        role: "storage".to_string(),
+        files: vec![CheckpointDiskFile {
+            asset: CheckpointAsset {
+                path: "checkpoint/disks/storage/0".to_string(),
+                size,
+                sha256: String::new(),
+            },
+            target: disk_target("storage", 0, "raw")?,
+            format: "raw".to_string(),
+        }],
+    })
+}
+
 fn disk_target(role: &str, index: usize, format: &str) -> Result<String> {
     if index == 0 {
         return match (role, format) {
@@ -5447,6 +6042,9 @@ fn inspect_qcow2(path: &Path) -> Result<(Option<String>, Option<String>)> {
 /// header is the checkpoint author's, and later work on the disk (a branch
 /// compacting its chain) costs in proportion to it.
 const MAX_RESTORED_DISK_BYTES: u64 = 16 << 40;
+
+/// Largest volume a restored machine may have as its storage disk: 1 PiB.
+const MAX_VOLUME_BYTES: u64 = 1 << 50;
 
 /// The virtual size a qcow2 header declares.
 fn qcow2_declared_size(path: &Path) -> Result<u64> {
@@ -6215,19 +6813,23 @@ impl LayerPins {
         })
     }
 
-    /// Pin `source` as the layer at `archive_path` when another machine owns
-    /// it. `false` means the caller packs it as before.
+    /// Pin another machine's layer or a service-owned immutable restore base.
+    /// `false` means the caller packs it as before.
     fn pin(
         &mut self,
         source: &Path,
         admitted: &crate::disk_grants::Admitted,
+        layer: &std::fs::File,
         archive_path: &str,
         next_target: Option<&str>,
     ) -> Result<bool> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        // The machine's own layers are its to change; another's are immutable.
+        // A restore may put a link to an immutable base inside the VM
+        // directory. Check the admitted descriptor, never a filename pattern.
         match source.canonicalize() {
             Ok(source) if !source.starts_with(&self.vm_data) => {}
+            #[cfg(target_os = "linux")]
+            Ok(_) if next_target.is_none() && crate::process::is_checkpoint_backing(layer) => {}
             _ => return Ok(false),
         }
         // Created on the first attempt, not the first success: a layer that cannot
@@ -6249,6 +6851,13 @@ impl LayerPins {
         refuse_unadmitted_link(&self.dir.join(&pin), admitted)?;
         let metadata = std::fs::metadata(self.dir.join(&pin))
             .map_err(|error| Error::agent("pin paused layers", error.to_string()))?;
+        let original = layer.metadata()?;
+        if (original.dev(), original.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(Error::agent(
+                "pin paused layers",
+                "backing changed while pinning",
+            ));
+        }
         self.layers.push(PinnedLayer {
             archive_path: archive_path.to_string(),
             pin,
@@ -6299,6 +6908,7 @@ impl LayerPins {
         &mut self,
         _: &Path,
         _: &crate::disk_grants::Admitted,
+        _: &std::fs::File,
         _: &str,
         _: Option<&str>,
     ) -> Result<bool> {
@@ -6351,6 +6961,48 @@ pub(crate) enum PausedExport {
     Build(PausedExportBuild),
 }
 
+impl PausedExport {
+    /// Caller holds the saved-execution and fork-source locks until all inputs are pinned.
+    pub(crate) fn prepare(record: &VmRecord) -> Result<Self> {
+        if record.state != RecordState::Paused || record.is_process_alive() {
+            return Err(Error::agent_conflict(
+                "download paused checkpoint",
+                "machine must be paused",
+            ));
+        }
+        let path = record.paused_checkpoint.as_deref().ok_or_else(|| {
+            Error::agent_conflict(
+                "download paused checkpoint",
+                "machine has no saved execution",
+            )
+        })?;
+        verified_sidecar_footer(path)?;
+        // A download leaves the host, so it carries the layers a pause pinned.
+        // Only linking its inputs needs the locks: building it can take as long
+        // as the pause did, and a resume waiting on them waited that long too.
+        prepare_paused_export(&crate::agent::vm_data_dir(&record.name), path)
+    }
+
+    /// Publish only a complete file, without overwriting an existing checkpoint.
+    pub(crate) fn write_to(self, output: &Path) -> Result<()> {
+        let parent = output
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let stage = tempfile::tempdir_in(parent)?;
+        let path = stage.path().join("export.smolcheckpoint");
+        match self {
+            Self::Ready(mut source) => {
+                let mut dest = create_private_file(&path)?;
+                std::io::copy(&mut source, &mut dest)?;
+            }
+            Self::Build(build) => build.pack_to(&path)?,
+        }
+        std::fs::hard_link(path, output)?;
+        Ok(())
+    }
+}
+
 /// A complete artifact's inputs, linked where nothing else touches them: the
 /// pause artifact and its pinned layers. Building from these needs none of the
 /// machine's locks, so a resume does not wait out the extract and repack.
@@ -6380,6 +7032,13 @@ pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<P
     // An artifact whose manifest cannot be read here is handed on as it is,
     // as before: building the export reads it again and says why.
     let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact).ok();
+    if manifest
+        .as_ref()
+        .and_then(|m| m.checkpoint.as_ref())
+        .is_some_and(|cp| cp.volumes.iter().any(|v| v.moves && v.handoff.is_none()))
+    {
+        return Err(Error::agent("export paused checkpoint","the pause has no verified disk identity; check the volume daemon and capture a new pause"));
+    }
     let kept_source = match manifest.as_ref().and_then(|m| m.checkpoint.as_ref()) {
         Some(checkpoint) if checkpoint.memory_kept_beside => Some(
             kept_resume_inputs(vm_data, artifact, checkpoint)
@@ -6447,6 +7106,13 @@ pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<P
 impl PausedExportBuild {
     /// Build the complete artifact, open and already unlinked.
     pub(crate) fn build(self) -> Result<std::fs::File> {
+        let output = self.work.path().join("complete.smolcheckpoint");
+        self.pack_to(&output)?;
+        // The open file outlives the work directory.
+        Ok(std::fs::File::open(output)?)
+    }
+
+    fn pack_to(&self, output: &Path) -> Result<()> {
         let footer = ensure_checkpoint_layout(&self.artifact)?;
         let mut manifest = smolvm_pack::packer::read_manifest_from_sidecar(&self.artifact)
             .map_err(|error| Error::agent("read paused checkpoint", error.to_string()))?;
@@ -6481,16 +7147,14 @@ impl PausedExportBuild {
             }
             checkpoint.memory_kept_beside = false;
         }
-        let output = self.work.path().join("complete.smolcheckpoint");
         let collector = AssetCollector::new(staging)
             .map_err(|error| Error::agent("collect checkpoint assets", error.to_string()))?;
         Packer::new(manifest)
             .with_asset_collector(collector)
             .with_direct_artifact_io()
-            .pack_artifact(&output)
+            .pack_artifact(output)
             .map_err(|error| Error::agent("pack checkpoint", error.to_string()))?;
-        // The open file outlives the work directory.
-        Ok(std::fs::File::open(&output)?)
+        Ok(())
     }
 }
 
@@ -6666,7 +7330,7 @@ fn stage_disk_chains(
     checkpoint_dir: &Path,
     pins: Option<&mut LayerPins>,
 ) -> Result<(Vec<CheckpointDisk>, DeferredBackings)> {
-    stage_disk_chains_with_links(vm_data, checkpoint_dir, pins, None, None)
+    stage_disk_chains_with_links(vm_data, checkpoint_dir, pins, None, None, false, false)
 }
 
 /// Stage immutable qcow2 backing layers by hard link for stored captures;
@@ -6675,16 +7339,24 @@ fn stage_disk_chains(
 /// With `cache_base`, the machine's cache disk is captured too: its layers
 /// down to that shared base, which is not, the deepest naming
 /// [`CACHE_BASE_TARGET`] in its place.
+///
+/// With `storage_apart`, the storage disk is a volume and the caller stages
+/// it ([`copied_storage_disk`]); the file beside the volume is unused.
 fn stage_disk_chains_with_links(
     vm_data: &Path,
     checkpoint_dir: &Path,
     mut pins: Option<&mut LayerPins>,
     mut linked_heads: Option<&mut std::collections::HashMap<String, Vec<u8>>>,
     cache_base: Option<&Path>,
+    held_through_pack: bool,
+    storage_apart: bool,
 ) -> Result<(Vec<CheckpointDisk>, DeferredBackings)> {
     let mut disks = Vec::new();
     let mut deferred = DeferredBackings::default();
     for (role, raw_name) in checkpoint_disk_roles(cache_base.is_some()) {
+        if role == "storage" && storage_apart {
+            continue;
+        }
         let (mut source, initial_format) = crate::agent::resolve_disk_image(vm_data, raw_name);
         if !source.is_file() {
             continue;
@@ -6758,9 +7430,13 @@ fn stage_disk_chains_with_links(
                 None => None,
             };
             let pinned = match pins.as_deref_mut() {
-                Some(pins) if index > 0 => {
-                    pins.pin(&source, &admitted, &artifact_path, next_target.as_deref())?
-                }
+                Some(pins) if index > 0 => pins.pin(
+                    &source,
+                    &admitted,
+                    &layer,
+                    &artifact_path,
+                    next_target.as_deref(),
+                )?,
                 _ => false,
             };
             let linked = match (linked_heads.as_deref_mut(), next_target.as_deref()) {
@@ -6779,7 +7455,13 @@ fn stage_disk_chains_with_links(
                 "pinned"
             } else if linked {
                 "linked"
-            } else if cfg!(target_os = "linux") && index > 0 && format == "qcow2" {
+            } else if cfg!(target_os = "linux")
+                && ((index > 0 && format == "qcow2")
+                    || (held_through_pack && index == 0 && format == "raw"))
+            {
+                // A local pause holds the VMM until the archive is durable.
+                // Read its raw top from the admitted descriptor once. Live
+                // captures and retained trees need a separate frozen copy.
                 let file = layer
                     .try_clone()
                     .map_err(|error| Error::agent("stage checkpoint disk", error.to_string()))?;
@@ -6846,7 +7528,7 @@ fn stage_disk_chains_with_links(
             files,
         });
     }
-    if disks.len() != 2 + usize::from(cache_base.is_some()) {
+    if disks.len() != 2 + usize::from(cache_base.is_some()) - usize::from(storage_apart) {
         return Err(Error::agent(
             "stage checkpoint disk",
             "portable checkpoints require storage and overlay disks, and the cache disk of a machine with one",
@@ -6925,8 +7607,8 @@ struct DeferredBacking {
     next_target: Option<String>,
 }
 
-/// The qcow2 backing layers [`stage_disk_chains`] left to stage after the
-/// source resumes.
+/// Layers read through admitted descriptors. Writable raw tops are only
+/// eligible when the source stays paused for the entire pack.
 #[derive(Default)]
 #[must_use]
 struct DeferredBackings(Vec<DeferredBacking>);
@@ -7224,6 +7906,24 @@ fn validate_lineage_ids(checkpoint: &PortableCheckpointManifest) -> Result<()> {
     Ok(())
 }
 
+/// [`validate_compatibility`] for making a machine from `checkpoint`, which
+/// also needs its RAM in the file. A pause's own file leaves the RAM beside the
+/// paused machine, so only that machine's resume can use it; restored anywhere
+/// else it failed late, with a bare "No such file or directory".
+pub fn validate_restorable(checkpoint: &PortableCheckpointManifest) -> Result<()> {
+    validate_compatibility(checkpoint)?;
+    if checkpoint.memory_kept_beside {
+        return Err(Error::config(
+            "restore checkpoint",
+            "this file was saved by pausing a machine, and the machine's memory stayed on the \
+             computer that paused it; take a file that restores anywhere with `machine \
+             checkpoint`, or, if `smol machine move` uploaded this one, update smol and move \
+             the machine again",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate that a checkpoint may be restored by this host and runtime.
 pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result<()> {
     let required = match checkpoint.payload {
@@ -7285,6 +7985,7 @@ pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result
             .as_ref()
             .is_some_and(|host| host.archive.is_some()),
         &checkpoint.host_mounts,
+        !checkpoint.remote_volumes.is_empty(),
     );
     if checkpoint.device_profile != expected_profile {
         return Err(Error::agent(
@@ -7369,16 +8070,26 @@ pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result
             "checkpoint has invalid zero CPU or memory resources",
         ));
     }
-    if [checkpoint.storage_gib, checkpoint.overlay_gib]
-        .into_iter()
-        .flatten()
-        .any(|gib| gib.saturating_mul(1 << 30) > MAX_RESTORED_DISK_BYTES)
+    // A storage disk kept as a volume is not made here: it has the size the
+    // volume has, up to the largest there is.
+    let on_volume = checkpoint
+        .volumes
+        .iter()
+        .any(|volume| volume.target == crate::volume_spec::STORAGE_DISK);
+    let most_storage = if on_volume {
+        MAX_VOLUME_BYTES
+    } else {
+        MAX_RESTORED_DISK_BYTES
+    };
+    let past = |gib: Option<u64>, most| gib.is_some_and(|gib| gib.saturating_mul(1 << 30) > most);
+    if past(checkpoint.storage_gib, most_storage)
+        || past(checkpoint.overlay_gib, MAX_RESTORED_DISK_BYTES)
     {
         return Err(Error::agent(
             "restore checkpoint",
             format!(
                 "checkpoint disk sizes exceed the {} GiB limit for a restored disk",
-                MAX_RESTORED_DISK_BYTES >> 30
+                most_storage >> 30
             ),
         ));
     }
@@ -7568,6 +8279,29 @@ fn copy_verified(
         }
         Err(error) => Err(Error::agent("link checkpoint payload", error.to_string())),
     }
+}
+
+// Copying a read-only extraction across filesystems preserves its mode.
+// Only the new private disk may be made writable, never a shared backing.
+#[cfg(target_os = "linux")]
+fn writable_checkpoint_copy(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::agent(
+            "install checkpoint disk",
+            "expected a private disk copy",
+        ));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 fn copy_verified_sparse(source: &Path, destination: &Path, asset: &CheckpointAsset) -> Result<()> {
@@ -8125,7 +8859,7 @@ fn install_with_input(
         // guest booted with, so the restored VM maps at least that much.
         if let Some(packed) = &checkpoint.packed_layers {
             crate::agent::virtiofs::record_snapshot_window(
-                &partial,
+                &staging,
                 packed
                     .dax_window_bytes
                     .unwrap_or(crate::agent::virtiofs::LEGACY_PACKED_LAYERS_DAX_WINDOW),
@@ -8146,7 +8880,10 @@ fn install_with_input(
             #[cfg(unix)]
             if expected == crate::lazy_disk::MEMORY_ASSET {
                 if let Some(stored) = crate::lazy_disk::tree_source(extracted) {
-                    if crate::lazy_disk::memory_enabled() {
+                    // RAM handed over by the capturing host is not in the store.
+                    let handed_over = extracted.join(expected).exists()
+                        && crate::checkpoint_store::ChunkedFile::open(&stored, expected).is_err();
+                    if crate::lazy_disk::memory_enabled() && !handed_over {
                         // The VMM rebuilds RAM from the store as the guest
                         // touches it; nothing is copied before boot.
                         crate::lazy_disk::write_memory_descriptor(&stored, expected, &partial)
@@ -8276,6 +9013,7 @@ fn install_with_input(
                             staged_names.push(base_name);
                             tracing::info!(asset = %file.asset.path, elapsed_ms = started.elapsed().as_millis(), method = "cow_top", "checkpoint disk installed");
                         } else {
+                            writable_checkpoint_copy(&staged_base)?;
                             std::fs::rename(&staged_base, &staged).map_err(|error| {
                                 Error::agent("stage checkpoint disk", error.to_string())
                             })?;
@@ -8318,6 +9056,7 @@ fn install_with_input(
                             }
                             // Not shared with the cache, so it's a private copy
                             // already: use it as the writable top.
+                            writable_checkpoint_copy(&staged_layer)?;
                             std::fs::rename(&staged_layer, &staged).map_err(|error| {
                                 Error::agent("stage checkpoint disk", error.to_string())
                             })?;
@@ -8335,6 +9074,8 @@ fn install_with_input(
                         // The active top layer is writable after resume and must
                         // never alias the immutable extraction cache.
                         copy_verified_sparse(&source, &staged, &file.asset)?;
+                        #[cfg(target_os = "linux")]
+                        writable_checkpoint_copy(&staged)?;
                     } else {
                         // Backings remain immutable. Linking them avoids scanning
                         // tens of GiB of sparse holes during every import.
@@ -8553,7 +9294,9 @@ pub fn give_up_lost_pause(name: &str) -> Result<bool> {
     })?;
     let vm_data = crate::agent::vm_data_dir(name);
     #[cfg(unix)]
-    crate::mighty_volume::forget_pause_lost(&vm_data);
+    if let Err(error) = crate::mighty_volume::forget_pause(&vm_data) {
+        tracing::warn!(%error, "could not remove a given-up pause's volume marks");
+    }
     if let Some(path) = artifact {
         if let Err(error) = std::fs::remove_file(&path) {
             tracing::warn!(%error, path = %path.display(), "could not remove a given-up pause's artifact");
@@ -8972,6 +9715,7 @@ pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
         memory_kept_beside: false,
         volumes: Vec::new(),
         host_mounts: Vec::new(),
+        remote_volumes: Vec::new(),
         version: FORMAT_VERSION,
         runtime_abi: RUNTIME_ABI.to_string(),
         host_platform: crate::platform::Platform::current()
@@ -9976,6 +10720,7 @@ mod tests {
             .pin(
                 &unlinkable,
                 &crate::disk_grants::Admitted::unchecked(),
+                &std::fs::File::open(&unlinkable).unwrap(),
                 "disks/storage/1",
                 None
             )
@@ -9984,6 +10729,7 @@ mod tests {
             .pin(
                 &layer,
                 &crate::disk_grants::Admitted::unchecked(),
+                &std::fs::File::open(&layer).unwrap(),
                 "disks/overlay/1",
                 None
             )
@@ -10814,6 +11560,7 @@ mod tests {
             memory_kept_beside: false,
             volumes: Vec::new(),
             host_mounts: Vec::new(),
+            remote_volumes: Vec::new(),
             version: FORMAT_VERSION,
             runtime_abi: RUNTIME_ABI.to_string(),
             host_platform: crate::platform::Platform::current()
@@ -11077,6 +11824,27 @@ mod tests {
             std::fs::metadata(&first).unwrap().ino(),
             std::fs::metadata(&second).unwrap().ino()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writable_checkpoint_copy_never_changes_shared_backings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let link = dir.path().join("link");
+        let top = dir.path().join("top");
+        std::fs::write(&base, b"original").unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::hard_link(&base, &link).unwrap();
+        assert!(writable_checkpoint_copy(&link).is_err());
+        std::fs::copy(&base, &top).unwrap();
+        writable_checkpoint_copy(&top).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&top), 0o600);
+        assert_eq!(mode(&base), 0o444);
+        std::fs::write(&top, b"changed").unwrap();
+        assert_eq!(std::fs::read(&base).unwrap(), b"original");
     }
 
     #[cfg(target_os = "linux")]
@@ -11427,6 +12195,47 @@ mod tests {
             "qcow2",
         );
         bytes
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pause_packs_sparse_raw_tops_from_the_admitted_files() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        let staging = dir.path().join("staging");
+        let checkpoint = staging.join("checkpoint");
+        let end = 4 << 20;
+        for role in ["storage", "overlay"] {
+            let file = std::fs::File::create(vm.join(format!("{role}.raw"))).unwrap();
+            file.write_all_at(role.as_bytes(), 0).unwrap();
+            file.write_all_at(b"tail", end).unwrap();
+        }
+        let (disks, deferred) =
+            stage_disk_chains_with_links(&vm, &checkpoint, None, None, None, true, false).unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(deferred.0.len(), 2);
+        for disk in &disks {
+            assert!(!staging.join(&disk.files[0].asset.path).exists());
+            // A replacement at the original path must never enter the archive.
+            let path = vm.join(&disk.files[0].target);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(path, b"replacement").unwrap();
+        }
+        let mut collector = AssetCollector::new(staging).unwrap();
+        deferred.pack_from_source(&mut collector).unwrap();
+        let archive = dir.path().join("assets.tar.zst");
+        collector.compress(&archive, false).unwrap();
+        let out = dir.path().join("out");
+        smolvm_pack::assets::decompress_assets_from_file(&archive, &out).unwrap();
+        for disk in disks {
+            let bytes = std::fs::read(out.join(&disk.files[0].asset.path)).unwrap();
+            assert_eq!(&bytes[..7], disk.role.as_bytes());
+            assert!(bytes[7..end as usize].iter().all(|b| *b == 0));
+            assert_eq!(&bytes[end as usize..], b"tail");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -11923,6 +12732,7 @@ mod tests {
             .pin(
                 &vm.join("own.raw"),
                 &crate::disk_grants::Admitted::unchecked(),
+                &std::fs::File::open(vm.join("own.raw")).unwrap(),
                 "checkpoint/disks/storage/1",
                 None
             )
@@ -11933,6 +12743,40 @@ mod tests {
             paused_layers_owner(&paused_layers_dir(&vm).unwrap()),
             Some("vm")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_pause_only_pins_marked_service_backings() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let vm = root.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        let path = vm.join("base.raw");
+        std::fs::write(&path, b"verified").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let admitted = crate::disk_grants::Admitted::unchecked();
+        let mut pins = LayerPins::new(&vm).unwrap();
+        let asset = "checkpoint/disks/storage/1";
+        file.set_permissions(std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        assert!(!pins.pin(&path, &admitted, &file, asset, None).unwrap());
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        if !crate::process::mark_checkpoint_backing(&file).unwrap() {
+            return;
+        }
+        assert!(!pins.pin(&path, &admitted, &file, asset, None).unwrap());
+        file.set_permissions(std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        let pinned = pins.pin(&path, &admitted, &file, asset, None).unwrap();
+        assert_eq!(pinned, crate::process::vm_uid_drop_active());
+        if pinned {
+            std::fs::remove_file(path).unwrap();
+            let output = root.path().join("restored");
+            install_pinned_layer_from(&pins.dir, &pins.layers[0], &output).unwrap();
+            assert_eq!(std::fs::read(output.join(asset)).unwrap(), b"verified");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -12051,6 +12895,83 @@ mod tests {
             b"archive"
         );
         assert!(kept_resume_inputs(vm, &artifact, &checkpoint).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exporting_a_local_pause_packs_ram_and_preserves_the_resume_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("machine");
+        std::fs::create_dir(&vm).unwrap();
+        let pause = vm.join("pause.smolcheckpoint");
+        let (assets, mut checkpoint) = installable_checkpoint();
+        checkpoint.memory_kept_beside = true;
+        let memory = assets.path().join(&checkpoint.memory.path);
+        let bytes = std::fs::read(&memory).unwrap();
+        std::fs::remove_file(memory).unwrap();
+        let mut manifest = smolvm_pack::format::PackManifest::new(
+            "vm://bare".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            checkpoint.host_platform.clone(),
+        );
+        manifest.checkpoint = Some(checkpoint.clone());
+        Packer::new(manifest)
+            .with_asset_collector(AssetCollector::new(assets.path().to_path_buf()).unwrap())
+            .pack_artifact(&pause)
+            .unwrap();
+
+        let refused = validate_restorable(&checkpoint).unwrap_err().to_string();
+        assert!(refused.contains("memory stayed on"), "{refused}");
+        validate_compatibility(&checkpoint).expect("its own machine still resumes from it");
+
+        assert!(prepare_paused_export(&vm, &pause).is_err());
+        let (kept, mut image) = KeptResume::begin(&vm).unwrap();
+        image.write_all(&bytes).unwrap();
+        drop(image);
+        kept.finish(true, &assets.path().join(ASSET_DIR), &pause);
+        wait_for_kept_resume_publication();
+
+        let output = dir.path().join("move.smolcheckpoint");
+        prepare_paused_export(&vm, &pause)
+            .unwrap()
+            .write_to(&output)
+            .unwrap();
+        assert!(kept_resume_inputs(&vm, &pause, &checkpoint).is_some());
+        remove_paused_resume(&vm).unwrap();
+        std::fs::remove_file(pause).unwrap();
+
+        let exported = smolvm_pack::packer::read_manifest_from_sidecar(&output).unwrap();
+        validate_restorable(&exported.checkpoint.unwrap()).unwrap();
+        let extracted = dir.path().join("other-host");
+        let footer = verified_sidecar_footer(&output).unwrap();
+        smolvm_pack::extract::extract_checkpoint_sidecar(
+            &output,
+            &extracted,
+            &footer,
+            &[],
+            &[PathBuf::from(&checkpoint.memory.path)],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(extracted.join(checkpoint.memory.path)).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn exporting_a_complete_pause_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pause = dir.path().join("pause");
+        let output = dir.path().join("export");
+        std::fs::write(&pause, b"original").unwrap();
+        let export = || PausedExport::Ready(std::fs::File::open(&pause).unwrap()).write_to(&output);
+        export().unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"original");
+        std::fs::write(&output, b"other").unwrap();
+        assert!(export().is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"other");
+        assert_eq!(std::fs::read(&pause).unwrap(), b"original");
     }
 
     #[cfg(unix)]
@@ -12496,6 +13417,19 @@ mod tests {
         // A pack source is recorded in the checkpoint and reattached on restore.
         record.mounts.clear();
         validate_capture_profile(&record, false).unwrap();
+
+        // A machine with a bucket or filesystem mounted is saved only when it
+        // stops there: two running copies would be the same writer.
+        record.remote_volumes =
+            vec![crate::remote_volume::from_parts("s3://bucket", "/data", false).unwrap()];
+        validate_capture_profile_of(&record, true, true).unwrap();
+        let refused = validate_capture_profile(&record, true).unwrap_err();
+        assert!(refused.to_string().contains("filesystem or bucket"));
+        assert!(matches!(
+            crate::api::error::ApiError::from(refused),
+            crate::api::error::ApiError::Conflict(_)
+        ));
+        record.remote_volumes.clear();
         record.source_smolmachine = Some("/tmp/source.smolmachine".to_string());
         validate_capture_profile(&record, false).unwrap();
     }
@@ -12561,6 +13495,22 @@ mod tests {
         // the manifest's own sizes are held to the same limit
         let mut checkpoint = minimal_checkpoint_manifest();
         checkpoint.storage_gib = Some((MAX_RESTORED_DISK_BYTES >> 30) + 1);
+        assert!(validate_compatibility(&checkpoint).is_err());
+        // unless the disk is a volume, which is not made here
+        checkpoint
+            .volumes
+            .push(smolvm_pack::format::CheckpointVolume {
+                name: "kept".into(),
+                snapshot: String::new(),
+                target: crate::volume_spec::STORAGE_DISK.into(),
+                read_only: false,
+                filesystem: "xfs".into(),
+                moves: false,
+                handoff: None,
+            });
+        checkpoint.storage_gib = Some(1 << 20);
+        validate_compatibility(&checkpoint).unwrap();
+        checkpoint.storage_gib = Some((1 << 20) + 1);
         assert!(validate_compatibility(&checkpoint).is_err());
         checkpoint.storage_gib = Some(20);
         checkpoint.overlay_gib = Some(u64::MAX);
@@ -12741,7 +13691,7 @@ mod tests {
                 mount.recorded_ownership = recorded;
                 mount.owner = owner;
                 let profile =
-                    checkpoint_device_profile(packed, archive, std::slice::from_ref(&mount));
+                    checkpoint_device_profile(packed, archive, std::slice::from_ref(&mount), false);
                 assert_eq!(
                     profile,
                     if recorded || owner.is_some() {
@@ -12883,6 +13833,33 @@ mod tests {
         // this host's archive.
         let workload = checkpoint_workload(&record.name, &record).unwrap();
         assert_eq!(workload.image, "python:3.12-slim-bookworm@sha256:feedface");
+    }
+
+    #[test]
+    fn evicted_pack_needs_an_exact_extraction_and_registry_source() {
+        use smolvm_pack::extract;
+        let root = tempfile::tempdir().unwrap();
+        let shared = extract::shared_pack_dir(root.path(), 0x1234);
+        let digest = "a".repeat(64);
+        let missing = root.path().join(format!("sha256_{digest}"));
+        let source = Some("registry.example/team/app:latest");
+        std::fs::create_dir_all(shared.join("layers")).unwrap();
+        std::fs::write(extract::shared_artifact_sha256_path(&shared), &digest).unwrap();
+        assert!(evicted_registry_pack(&missing, &shared, source).is_none());
+        extract::mark_extracted(&shared).unwrap();
+        assert!(evicted_registry_pack(&missing, &shared, source).is_none());
+        std::fs::create_dir(shared.join("layers/base")).unwrap();
+        assert_eq!(
+            evicted_registry_pack(&missing, &shared, source),
+            Some((digest, 0x1234))
+        );
+        assert!(evicted_registry_pack(&missing, &shared, None).is_none());
+        std::fs::write(
+            extract::shared_artifact_sha256_path(&shared),
+            "b".repeat(64),
+        )
+        .unwrap();
+        assert!(evicted_registry_pack(&missing, &shared, source).is_none());
     }
 
     #[test]
@@ -13037,6 +14014,98 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("integrity"));
+    }
+
+    // A checkpoint without an archive names the registry image the host fetches
+    // for its guest. The file's author picks that reference, so a login saved
+    // on this host must not be what fetches it.
+    #[test]
+    fn a_checkpoint_named_image_is_fetched_without_this_hosts_registry_login() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const CHILD: &str = "SMOLVM_TEST_CHECKPOINT_IMAGE_LOGIN";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "portable_checkpoint::tests::a_checkpoint_named_image_is_fetched_without_this_hosts_registry_login",
+                    "--nocapture",
+                ])
+                .env(CHILD, isolated.path().join("config.toml"))
+                .env("SMOLVM_CONFIG", isolated.path().join("config.toml"))
+                .env("SMOLVM_DATA_DIR", isolated.path())
+                .env("HOME", isolated.path())
+                .env("XDG_CACHE_HOME", isolated.path().join("cache"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(MockServer::start());
+        // A private registry: the image is there for the saved login only.
+        let manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#;
+        runtime.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/v2/team/private/manifests/v1"))
+                .and(header("authorization", "Bearer host-secret"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                        .set_body_bytes(manifest.to_vec()),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+                .with_priority(5)
+                .mount(&server)
+                .await;
+        });
+        let registry = server.uri().strip_prefix("http://").unwrap().to_string();
+        std::fs::write(
+            std::env::var_os(CHILD).unwrap(),
+            format!(
+                "[images.registries.\"{registry}\"]\nusername = \"token\"\npassword = \"host-secret\"\n[machines.registries.\"{registry}\"]\n"
+            ),
+        )
+        .unwrap();
+        let reference = format!("{registry}/team/private:v1");
+
+        let mut checkpoint = minimal_checkpoint_manifest();
+        checkpoint.host_image = Some(CheckpointHostImage {
+            reference: reference.clone(),
+            config_digest: format!("sha256:{}", "0".repeat(64)),
+            archive_size: 1,
+            archive_mtime: 1,
+            archive: None,
+        });
+        let error = fetch_checkpoint_host_image_blocking(&checkpoint)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("for the restored machine's image"),
+            "{error}"
+        );
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        assert!(!requests.is_empty(), "the registry was never asked");
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.headers.contains_key("authorization")),
+            "the checkpoint's image was requested with this host's login"
+        );
+
+        // The same login does open the image to a pull this host's user asks for.
+        runtime
+            .block_on(crate::image_store::authorized_digest(
+                &reference,
+                &crate::registry::PullAuth::FromConfig,
+            ))
+            .expect("the saved login is the one the registry accepts");
     }
 
     #[test]
@@ -13204,6 +14273,8 @@ mod tests {
                 None,
                 None,
                 Some(&base.canonicalize().unwrap()),
+                false,
+                false,
             )
             .unwrap();
             let roles: Vec<_> = disks.iter().map(|disk| disk.role.as_str()).collect();
@@ -13274,6 +14345,8 @@ mod tests {
             None,
             None,
             Some(&other.canonicalize().unwrap()),
+            false,
+            false,
         ) else {
             panic!("a cache layer over another base was captured");
         };

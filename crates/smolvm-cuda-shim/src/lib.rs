@@ -230,6 +230,11 @@ struct ShimState {
     /// Primary-context handle per device (retain is refcounted host-side; the
     /// app-visible handle stays stable per device as the real driver's does).
     primary_ctx: HashMap<i32, u64>,
+    /// The app's outstanding `cuDevicePrimaryCtxRetain`s per device. The host
+    /// holds one retain for all of them, taken by the first and given back by
+    /// the release that pairs with it: the host refuses a release its session
+    /// has no retain for.
+    primary_retains: HashMap<i32, u32>,
     context_devices: HashMap<u64, i32>,
     /// Process-global "current context" stack (bottom = cuCtxSetCurrent slot).
     ctx_stack: Vec<u64>,
@@ -323,6 +328,7 @@ fn ensure_connected(guard: &mut Option<ShimState>) -> Result<(), c_int> {
         client,
         param_sizes: HashMap::new(),
         primary_ctx: HashMap::new(),
+        primary_retains: HashMap::new(),
         context_devices: HashMap::new(),
         ctx_stack: Vec::new(),
         graph_node_counts: HashMap::new(),
@@ -1324,11 +1330,19 @@ pub extern "C" fn cuStreamIsCapturing_ptsz(stream: *mut c_void, status: *mut c_i
 #[no_mangle]
 pub extern "C" fn cuDevicePrimaryCtxRetain(pctx: *mut *mut c_void, device: c_int) -> c_int {
     let r = with_state(|s| {
-        if let Some(&h) = s.primary_ctx.get(&device) {
+        // While the app holds a retain the host does too: count this one and
+        // hand back the same handle. After the last release the host's retain
+        // is gone, so the next one has to take it again.
+        if let (Some(&h), Some(count)) = (
+            s.primary_ctx.get(&device),
+            s.primary_retains.get_mut(&device),
+        ) {
+            *count += 1;
             return Ok(h);
         }
         let h = s.client.primary_ctx_retain(device)?;
         s.primary_ctx.insert(device, h);
+        s.primary_retains.insert(device, 1);
         s.context_devices.insert(h, device);
         Ok(h)
     });
@@ -1353,7 +1367,20 @@ pub extern "C" fn cuDevicePrimaryCtxRetain(pctx: *mut *mut c_void, device: c_int
 
 #[no_mangle]
 pub extern "C" fn cuDevicePrimaryCtxRelease_v2(device: c_int) -> c_int {
-    ret(with_state(|s| s.client.primary_ctx_release(device)))
+    ret(with_state(|s| {
+        // Retains past the first never reached the host (see
+        // cuDevicePrimaryCtxRetain), so neither do their releases: only the
+        // last one gives up the host's retain. One the app holds no retain
+        // for is forwarded as it is, for the host to refuse.
+        if let Some(count) = s.primary_retains.get_mut(&device) {
+            if *count > 1 {
+                *count -= 1;
+                return Ok(());
+            }
+            s.primary_retains.remove(&device);
+        }
+        s.client.primary_ctx_release(device)
+    }))
 }
 
 #[no_mangle]

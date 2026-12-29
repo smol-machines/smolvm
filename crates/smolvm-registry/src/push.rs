@@ -9,8 +9,8 @@
 
 use crate::client::RegistryClient;
 use crate::{
-    OciDescriptor, OciIndex, OciIndexManifest, OciManifest, OciPlatform, Result, CONFIG_MEDIA_TYPE,
-    INDEX_MEDIA_TYPE, LAYER_MEDIA_TYPE, MANIFEST_MEDIA_TYPE,
+    OciDescriptor, OciIndex, OciIndexManifest, OciManifest, OciPlatform, RegistryError, Result,
+    CONFIG_MEDIA_TYPE, INDEX_MEDIA_TYPE, LAYER_MEDIA_TYPE, MANIFEST_MEDIA_TYPE,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -30,6 +30,12 @@ pub struct PushResult {
     /// The per-platform tag the manifest was also tagged under (e.g.
     /// `latest-linux-amd64`).
     pub platform_tag: String,
+}
+
+/// The `os` or `architecture` of a pack's platform as it may appear in the
+/// per-platform tag: a plain word such as `linux`, `amd64` or `riscv64`.
+fn is_platform_word(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Push a `.smolmachine` sidecar to the registry.
@@ -69,6 +75,17 @@ pub async fn push(
 
     // 2. Parse PackManifest from the footer to use as OCI config.
     let manifest = smolvm_pack::read_manifest_from_sidecar(smolmachine_path)?;
+    // The platform is the pack's own claim, and its os and architecture are
+    // formatted into the per-platform tag's manifest URL, where `..` and `\`
+    // would steer the request to another tag or repository. Refuse it before
+    // anything is uploaded.
+    let platform = OciPlatform::parse(&manifest.platform);
+    if !is_platform_word(&platform.os) || !is_platform_word(&platform.architecture) {
+        return Err(RegistryError::InvalidManifest(format!(
+            "pack platform {:?} is not a plain os/architecture pair",
+            manifest.platform
+        )));
+    }
     let config_json = serde_json::to_vec_pretty(&manifest)?;
 
     // 3. Upload the sidecar as the layer blob: a SINGLE streamed request first,
@@ -137,7 +154,6 @@ pub async fn push(
     //    arch`); keying on `host_platform` made artifacts built on macOS index
     //    as `darwin/arm64`, which pull could never select. On Linux builders
     //    `platform == host_platform`, so this is a no-op there.
-    let platform = OciPlatform::parse(&manifest.platform);
     let platform_tag = format!("{reference}-{}-{}", platform.os, platform.architecture);
     tracing::info!(digest = %manifest_digest, platform = %platform.label(), "uploading manifest...");
     client
@@ -184,4 +200,99 @@ pub async fn push(
         platform: platform.label(),
         platform_tag,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smolvm_pack::{PackManifest, Packer};
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A sidecar with no assets whose manifest claims `platform`.
+    fn sidecar_with_platform(dir: &Path, platform: &str) -> std::path::PathBuf {
+        let manifest = PackManifest::new(
+            "docker.io/vendor/tool:1".to_string(),
+            "none".to_string(),
+            platform.to_string(),
+            "linux/amd64".to_string(),
+        );
+        let sidecar = dir.join("tool.smolmachine");
+        Packer::new(manifest).pack_artifact(&sidecar).unwrap();
+        sidecar
+    }
+
+    #[tokio::test]
+    async fn a_pack_platform_that_could_reshape_the_tag_url_is_refused() {
+        for platform in [
+            r"linux/amd64\..\prod",
+            r"linux/amd64\..\..\..\..\other\repo\manifests\prod",
+            r"linux\..\prod/amd64",
+            "linux/..",
+            "linux/amd64?x=1",
+            "linux/amd64#",
+            "linux/%2e%2e",
+            "linux/amd64 ",
+            "linux/",
+            "/amd64",
+            "",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sidecar = sidecar_with_platform(tmp.path(), platform);
+            let server = MockServer::start().await;
+            let client = RegistryClient::new(server.uri());
+
+            let err = push(&client, "team/app", "evaluation", &sidecar)
+                .await
+                .expect_err(platform);
+            assert!(
+                matches!(err, RegistryError::InvalidManifest(_)),
+                "{platform:?}: {err}"
+            );
+            // Refused before the registry is contacted at all.
+            assert!(
+                server.received_requests().await.unwrap().is_empty(),
+                "{platform:?} reached the registry"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_platform_is_pushed_under_its_own_tag() {
+        for (platform, platform_tag) in [
+            ("linux/amd64", "evaluation-linux-amd64"),
+            ("linux/aarch64", "evaluation-linux-arm64"),
+            ("linux/arm/v7", "evaluation-linux-arm"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sidecar = sidecar_with_platform(tmp.path(), platform);
+            let server = MockServer::start().await;
+            // Both blobs are already present, so only manifests are written.
+            Mock::given(method("HEAD"))
+                .and(path_regex("^/v2/team/app/blobs/sha256:[0-9a-f]{64}$"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            for reference in ["sha256:[0-9a-f]{64}", platform_tag, "evaluation"] {
+                Mock::given(method("PUT"))
+                    .and(path_regex(format!("^/v2/team/app/manifests/{reference}$")))
+                    .respond_with(ResponseTemplate::new(201))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("GET"))
+                .and(path("/v2/team/app/manifests/evaluation"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            let client = RegistryClient::new(server.uri());
+
+            let pushed = push(&client, "team/app", "evaluation", &sidecar)
+                .await
+                .expect(platform);
+            assert_eq!(pushed.platform_tag, platform_tag);
+            // MockServer drop asserts each manifest was written exactly once.
+        }
+    }
 }

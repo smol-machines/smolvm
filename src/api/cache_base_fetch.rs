@@ -33,6 +33,8 @@ pub(crate) struct FetchPlan {
     pub streams: usize,
     /// Tries per part before the download fails.
     pub part_attempts: u32,
+    /// The wait before a part's second try; it doubles for each try after.
+    pub retry_base: Duration,
 }
 
 impl Default for FetchPlan {
@@ -43,7 +45,11 @@ impl Default for FetchPlan {
             // From a GCE worker to object storage, 32 x 16 MiB parts ran at
             // about 2 GB/s against 120 MB/s for one stream.
             streams: 32,
-            part_attempts: 3,
+            // One failed part fails the whole download, and the next try starts
+            // over: a 138 GB base is about 8,600 parts, so a few seconds of
+            // throttling must not use up a part's tries.
+            part_attempts: 6,
+            retry_base: Duration::from_millis(250),
         }
     }
 }
@@ -169,6 +175,7 @@ async fn fetch_parts(
     let file = Arc::new(file);
     let started = std::time::Instant::now();
     let landed = Arc::new(Landed::new(total.div_ceil(plan.part_bytes)));
+    let _guard = DownloadGuard(&landed);
     let hasher = {
         let (file, landed) = (file.clone(), landed.clone());
         tokio::task::spawn_blocking(move || hash_behind(&file, total, plan.part_bytes, &landed))
@@ -207,6 +214,16 @@ async fn fetch_parts(
 struct Landed {
     state: Mutex<LandedState>,
     changed: Condvar,
+}
+
+// The async downloader owns this guard. A blocking reader holds another
+// Arc, so dropping the last Arc cannot be relied on to wake that reader.
+struct DownloadGuard<'a>(&'a Landed);
+
+impl Drop for DownloadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
 }
 
 struct LandedState {
@@ -278,25 +295,42 @@ fn hash_behind(
     part_bytes: u64,
     landed: &Landed,
 ) -> std::io::Result<Option<String>> {
-    let parts = total.div_ceil(part_bytes);
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    if !read_behind(file, total, part_bytes, landed, |bytes| {
+        hasher.update(bytes)
+    })? {
+        return Ok(None);
+    }
+    Ok(Some(hex::encode(hasher.finish())))
+}
+
+/// Hand `each` the `total` bytes of `file` in order, as its parts land.
+/// `false` when the download is abandoned first.
+fn read_behind(
+    file: &std::fs::File,
+    total: u64,
+    part_bytes: u64,
+    landed: &Landed,
+    mut each: impl FnMut(&[u8]),
+) -> std::io::Result<bool> {
+    let parts = total.div_ceil(part_bytes);
     let mut buffer = vec![0_u8; 8 << 20];
     let mut offset = 0_u64;
     let mut have = 0_u64;
     while have < parts {
         let Some(now) = landed.wait_past(have) else {
-            return Ok(None);
+            return Ok(false);
         };
         let until = (now * part_bytes).min(total);
         while offset < until {
             let want = ((until - offset) as usize).min(buffer.len());
             read_exact_at(file, offset, &mut buffer[..want])?;
-            hasher.update(&buffer[..want]);
+            each(&buffer[..want]);
             offset += want as u64;
         }
         have = now;
     }
-    Ok(Some(hex::encode(hasher.finish())))
+    Ok(true)
 }
 
 /// Fill `buffer` from `offset` without a shared cursor, beside the writers.
@@ -345,25 +379,42 @@ pub(crate) async fn ranged_size(
 }
 
 /// Fetch the `total` bytes of `url` into `file` over parallel ranged requests,
-/// sizing it first. `what` names the download in errors; `sync` makes the file
-/// durable before returning, for a caller that keeps it.
-pub(crate) async fn fetch_parts_into(
+/// sizing it first, and hand `each` its bytes in order as the parts land, on a
+/// blocking thread: a caller that hashes them waits for the longer of the
+/// download and the hash rather than their sum. `file` must be readable.
+/// `what` names the download in errors.
+pub(crate) async fn fetch_parts_reading_behind(
     client: &reqwest::Client,
     url: &reqwest::Url,
     file: Arc<std::fs::File>,
     total: u64,
     plan: FetchPlan,
     what: &'static str,
-    sync: bool,
+    each: impl FnMut(&[u8]) + Send + 'static,
 ) -> Result<(), ApiError> {
-    fetch_all_parts(client, url, &file, total, plan, what, None).await?;
-    if !sync {
-        return Ok(());
+    let landed = Arc::new(Landed::new(total.div_ceil(plan.part_bytes)));
+    let _guard = DownloadGuard(&landed);
+    let read = {
+        let (file, landed) = (file.clone(), landed.clone());
+        tokio::task::spawn_blocking(move || {
+            read_behind(&file, total, plan.part_bytes, &landed, each)
+        })
+    };
+    let fetched = fetch_all_parts(client, url, &file, total, plan, what, Some(&landed)).await;
+    if fetched.is_err() {
+        // Nothing more lands: the reader stops instead of waiting for it.
+        landed.abandon();
     }
-    tokio::task::spawn_blocking(move || file.sync_all())
+    let read = read
         .await
-        .map_err(|e| ApiError::internal(format!("{what} sync task: {e}")))?
-        .map_err(|e| ApiError::internal(format!("sync {what}: {e}")))
+        .map_err(|e| ApiError::internal(format!("{what} read task: {e}")))?;
+    fetched?;
+    if !read.map_err(|e| ApiError::internal(format!("read {what} back: {e}")))? {
+        return Err(ApiError::internal(format!(
+            "{what} read stopped before it was whole"
+        )));
+    }
+    Ok(())
 }
 
 /// Size `file` to `total` and fill it from `url` over `plan.streams` ranged
@@ -446,16 +497,40 @@ async fn fetch_part(
                 .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
                 .send()
                 .await
-                .map_err(|e| e.without_url().to_string())?;
-            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(format!("range request returned {}", response.status()));
+                .map_err(|e| PartError::retry(e.without_url().to_string()))?;
+            let status = response.status();
+            if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                let message = format!("range request returned {status}");
+                // Throttling and server errors pass; any other answer (an
+                // expired signed URL, a missing object) is the same next time.
+                return Err(
+                    if status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    {
+                        PartError {
+                            message,
+                            retry: true,
+                            after: retry_after(response.headers()),
+                        }
+                    } else {
+                        PartError {
+                            message,
+                            retry: false,
+                            after: None,
+                        }
+                    },
+                );
             }
             let body = response
                 .bytes()
                 .await
-                .map_err(|e| e.without_url().to_string())?;
+                .map_err(|e| PartError::retry(e.without_url().to_string()))?;
             if body.len() as u64 != want {
-                return Err(format!("range returned {} of {want} bytes", body.len()));
+                return Err(PartError::retry(format!(
+                    "range returned {} of {want} bytes",
+                    body.len()
+                )));
             }
             Ok(body)
         }
@@ -469,9 +544,12 @@ async fn fetch_part(
                     .map_err(|e| ApiError::internal(format!("write {what}: {e}")));
             }
             Err(error) => {
-                last_error = error;
+                last_error = error.message;
+                if !error.retry {
+                    break;
+                }
                 if attempt < plan.part_attempts {
-                    tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+                    tokio::time::sleep(retry_delay(plan.retry_base, attempt, error.after)).await;
                 }
             }
         }
@@ -479,6 +557,50 @@ async fn fetch_part(
     Err(ApiError::internal(format!(
         "fetch {what} bytes {start}-{end}: {last_error}"
     )))
+}
+
+/// Why a part's try failed, and whether another try could succeed.
+struct PartError {
+    message: String,
+    retry: bool,
+    /// The wait the server asked for (`Retry-After`).
+    after: Option<Duration>,
+}
+
+impl PartError {
+    fn retry(message: String) -> Self {
+        Self {
+            message,
+            retry: true,
+            after: None,
+        }
+    }
+}
+
+/// A `Retry-After` given in seconds. The date form is not used by object
+/// stores and is ignored.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// The wait after a part's try `attempt` failed: what the server asked for, up
+/// to 30 s, else `base` doubled for each earlier try up to 8 s, jittered so
+/// parts throttled together do not all come back at once.
+fn retry_delay(base: Duration, attempt: u32, after: Option<Duration>) -> Duration {
+    if let Some(after) = after {
+        return after.min(Duration::from_secs(30));
+    }
+    let doubled = base
+        .saturating_mul(1 << attempt.saturating_sub(1).min(16))
+        .min(Duration::from_secs(8));
+    doubled.mul_f64(rand::random_range(0.5..=1.0))
 }
 
 /// Write `bytes` at `offset` without a shared cursor, so parts can be written
@@ -525,6 +647,16 @@ mod tests {
         body: Vec<u8>,
         ranges: bool,
         faults: Vec<(usize, u32)>,
+    ) -> (reqwest::Url, Arc<AtomicU64>) {
+        serve_failing_with(body, ranges, faults, "500 Internal Server Error").await
+    }
+
+    /// [`serve_failing`], answering a faulted part with `status`.
+    async fn serve_failing_with(
+        body: Vec<u8>,
+        ranges: bool,
+        faults: Vec<(usize, u32)>,
+        status: &'static str,
     ) -> (reqwest::Url, Arc<AtomicU64>) {
         let faults = Arc::new(Mutex::new(
             faults
@@ -573,9 +705,10 @@ mod tests {
                             })
                     });
                     let response = match range {
-                        _ if faulted => {
-                            b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec()
-                        }
+                        _ if faulted => format!(
+                            "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        )
+                        .into_bytes(),
                         Some((a, b)) if ranges => {
                             let b = b.min(body.len() - 1);
                             let mut r = format!(
@@ -617,6 +750,7 @@ mod tests {
         part_bytes: 1000,
         streams: 4,
         part_attempts: 2,
+        retry_base: Duration::from_millis(1),
     };
 
     #[tokio::test]
@@ -673,6 +807,45 @@ mod tests {
         assert_eq!(hasher.await.unwrap().unwrap(), Some(sha(&data)));
     }
 
+    #[test]
+    fn cancelled_download_releases_blocking_reader() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let released = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url =
+                reqwest::Url::parse(&format!("http://{}/base", listener.local_addr().unwrap()))
+                    .unwrap();
+            let file = Arc::new(tempfile::tempfile().unwrap());
+            let (feed, mut receiver) = tokio::sync::mpsc::channel::<()>(1);
+            let reader = tokio::spawn(async move {
+                fetch_parts_reading_behind(
+                    &reqwest::Client::new(),
+                    &url,
+                    file,
+                    1000,
+                    SMALL_PLAN,
+                    "checkpoint",
+                    move |_| {
+                        let _ = feed.try_send(());
+                    },
+                )
+                .await
+            });
+            // Hold the request open without sending any bytes. Aborting the
+            // download must drop the reader's sender, letting the hasher exit.
+            let (_socket, _) = listener.accept().await.unwrap();
+            reader.abort();
+            assert!(reader.await.unwrap_err().is_cancelled());
+            tokio::time::timeout(Duration::from_secs(3), receiver.recv()).await
+        });
+        // A regression must fail the test rather than hang runtime shutdown.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert_eq!(released.unwrap(), None);
+    }
+
     /// A part that fails and is fetched again is hashed once, from the bytes
     /// that were finally written.
     #[tokio::test]
@@ -688,6 +861,81 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), data);
         // The probe, eleven parts and the two that were asked for twice.
         assert_eq!(served.load(Ordering::Relaxed), 14);
+    }
+
+    /// A part refused for a while, as object storage throttling does, arrives
+    /// once the server lets it: tries back off instead of running out.
+    #[tokio::test]
+    async fn a_part_refused_for_a_while_still_arrives() {
+        let data = body(10_500);
+        let (url, _) = serve_failing(data.clone(), true, vec![(4000, 4)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.partial");
+        let plan = FetchPlan {
+            part_attempts: 6,
+            ..SMALL_PLAN
+        };
+        let digest = download(&reqwest::Client::new(), &url, &path, 1 << 20, plan)
+            .await
+            .unwrap();
+        assert_eq!(digest, sha(&data));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    /// A refusal that will be the same next time (an expired signed URL) fails
+    /// the part at once instead of spending its tries.
+    #[tokio::test]
+    async fn a_forbidden_part_is_not_tried_again() {
+        let (url, served) =
+            serve_failing_with(body(10_500), true, vec![(4000, u32::MAX)], "403 Forbidden").await;
+        let dir = tempfile::tempdir().unwrap();
+        let plan = FetchPlan {
+            part_attempts: 6,
+            streams: 1,
+            ..SMALL_PLAN
+        };
+        let failed = download(
+            &reqwest::Client::new(),
+            &url,
+            &dir.path().join("base.partial"),
+            1 << 20,
+            plan,
+        )
+        .await;
+        assert!(matches!(failed, Err(ApiError::Internal(_))), "{failed:?}");
+        // The probe, parts 0 to 3 once each, and part 4 once.
+        assert_eq!(served.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn a_retry_waits_what_the_server_asks_or_backs_off_with_jitter() {
+        let base = Duration::from_millis(250);
+        for _ in 0..100 {
+            let first = retry_delay(base, 1, None);
+            assert!(first >= base / 2 && first <= base, "{first:?}");
+            let late = retry_delay(base, 12, None);
+            assert!(
+                late >= Duration::from_secs(4) && late <= Duration::from_secs(8),
+                "{late:?}"
+            );
+        }
+        assert_eq!(
+            retry_delay(base, 1, Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            retry_delay(base, 1, Some(Duration::from_secs(600))),
+            Duration::from_secs(30)
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(7)));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(retry_after(&headers), None);
     }
 
     /// A part that never arrives fails the download, and the hash stops with
@@ -708,30 +956,71 @@ mod tests {
     }
 
     /// A checkpoint restore probes for ranges, then fetches into the upload file
-    /// it already created, without an fsync it does not need.
+    /// it already created, handed every byte in order as the parts land.
     #[tokio::test]
-    async fn a_checkpoint_is_fetched_in_parts_into_an_existing_file() {
+    async fn a_checkpoint_is_fetched_in_parts_and_read_in_order_as_they_land() {
         let data = body(10_500);
         let (url, served) = serve(data.clone(), true).await;
         let client = reqwest::Client::new();
         assert_eq!(ranged_size(&client, &url).await.unwrap(), Some(10_500));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("upload.smolcheckpoint");
-        let file = std::fs::File::create_new(&path).unwrap();
-        fetch_parts_into(
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let each = {
+            let read = read.clone();
+            move |bytes: &[u8]| read.lock().unwrap().extend_from_slice(bytes)
+        };
+        fetch_parts_reading_behind(
             &client,
             &url,
             Arc::new(file),
             10_500,
             SMALL_PLAN,
             "checkpoint",
-            false,
+            each,
         )
         .await
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert_eq!(*read.lock().unwrap(), data);
         // The probe plus eleven 1000-byte parts.
         assert_eq!(served.load(Ordering::Relaxed), 12);
+    }
+
+    /// A checkpoint part that never arrives fails the fetch instead of leaving
+    /// it waiting on a reader that waits for that part.
+    #[tokio::test]
+    async fn a_checkpoint_fetch_that_fails_does_not_wait_for_its_reader() {
+        let (url, _) = serve_failing(body(10_500), true, vec![(5000, u32::MAX)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upload.smolcheckpoint");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let failed = tokio::time::timeout(
+            Duration::from_secs(20),
+            fetch_parts_reading_behind(
+                &reqwest::Client::new(),
+                &url,
+                Arc::new(file),
+                10_500,
+                SMALL_PLAN,
+                "checkpoint",
+                |_: &[u8]| {},
+            ),
+        )
+        .await
+        .expect("the failed fetch returned");
+        assert!(matches!(failed, Err(ApiError::Internal(_))), "{failed:?}");
     }
 
     #[tokio::test]

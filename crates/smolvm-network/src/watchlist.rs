@@ -5,8 +5,8 @@
 //! matches a `dns-sha256` entry when the digest of the queried name, or of any
 //! of its parent domains, is listed; an outbound destination matches an
 //! `ip-sha256` entry when the digest of its address's canonical text is listed.
-//! A match records a signal; unless its line says `block`, the egress policy
-//! still decides the traffic.
+//! A match records a signal; unless a matching line says `block`, the egress
+//! policy still decides the traffic.
 //!
 //! File format, one entry per line, `#` comments and blank lines ignored:
 //!
@@ -17,7 +17,11 @@
 //!
 //! A line may end in `block`: a matching lookup is then answered as
 //! nonexistent and a matching connection or datagram is dropped, as well as
-//! recorded. The guest sees an ordinary failure, not a policy refusal.
+//! recorded. The guest sees an ordinary failure, not a policy refusal. `block`
+//! on a domain covers every name under it, and a line without an action is
+//! never an exception to one: a name flagged under a blocked domain, or a
+//! digest listed both ways, is still refused and reported under the blocking
+//! line's label.
 //!
 //! `label` is 1 to 32 of `[a-z0-9_-]` and is what a match reports, so it should
 //! be opaque. Names are hashed lowercased with any trailing dot removed
@@ -63,6 +67,9 @@ pub struct Watchlist {
 
 /// Label recorded for a TLS opening whose server name cannot be read.
 pub const UNREADABLE_HELLO_SIGNAL: &str = "tls-unreadable";
+
+/// Label recorded for a DNS query whose question cannot be read.
+pub const UNREADABLE_QUERY_SIGNAL: &str = "dns-unreadable";
 
 /// What one line of the list says to do with a match.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,13 +154,17 @@ impl Watchlist {
                 "ip-sha256" => &mut list.ip,
                 _ => return Err(err("kind must be dns-sha256 or ip-sha256")),
             };
-            table.insert(
-                digest,
-                Entry {
-                    label: label.to_string(),
-                    block,
-                },
-            );
+            // The last line for a digest names it, but a line without an
+            // action never takes back an earlier line's `block`.
+            if block || !table.get(&digest).is_some_and(|entry| entry.block) {
+                table.insert(
+                    digest,
+                    Entry {
+                        label: label.to_string(),
+                        block,
+                    },
+                );
+            }
             if list.dns.len() + list.ip.len() > MAX_ENTRIES {
                 return Err(err("too many entries"));
             }
@@ -173,7 +184,8 @@ impl Watchlist {
     }
 
     /// The label of the entry `name` (as asked in a DNS question) matches: the
-    /// name itself or any parent domain, most specific first.
+    /// name itself or any parent domain, most specific first, but a `block`
+    /// entry before one that only flags.
     pub fn match_dns(&self, name: &str) -> Option<&str> {
         self.entry_dns(name).map(|entry| entry.label.as_str())
     }
@@ -184,15 +196,19 @@ impl Watchlist {
         }
         let name = name.trim_end_matches('.').to_ascii_lowercase();
         let mut rest = name.as_str();
-        loop {
-            if rest.is_empty() {
-                return None;
-            }
+        // A flagged name under a blocked domain is still blocked, so the walk
+        // goes on past an entry that only flags, looking for one that blocks.
+        let mut flagged = None;
+        while !rest.is_empty() {
             if let Some(entry) = self.dns.get(&digest(rest)) {
-                return Some(entry);
+                if entry.block {
+                    return Some(entry);
+                }
+                flagged.get_or_insert(entry);
             }
-            rest = rest.split_once('.')?.1;
+            rest = rest.split_once('.').map_or("", |(_, parent)| parent);
         }
+        flagged
     }
 
     /// The label of the entry `ip` matches, by the digest of its canonical text.
@@ -204,13 +220,20 @@ impl Watchlist {
         if self.ip.is_empty() {
             return None;
         }
-        // An IPv4-mapped IPv6 address reaches the same host as its IPv4 form,
-        // so it must hash as that form or a listed host is reached by spelling.
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            IpAddr::V4(_) => ip,
+        // An IPv4-mapped or NAT64 IPv6 address reaches the same host as its
+        // IPv4 form, so it must hash as that form too or a listed host is
+        // reached by spelling. A NAT64 address may also be listed as written.
+        let embedded = match ip {
+            IpAddr::V6(v6) => crate::egress::embedded_ipv4(v6),
+            IpAddr::V4(_) => None,
         };
-        self.ip.get(&digest(&ip.to_string()))
+        let written = self.ip.get(&digest(&ip.to_string()));
+        let embedded = embedded.and_then(|v4| self.ip.get(&digest(&v4.to_string())));
+        match (embedded, written) {
+            // As for names, a line that only flags is no exception to a block.
+            (Some(entry), Some(written)) if written.block && !entry.block => Some(written),
+            (entry, written) => entry.or(written),
+        }
     }
 }
 
@@ -232,8 +255,13 @@ pub struct WatchlistSource {
 
 struct SourceState {
     list: Arc<Watchlist>,
+    /// The mtime of the copy `list` was read from, or was last given up on.
     modified: Option<SystemTime>,
     checked: Instant,
+    /// The copy changed and the read of it failed, so what it now refuses is
+    /// unknown: the read is tried again at every lookup, and every lookup is
+    /// refused until it succeeds.
+    unread: bool,
     recent: HashMap<(String, String), Instant>,
 }
 
@@ -255,28 +283,66 @@ impl WatchlistSource {
                 list: Arc::new(list),
                 modified: Some(modified),
                 checked: Instant::now(),
+                unread: false,
                 recent: HashMap::new(),
             }),
         }))
     }
 
+    /// Replace the copy with `text` and have the next check load it, as the
+    /// refresher's rewrite is loaded once the reload interval has passed.
+    #[cfg(test)]
+    pub(crate) fn rewrite(&self, text: &str) {
+        std::fs::write(&self.path, text).unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.modified = None;
+        state.checked = Instant::now() - RELOAD_CHECK_INTERVAL;
+    }
+
     /// The current list, reloading it first when the copy changed on disk. A
-    /// copy that stops parsing keeps the last good list.
+    /// copy that is gone or stops parsing keeps the last good list until it
+    /// changes again. A read that fails for any other reason says nothing
+    /// about the copy (a guest can make one fail by holding every descriptor
+    /// the process may open), so the change stays unread: see
+    /// [`SourceState::unread`].
     fn current(&self, state: &mut SourceState) -> Arc<Watchlist> {
-        if state.checked.elapsed() >= RELOAD_CHECK_INTERVAL {
+        if state.unread || state.checked.elapsed() >= RELOAD_CHECK_INTERVAL {
             state.checked = Instant::now();
             let modified = std::fs::metadata(&self.path)
                 .and_then(|m| m.modified())
                 .ok();
-            if modified != state.modified {
-                state.modified = modified;
+            if state.unread || modified != state.modified {
                 match Watchlist::load(&self.path) {
-                    Ok(list) => state.list = Arc::new(list),
-                    Err(e) => tracing::warn!(
-                        path = %self.path.display(),
-                        error = %e,
-                        "egress watchlist reload failed; keeping the previous list"
-                    ),
+                    Ok(list) => {
+                        state.list = Arc::new(list);
+                        state.modified = modified;
+                        state.unread = false;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        tracing::warn!(
+                            path = %self.path.display(),
+                            error = %e,
+                            "egress watchlist reload failed; keeping the previous list"
+                        );
+                        state.modified = modified;
+                        state.unread = false;
+                    }
+                    Err(e) => {
+                        // Once per change, not once per refused lookup.
+                        if !state.unread {
+                            tracing::warn!(
+                                path = %self.path.display(),
+                                error = %e,
+                                "egress watchlist changed but could not be read; refusing egress until it is"
+                            );
+                        }
+                        state.unread = true;
+                    }
                 }
             }
         }
@@ -285,7 +351,8 @@ impl WatchlistSource {
 
     /// What a match means for `dest`: the label to record, `None` when nothing
     /// matched or the same label and destination were recorded within the last
-    /// minute, and whether to refuse it. Refusal never goes quiet.
+    /// minute, and whether to refuse it. Refusal never goes quiet, and while a
+    /// changed copy is unread everything is refused, matched or not.
     fn record_once(
         &self,
         matched: impl FnOnce(&Watchlist) -> Option<Entry>,
@@ -296,7 +363,10 @@ impl WatchlistSource {
         };
         let list = self.current(&mut state);
         let Some(entry) = matched(&list) else {
-            return Verdict::default();
+            return Verdict {
+                record: None,
+                block: state.unread,
+            };
         };
         let key = (entry.label.clone(), dest.to_string());
         let now = Instant::now();
@@ -312,7 +382,7 @@ impl WatchlistSource {
         }
         Verdict {
             record: (!quiet).then_some(entry.label),
-            block: entry.block,
+            block: entry.block || state.unread,
         }
     }
 
@@ -331,10 +401,23 @@ impl WatchlistSource {
     /// when the list refuses any name: otherwise a guest reaches a blocked
     /// name by framing its hello so only the server reads it.
     pub fn observe_unreadable_hello(&self, dest: &str) -> Verdict {
+        self.observe_unreadable(UNREADABLE_HELLO_SIGNAL, dest)
+    }
+
+    /// What the list says about a DNS query to `dest` whose question cannot
+    /// be read. Like an unreadable hello it could ask for any name, so it is
+    /// recorded, and refused when the list refuses any name: otherwise a
+    /// guest resolves a blocked name by asking in a way only the resolver
+    /// reads.
+    pub fn observe_unreadable_query(&self, dest: &str) -> Verdict {
+        self.observe_unreadable(UNREADABLE_QUERY_SIGNAL, dest)
+    }
+
+    fn observe_unreadable(&self, label: &str, dest: &str) -> Verdict {
         self.record_once(
             |list| {
                 Some(Entry {
-                    label: UNREADABLE_HELLO_SIGNAL.to_string(),
+                    label: label.to_string(),
                     block: list.blocks_names,
                 })
             },
@@ -403,10 +486,22 @@ mod tests {
             Some("w3")
         );
         assert_eq!(list.match_ip("192.0.2.8".parse().unwrap()), None);
-        // The IPv4-mapped spelling is the same host.
+        // The IPv4-mapped and NAT64 spellings are the same host.
         assert_eq!(
             list.match_ip("::ffff:192.0.2.7".parse().unwrap()),
             Some("w2")
+        );
+        assert_eq!(
+            list.match_ip("64:ff9b::192.0.2.7".parse().unwrap()),
+            Some("w2")
+        );
+        assert_eq!(list.match_ip("64:ff9b::192.0.2.8".parse().unwrap()), None);
+        // A NAT64 address listed as written still matches.
+        let list =
+            Watchlist::parse(&format!("w4 ip-sha256:{}\n", hex("64:ff9b::c000:207"))).unwrap();
+        assert_eq!(
+            list.match_ip("64:ff9b::192.0.2.7".parse().unwrap()),
+            Some("w4")
         );
     }
 
@@ -497,6 +592,120 @@ mod tests {
                 .observe_ip("192.0.2.10".parse().unwrap(), "192.0.2.10:443")
                 .block
         );
+    }
+
+    /// A line that only flags is not an exception to a `block`: not for a name
+    /// under a blocked domain, and not for the same digest listed again.
+    #[test]
+    fn a_flag_line_does_not_lift_a_block() {
+        let list = Watchlist::parse(&format!(
+            "b1 dns-sha256:{} block\nw1 dns-sha256:{}\nw2 dns-sha256:{}\n\
+             b2 ip-sha256:{ip} block\nw3 ip-sha256:{ip}\n",
+            hex("blocked.example"),
+            hex("pool.blocked.example"),
+            hex("blocked.example"),
+            ip = hex("192.0.2.9"),
+        ))
+        .unwrap();
+        for name in [
+            "blocked.example",
+            "www.blocked.example",
+            "pool.blocked.example",
+            "eu.pool.blocked.example",
+        ] {
+            let entry = list.entry_dns(name).unwrap();
+            assert_eq!((entry.label.as_str(), entry.block), ("b1", true), "{name}");
+        }
+        let entry = list.entry_ip("192.0.2.9".parse().unwrap()).unwrap();
+        assert_eq!((entry.label.as_str(), entry.block), ("b2", true));
+        // without a block in the way, the most specific entry still names the match
+        let list = Watchlist::parse(&format!(
+            "w1 dns-sha256:{}\nw2 dns-sha256:{}\nw3 dns-sha256:{}\nw4 dns-sha256:{}\n",
+            hex("watched.example"),
+            hex("a.watched.example"),
+            hex("twice.example"),
+            hex("twice.example"),
+        ))
+        .unwrap();
+        assert_eq!(list.match_dns("x.a.watched.example"), Some("w2"));
+        assert_eq!(list.match_dns("b.watched.example"), Some("w1"));
+        assert_eq!(list.match_dns("twice.example"), Some("w4"));
+    }
+
+    /// A changed copy whose read fails is not taken as loaded: it is read again
+    /// at the next lookup, and until then nothing gets past the stale list.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_copy_that_cannot_be_read_refuses_until_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EGRESS_WATCHLIST_FILE);
+        std::fs::write(&path, format!("w1 dns-sha256:{}\n", hex("watched.example"))).unwrap();
+        let source = WatchlistSource::open(path.clone()).unwrap();
+
+        // A directory under the name fails the read, whoever runs the test, as
+        // a process out of descriptors would.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        {
+            let mut state = source.state.lock().unwrap();
+            state.checked = Instant::now() - RELOAD_CHECK_INTERVAL;
+            // Whatever the clock's grain made of the directory's mtime.
+            state.modified = None;
+        }
+        let unmatched = source.observe_dns("new.example");
+        assert_eq!((unmatched.record, unmatched.block), (None, true));
+        let matched = source.observe_dns("watched.example");
+        assert_eq!(
+            (matched.record.as_deref(), matched.block),
+            (Some("w1"), true)
+        );
+        assert!(
+            source
+                .observe_ip("192.0.2.9".parse().unwrap(), "192.0.2.9:443")
+                .block
+        );
+
+        // Readable again: the very next lookup reads it, with no wait for the
+        // next periodic check.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("b1 dns-sha256:{} block\n", hex("new.example")),
+        )
+        .unwrap();
+        let blocked = source.observe_dns("new.example");
+        assert_eq!(
+            (blocked.record.as_deref(), blocked.block),
+            (Some("b1"), true)
+        );
+        assert_eq!(source.observe_dns("other.example"), Verdict::default());
+    }
+
+    /// A copy that does not parse, or is gone, is the copy's fault: the last
+    /// good list stays in force and nothing else is refused.
+    #[test]
+    fn a_changed_copy_that_does_not_parse_keeps_the_last_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EGRESS_WATCHLIST_FILE);
+        std::fs::write(
+            &path,
+            format!("b1 dns-sha256:{} block\n", hex("blocked.example")),
+        )
+        .unwrap();
+        let source = WatchlistSource::open(path.clone()).unwrap();
+        let due = || source.state.lock().unwrap().checked = Instant::now() - RELOAD_CHECK_INTERVAL;
+
+        std::fs::write(&path, "not a watchlist line\n").unwrap();
+        // Whatever the clock's grain made of the rewrite's mtime.
+        source.state.lock().unwrap().modified = None;
+        due();
+        assert!(source.observe_dns("blocked.example").block);
+        assert_eq!(source.observe_dns("other.example"), Verdict::default());
+
+        std::fs::remove_file(&path).unwrap();
+        due();
+        assert!(source.observe_dns("blocked.example").block);
+        assert_eq!(source.observe_dns("other.example"), Verdict::default());
     }
 
     #[test]

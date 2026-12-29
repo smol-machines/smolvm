@@ -1324,6 +1324,56 @@ fn long_linkname_trailing_nul() {
 }
 
 #[test]
+fn oversized_metadata_member_is_refused() {
+    // A long name, a long link and a PAX header are read whole into memory,
+    // sized by their own header: past the limit they fail unread.
+    const LIMIT: u64 = 1024 * 1024;
+    let member = |ty: u8, size: u64| {
+        let mut h = Header::new_gnu();
+        h.set_path("././@LongLink").unwrap();
+        h.set_size(size);
+        h.set_entry_type(EntryType::new(ty));
+        h.set_cksum();
+        let mut file = Header::new_gnu();
+        file.set_path("bar").unwrap();
+        file.set_size(0);
+        file.set_entry_type(EntryType::file());
+        file.set_cksum();
+        let padding = (512 - size % 512) % 512;
+        Cursor::new(h.as_bytes().to_vec())
+            .chain(io::repeat(b'a').take(size))
+            .chain(io::repeat(0).take(padding))
+            .chain(Cursor::new(file.as_bytes().to_vec()))
+    };
+
+    for ty in [b'L', b'K', b'x'] {
+        let mut reader = member(ty, LIMIT + 1);
+        let err = Archive::new(&mut reader)
+            .entries()
+            .unwrap()
+            .next()
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("over the"), "{}", err);
+        let mut unread = Vec::new();
+        reader.read_to_end(&mut unread).unwrap();
+        assert!(unread.len() as u64 > LIMIT, "{}", unread.len());
+    }
+
+    // A global PAX header reaches the caller as an entry, and is read whole
+    // when its records are asked for.
+    let mut a = Archive::new(member(b'g', LIMIT + 1));
+    let mut e = a.entries().unwrap().next().unwrap().unwrap();
+    let err = e.pax_extensions().err().unwrap();
+    assert!(err.to_string().contains("over the"), "{}", err);
+
+    let mut a = Archive::new(member(b'L', LIMIT));
+    let e = a.entries().unwrap().next().unwrap().unwrap();
+    assert_eq!(e.path_bytes().len() as u64, LIMIT);
+}
+
+#[test]
 fn long_linkname_gnu() {
     for t in [tar::EntryType::Symlink, tar::EntryType::Link] {
         let mut b = Builder::new(Vec::<u8>::new());

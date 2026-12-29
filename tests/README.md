@@ -98,6 +98,18 @@ Logs and JSON observations remain in the printed temporary directory. Add
 `--expect-bug` when testing the previous implementation to reproduce its false
 success and missing records. This test does not assert a total pool capacity limit.
 
+## Branching after an update (Linux, before every release)
+
+`test_branch_after_update.sh` starts machines from a pack with a released
+smolvm, then branches and checkpoints them with the new one while they are
+still up. It covers what each start does and a machine that is already up has
+not had. Run it as root, where every machine has a user of its own:
+
+```bash
+sudo SMOLVM_BIN=/path/to/new/smolvm SMOLVM_OLD_BIN=/path/to/released/smolvm \
+  tests/test_branch_after_update.sh
+```
+
 ## Memory pressure pause and resume (Linux)
 
 `test_api_memory_pressure_resume.py` starts a dedicated server with private

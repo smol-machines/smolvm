@@ -14,6 +14,12 @@ pub const DEFAULT_OVERLAY_SIZE_GIB: u64 = 10;
 /// Default size for the shared storage disk (20 GiB sparse).
 pub const DEFAULT_STORAGE_SIZE_GIB: u64 = 20;
 
+/// Largest storage disk kept in a file, and the largest given ext4. The
+/// filesystem every such disk starts from counts its 4 KiB blocks in 32 bits
+/// and so ends just short of 16,384 GiB: grown further, it stayed at the
+/// template's size. A larger disk is a volume, with xfs.
+pub const MAX_DISK_FILE_GIB: u64 = 16_000;
+
 /// Overlay disk filename.
 pub const OVERLAY_DISK_FILENAME: &str = "overlay.raw";
 
@@ -73,19 +79,10 @@ fn is_disk_volume_spec(spec: &str) -> bool {
     }
 }
 
-/// Apply a `machine update`'s disk volume changes: drop the removed targets,
-/// then add each new volume, replacing the one already at its target so its
-/// owner and mode can be changed.
-pub fn merge_disk_volumes(
-    current: &[DiskVolume],
-    removed: &[DiskVolume],
-    added: &[DiskVolume],
-) -> Vec<DiskVolume> {
-    let mut merged: Vec<DiskVolume> = current
-        .iter()
-        .filter(|volume| !removed.iter().any(|r| r.target == volume.target))
-        .cloned()
-        .collect();
+/// Add each new volume of a `machine update`, replacing the one already at its
+/// target so its owner and mode can be changed.
+pub fn merge_disk_volumes(current: &[DiskVolume], added: &[DiskVolume]) -> Vec<DiskVolume> {
+    let mut merged = current.to_vec();
     for volume in added {
         match merged.iter_mut().find(|v| v.target == volume.target) {
             Some(existing) => *existing = volume.clone(),
@@ -110,6 +107,52 @@ pub fn ensure_disk_volumes_distinct<'a>(
         }
     }
     Ok(())
+}
+
+/// Take the volume a removal spec names out of a machine's host mounts and disk
+/// volumes, and return what was removed as `HOST:GUEST`, or the guest path of a
+/// disk volume. A guest path alone names whatever is mounted there; with a host
+/// path, only that directory's mount is meant. A mode or owner may be repeated
+/// from the `-v` spec. A disk volume's data stays on the machine's disk, so
+/// adding the path back restores it.
+pub fn remove_volume(
+    spec: &str,
+    mounts: &mut Vec<HostMount>,
+    disk_volumes: &mut Vec<DiskVolume>,
+) -> Vec<String> {
+    let paths = match spec.split_once(':') {
+        Some((target, _)) if is_disk_volume_spec(spec) => target,
+        _ => HostMount::strip_mode(HostMount::strip_owner(spec).0).0,
+    };
+    let (source, target) = match HostMount::split_source(paths) {
+        Some((source, target)) => (
+            Some(Path::new(source).canonicalize().unwrap_or(source.into())),
+            Path::new(&target[1..]),
+        ),
+        None => (None, Path::new(paths)),
+    };
+    let mut removed = Vec::new();
+    mounts.retain(|mount| {
+        let named = mount.target == target && source.as_ref().is_none_or(|s| *s == mount.source);
+        if named {
+            removed.push(format!(
+                "{}:{}",
+                mount.source.display(),
+                mount.target.display()
+            ));
+        }
+        !named
+    });
+    if source.is_none() {
+        disk_volumes.retain(|volume| {
+            let named = Path::new(&volume.target) == target;
+            if named {
+                removed.push(volume.target.clone());
+            }
+            !named
+        });
+    }
+    removed
 }
 
 /// Host directory mount.
@@ -635,6 +678,41 @@ impl HostMount {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_removal_names_a_volume_by_either_path_and_reports_only_what_it_removed() {
+        let mount = |source: &str, target: &str| HostMount {
+            source: source.into(),
+            target: target.into(),
+            read_only: false,
+            staged: false,
+            recorded_ownership: false,
+            owner: None,
+        };
+        for (spec, removed) in [
+            ("/work", &["/gone/a:/work"][..]),
+            ("/work/:ro", &["/gone/a:/work"]),
+            ("/gone/a:/work", &["/gone/a:/work"]),
+            ("/gone/a:/work:rw:uid=1000", &["/gone/a:/work"]),
+            // a host mount may be where a disk volume may not
+            ("/storage/x", &["/gone/b:/storage/x"]),
+            ("/cache", &["/cache"]),
+            ("/cache:uid=1000,mode=750", &["/cache"]),
+            ("/gone/b:/work", &[]),
+            ("/gone/a:/cache", &[]),
+            ("/gone/a", &[]),
+            ("/wor", &[]),
+        ] {
+            let mut mounts = vec![mount("/gone/a", "/work"), mount("/gone/b", "/storage/x")];
+            let mut disk = vec![DiskVolume::new("/cache".into())];
+            assert_eq!(
+                remove_volume(spec, &mut mounts, &mut disk),
+                removed,
+                "{spec}"
+            );
+            assert_eq!(mounts.len() + disk.len(), 3 - removed.len(), "{spec}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_source_redirected_to_a_protected_path_is_refused_at_launch() {
@@ -744,10 +822,8 @@ mod tests {
     #[test]
     fn update_replaces_a_disk_volume_at_the_same_target() {
         let volume = |spec: &str| DiskVolume::parse(spec).unwrap();
-        let current = vec![volume("/var/lib/docker"), volume("/data:uid=1")];
         let merged = merge_disk_volumes(
-            &current,
-            &[volume("/var/lib/docker")],
+            &[volume("/data:uid=1")],
             &[volume("/data:uid=2,mode=700"), volume("/cache")],
         );
         assert_eq!(
@@ -756,7 +832,7 @@ mod tests {
         );
 
         // Adding the bare path back clears the owner it was given.
-        let cleared = merge_disk_volumes(&merged, &[], &[volume("/data")]);
+        let cleared = merge_disk_volumes(&merged, &[volume("/data")]);
         assert_eq!(cleared[0], volume("/data"));
     }
 

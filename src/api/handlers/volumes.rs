@@ -153,59 +153,6 @@ pub async fn deprovision_volume(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_path_traversal_ids() {
-        assert!(safe_volume_id("vol-abc123").is_ok());
-        assert!(safe_volume_id("vol_1").is_ok());
-        assert!(safe_volume_id("../etc").is_err());
-        assert!(safe_volume_id("a/b").is_err());
-        assert!(safe_volume_id("").is_err());
-        assert!(safe_volume_id(&"x".repeat(200)).is_err());
-    }
-
-    #[test]
-    fn volumes_base_is_under_smolvm() {
-        let b = volumes_base();
-        assert!(b.ends_with("smolvm/volumes"), "got {b:?}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn canonical_volume_path_matches_a_symlinked_base() {
-        // A machine's mount source is canonicalized at attach, so the deprovision
-        // guard must compare canonically or a symlinked volumes base defeats it.
-        let tmp = tempfile::tempdir().unwrap();
-        let real_base = tmp.path().join("real");
-        std::fs::create_dir_all(real_base.join("vol-1")).unwrap();
-        let link_base = tmp.path().join("link");
-        std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
-
-        // What a machine stores as its mount source: the canonicalized real path.
-        let stored_source = real_base.join("vol-1").canonicalize().unwrap();
-        // What deprovision computes from the (symlinked) volumes base.
-        let computed = canonical_volume_path_str(&link_base.join("vol-1"));
-
-        assert_eq!(computed, stored_source.to_string_lossy());
-        // The raw (un-canonicalized) path would NOT match — the bug this fixes.
-        assert_ne!(
-            link_base.join("vol-1").to_string_lossy(),
-            stored_source.to_string_lossy()
-        );
-    }
-
-    #[test]
-    fn canonical_volume_path_falls_back_when_absent() {
-        // A non-existent dir can't canonicalize; fall back to the raw path so the
-        // guard is a no-op (there's nothing to yank) rather than erroring.
-        let p = std::path::Path::new("/no/such/volume/dir-xyz");
-        assert_eq!(canonical_volume_path_str(p), p.to_string_lossy());
-    }
-}
-
 /// What each namespace keeps in the host's volume store.
 #[derive(Debug, serde::Serialize)]
 pub struct NamedVolumeUsageResponse {
@@ -297,6 +244,59 @@ pub async fn delete_named_volume(
             }
             Err(error) => Err(ApiError::BadRequest(error.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_ids() {
+        assert!(safe_volume_id("vol-abc123").is_ok());
+        assert!(safe_volume_id("vol_1").is_ok());
+        assert!(safe_volume_id("../etc").is_err());
+        assert!(safe_volume_id("a/b").is_err());
+        assert!(safe_volume_id("").is_err());
+        assert!(safe_volume_id(&"x".repeat(200)).is_err());
+    }
+
+    #[test]
+    fn volumes_base_is_under_smolvm() {
+        let b = volumes_base();
+        assert!(b.ends_with("smolvm/volumes"), "got {b:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_volume_path_matches_a_symlinked_base() {
+        // A machine's mount source is canonicalized at attach, so the deprovision
+        // guard must compare canonically or a symlinked volumes base defeats it.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_base = tmp.path().join("real");
+        std::fs::create_dir_all(real_base.join("vol-1")).unwrap();
+        let link_base = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
+
+        // What a machine stores as its mount source: the canonicalized real path.
+        let stored_source = real_base.join("vol-1").canonicalize().unwrap();
+        // What deprovision computes from the (symlinked) volumes base.
+        let computed = canonical_volume_path_str(&link_base.join("vol-1"));
+
+        assert_eq!(computed, stored_source.to_string_lossy());
+        // The raw (un-canonicalized) path would NOT match — the bug this fixes.
+        assert_ne!(
+            link_base.join("vol-1").to_string_lossy(),
+            stored_source.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn canonical_volume_path_falls_back_when_absent() {
+        // A non-existent dir can't canonicalize; fall back to the raw path so the
+        // guard is a no-op (there's nothing to yank) rather than erroring.
+        let p = std::path::Path::new("/no/such/volume/dir-xyz");
+        assert_eq!(canonical_volume_path_str(p), p.to_string_lossy());
     }
 }
 

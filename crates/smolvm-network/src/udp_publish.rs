@@ -439,8 +439,8 @@ impl PublishedUdpTable {
 
     /// Move guest replies toward the publisher thread. Returns true when any
     /// were queued (the caller then wakes that thread). A datagram from any
-    /// guest address other than its own is dropped, so a session only carries
-    /// the guest's answers.
+    /// guest address other than its own, or to any address other than the
+    /// session's, is dropped, so a session only carries the guest's answers.
     pub fn drain_to_host(
         &mut self,
         sockets: &mut SocketSet<'_>,
@@ -448,6 +448,7 @@ impl PublishedUdpTable {
     ) -> bool {
         let mut queued = false;
         let guest_ip: std::net::IpAddr = self.guest_ip.into();
+        let gateway_ip: smoltcp::wire::IpAddress = self.gateway_ip.into();
         for (&(host_port, client), session) in self.sessions.iter_mut() {
             let socket = sockets.get_mut::<UdpSocket>(session.handle);
             while socket.can_recv() {
@@ -456,6 +457,11 @@ impl PublishedUdpTable {
                 };
                 let from: std::net::IpAddr = metadata.endpoint.addr.into();
                 if from != guest_ip {
+                    continue;
+                }
+                // smoltcp also hands a bound socket the multicast and broadcast
+                // datagrams for its port; those answer no client.
+                if metadata.local_address != Some(gateway_ip) {
                     continue;
                 }
                 session.last_active = Instant::now();

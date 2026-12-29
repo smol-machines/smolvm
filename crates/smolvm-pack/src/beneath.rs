@@ -256,27 +256,65 @@ pub(crate) fn remove(base: &Path, rel: &[&str]) -> std::io::Result<()> {
     }
 }
 
-/// Open the lock file at `path` (beside an extraction, in a trusted
-/// directory), creating it when missing: never through a link at its name,
-/// never blocking on a FIFO, only a regular file with one name.
+/// Open the lock file at `path` (beside an extraction, which for a machine's
+/// own is in the machine's directory), creating it when missing: never
+/// through a link at its name, never blocking on a FIFO, only a regular file
+/// with one name.
+///
+/// The callers wait for the lock without a deadline, so under per-VM uid
+/// isolation it must be one only root can hold. The machine's directory
+/// belongs to the machine's user, and a launch hands every file in it to that
+/// user, who could hold the lock from a process that outlives its VMM and
+/// keep root waiting for as long as that process lives. So root creates the
+/// file private and replaces one that another user owns: whoever has the old
+/// file open holds a lock nobody waits for.
 #[cfg(unix)]
 pub(crate) fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(std::io::Error::other(format!(
-            "{} is not a regular lock file",
-            path.display()
-        )));
+    let private = crate::extract::per_vm_uid_drop_active();
+    // The name may be filled again after a removal: by another root process
+    // replacing the same file, whose lock is then the one to share, or by the
+    // directory's owner, whose file is replaced in turn.
+    for _ in 0..LOCK_REPLACEMENTS {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(if private { 0o600 } else { 0o666 })
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !private || meta.uid() == 0 {
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(std::io::Error::other(format!(
+                    "{} is not a regular lock file",
+                    path.display()
+                )));
+            }
+            return Ok(file);
+        }
+        // Only the file just opened is removed: one that another root process
+        // has put at the name since then stays, to be opened on the next turn.
+        match std::fs::symlink_metadata(path) {
+            Ok(now) if (now.dev(), now.ino()) == (meta.dev(), meta.ino()) => {
+                match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(file)
+    Err(std::io::Error::other(format!(
+        "{} keeps being replaced by another user",
+        path.display()
+    )))
 }
+
+/// How many times [`open_lock`] opens a name whose lock file it had to
+/// replace before it gives up.
+#[cfg(unix)]
+const LOCK_REPLACEMENTS: usize = 8;
 
 #[cfg(not(unix))]
 pub(crate) fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
@@ -500,6 +538,42 @@ mod tests {
         let fifo_lock = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo_lock.as_ptr(), 0o600) }, 0);
         assert!(open_lock(&lock).is_err(), "refused, not blocked");
+    }
+
+    /// Under per-VM uid isolation root never waits for a lock file another
+    /// user owns, and so may be holding: it locks a private file of its own.
+    /// Needs root to mean anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_replaces_a_lock_another_user_owns() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        if !crate::extract::per_vm_uid_drop_active() {
+            return;
+        }
+        let try_lock = |file: &std::fs::File| {
+            // SAFETY: a live descriptor.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
+        };
+        // as a launch leaves a machine's directory: the machine's user's,
+        // with every file in it, and that user holds the lock
+        let root = tempfile::tempdir().unwrap();
+        let lock = root.path().join("pack.lock");
+        std::fs::write(&lock, b"").unwrap();
+        for path in [root.path(), lock.as_path()] {
+            std::os::unix::fs::chown(path, Some(2_000_000), Some(2_000_000)).unwrap();
+        }
+        let theirs = std::fs::File::open(&lock).unwrap();
+        assert_eq!(try_lock(&theirs), 0);
+
+        let ours = open_lock(&lock).unwrap();
+        assert_eq!(try_lock(&ours), 0, "not the file they hold");
+        let meta = ours.metadata().unwrap();
+        assert_eq!((meta.uid(), meta.mode() & 0o777), (0, 0o600));
+        // root's own is the file at the name, which the next caller waits on
+        let next = open_lock(&lock).unwrap();
+        assert_eq!(next.metadata().unwrap().ino(), meta.ino());
+        assert_ne!(try_lock(&next), 0);
     }
 
     /// The walk never leaves the tree through a link, and a mode set by path

@@ -40,6 +40,14 @@ pub struct Supervisor {
     /// when a machine is alive again, its restart fires, or its policy stops it.
     next_restart_at: std::collections::HashMap<String, tokio::time::Instant>,
     restart_observations: std::collections::HashMap<String, VmRecord>,
+    /// Restarts in flight, by machine. Each runs as its own task and the
+    /// health-check loop never awaits one: how long a boot takes to become
+    /// ready, and whether it ever does, is up to the guest, so waiting for it
+    /// here would let one machine hold up every other machine's check and
+    /// restart and the runtime heartbeat. A machine is skipped until its task
+    /// has been reaped, which also keeps a later tick from queueing a second
+    /// restart before the task has taken the lifecycle lock.
+    restarting: std::collections::HashMap<String, tokio::task::JoinHandle<crate::Result<()>>>,
 }
 
 impl Supervisor {
@@ -50,6 +58,7 @@ impl Supervisor {
             shutdown_rx,
             next_restart_at: std::collections::HashMap::new(),
             restart_observations: std::collections::HashMap::new(),
+            restarting: std::collections::HashMap::new(),
         }
     }
 
@@ -86,10 +95,18 @@ impl Supervisor {
                 }
             }
         }
+
+        // A restart already under way still finishes before the caller goes on
+        // to detach or drain the machines, as it did while this loop awaited
+        // it. The caller bounds how long it waits for that.
+        for (name, restart) in self.restarting.drain() {
+            Self::log_restart_outcome(&name, restart.await);
+        }
     }
 
     /// Check all machines and restart any that need it.
     async fn check_all_machines(&mut self) {
+        self.reap_restarts().await;
         if let Err(error) = self.state.discover_persisted_machines().await {
             tracing::warn!(%error, "failed to discover machines");
         }
@@ -120,6 +137,10 @@ impl Supervisor {
 
     /// Check one reviewed execution; all later writes must still match it.
     async fn check_machine(&mut self, name: &str) -> crate::Result<()> {
+        // A queued restart owns the machine until it has finished.
+        if self.restarting.contains_key(name) {
+            return Ok(());
+        }
         let _admission = self.state.db().admit_machine_mutation(name)?;
         let lifecycle = self.state.lifecycle_lock(name);
         let Ok(guard) = lifecycle.try_lock() else {
@@ -182,7 +203,8 @@ impl Supervisor {
         drop(guard);
         // The queued task reviews this same observation after acquiring its
         // locks, then consumes a retry immediately before attempting launch.
-        self.restart_machine(record).await
+        self.restart_machine(record);
+        Ok(())
     }
 
     fn forget_schedule(&mut self, name: &str) {
@@ -252,12 +274,39 @@ impl Supervisor {
         }
     }
 
-    /// Attempt to restart a machine.
-    async fn restart_machine(&self, observed: VmRecord) -> crate::Result<()> {
+    /// Queue a restart of a machine. The attempt runs in its own task, which
+    /// the caller must not await; [`Self::reap_restarts`] reports how it ended.
+    fn restart_machine(&mut self, observed: VmRecord) {
         let state = self.state.clone();
-        tokio::spawn(async move { Self::restart_machine_owned(&state, observed).await })
-            .await
-            .map_err(|error| crate::Error::agent("restart task", error.to_string()))?
+        let name = observed.name.clone();
+        let restart =
+            tokio::spawn(async move { Self::restart_machine_owned(&state, observed).await });
+        self.restarting.insert(name, restart);
+    }
+
+    /// Collect the restarts that have finished, without waiting for the rest.
+    async fn reap_restarts(&mut self) {
+        let finished: Vec<String> = self
+            .restarting
+            .iter()
+            .filter(|(_, restart)| restart.is_finished())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in finished {
+            if let Some(restart) = self.restarting.remove(&name) {
+                Self::log_restart_outcome(&name, restart.await);
+            }
+        }
+    }
+
+    fn log_restart_outcome(name: &str, outcome: Result<crate::Result<()>, tokio::task::JoinError>) {
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(machine = %name, error = %e, "queued restart did not complete");
+            }
+            Err(e) => tracing::warn!(machine = %name, error = %e, "restart task failed"),
+        }
     }
 
     async fn restart_machine_owned(state: &Arc<ApiState>, observed: VmRecord) -> crate::Result<()> {
@@ -271,15 +320,13 @@ impl Supervisor {
         // also follow. If a user op holds it, this restart blocks until that op
         // completes (operations are bounded), then re-derives state from the DB.
         // Linux: the guarded mount is a no-op.
-        let lifecycle = state.lifecycle_lock(name);
-        let _guard = lifecycle.lock().await;
+        let _guard = state.lock_lifecycle_to_start(name).await;
         let source = name.to_string();
-        let _source_lock =
-            tokio::task::spawn_blocking(move || crate::agent::fork::lock_fork_source(&source))
-                .await
-                .map_err(|error| {
-                    crate::Error::agent("start operation lock", error.to_string())
-                })??;
+        let _source_lock = tokio::task::spawn_blocking(move || {
+            crate::agent::fork::lock_fork_source_to_start(&source)
+        })
+        .await
+        .map_err(|error| crate::Error::agent("start operation lock", error.to_string()))??;
 
         // Re-check liveness now that we hold the lock. We may have queued this
         // restart while the machine was mid-boot (an API start or an earlier
@@ -364,45 +411,43 @@ impl Supervisor {
         let mounts = record.host_mounts();
         let ports = record.port_mappings();
         let resources = record.vm_resources();
-        let source_smolmachine = record.packed_layer_source().map(str::to_owned);
-        let dns_filter_hosts = record.dns_filter_hosts.clone();
-        let cuda_fork_pool_size = record.cuda_fork_pool_size;
-        let cuda_vram_limit_mib = record.cuda_vram_limit_mib;
-        let forkable = record.forkable_on_start();
-        let external_interceptor_required = record.external_interceptor_required;
-        let name_for_features = name.to_string();
+
+        // A machine that died before its checkpoint restore finished boots from
+        // the checkpoint again, with the workload already in the restored RAM.
+        let restoring_checkpoint =
+            crate::portable_checkpoint::pending_dir(&crate::agent::vm_data_dir(name)).is_some();
 
         let entry_clone = entry.clone();
         let start_result = tokio::task::spawn_blocking(move || {
             let mut entry = entry_clone.lock();
-            entry.manager = crate::agent::AgentManager::for_vm_record(&launch_record)?;
-            // Wire pre-extracted layers if this machine was created from a .smolmachine.
-            let mut features = crate::api::state::build_launch_features(
-                Some(&name_for_features),
-                source_smolmachine.as_deref(),
-                entry.packed_image_on_storage,
-                entry.image.as_deref(),
-                dns_filter_hosts,
-                entry.credentials.clone(),
-            )?;
-            features.cuda_fork_pool_size = cuda_fork_pool_size;
-            features.cuda_vram_limit_mib = cuda_vram_limit_mib;
-            features.forkable = forkable;
-            if external_interceptor_required {
-                features.external_interceptor = entry.external_interceptor;
-            }
+            entry.manager = Arc::new(crate::agent::AgentManager::for_vm_record(&launch_record)?);
+            let features = restart_features(&mut entry, &launch_record)?;
             entry
                 .manager
                 .ensure_running_via_subprocess(mounts, ports, resources, features)
-                .map(|_| entry.manager.pid_and_start_time())
+                .map(|booted| (booted, entry.manager.pid_and_start_time()))
         })
         .await
         .map_err(|e| crate::Error::agent("ensure running", e.to_string()))?;
 
         match start_result {
-            Ok(execution) => {
+            Ok((booted, execution)) => {
                 state.publish_observed_start(&record, execution)?;
                 tracing::info!(machine = %name, pid = ?execution.map(|(pid, _)| pid), "machine restarted successfully");
+                // The boot alone brings back a bare VM. As for an explicit
+                // start, a workload that does not launch leaves it reachable.
+                if booted && !restoring_checkpoint {
+                    if let Err(error) =
+                        crate::api::state::relaunch_image_workload(state, name, &entry).await
+                    {
+                        tracing::warn!(
+                            machine = %name,
+                            %error,
+                            "failed to relaunch image workload after restart; VM is up but its server is not running"
+                        );
+                        metrics::counter!("smolvm_workload_launch_failures_total").increment(1);
+                    }
+                }
                 Ok(())
             }
             Err(e) => {
@@ -451,6 +496,34 @@ impl Supervisor {
 // Tests for should_restart and backoff_duration live in src/config.rs
 // since the logic now lives on RestartConfig directly.
 
+/// What an automatic restart of `record`'s machine launches with.
+///
+/// Credential bindings come from the record, and the entry is brought in step
+/// with it: `smolvm machine credentials` changes the record without telling
+/// this server, so the entry may still hold a binding that was removed.
+fn restart_features(
+    entry: &mut crate::api::state::MachineEntry,
+    record: &VmRecord,
+) -> crate::Result<crate::agent::LaunchFeatures> {
+    entry.credentials = crate::credentials::CredentialLaunch::for_record(&record.name, record);
+    // Wire pre-extracted layers if this machine was created from a .smolmachine.
+    let mut features = crate::api::state::build_launch_features(
+        Some(&record.name),
+        record.packed_layer_source(),
+        entry.packed_image_on_storage,
+        entry.image.as_deref(),
+        record.dns_filter_hosts.clone(),
+        entry.credentials.clone(),
+    )?;
+    features.cuda_fork_pool_size = record.cuda_fork_pool_size;
+    features.cuda_vram_limit_mib = record.cuda_vram_limit_mib;
+    features.forkable = record.forkable_on_start();
+    if record.external_interceptor_required {
+        features.external_interceptor = entry.external_interceptor;
+    }
+    Ok(features)
+}
+
 #[cfg(test)]
 mod restart_timing_tests {
     use super::{
@@ -460,6 +533,41 @@ mod restart_timing_tests {
     use std::time::Duration;
     use tokio::sync::watch;
     use tokio::time::Instant;
+
+    #[test]
+    fn a_restart_uses_the_bindings_in_the_record_not_the_cached_ones() {
+        let name = format!("restart-bindings-{:032x}", rand::random::<u128>());
+        let policy = |spec: &str| smolvm_protocol::CredentialPolicy {
+            credentials: vec![crate::credentials::parse_credential_flag(spec).unwrap()],
+        };
+        let hosts = |features: &crate::agent::LaunchFeatures| -> Vec<String> {
+            let launch = features.credentials.as_ref().unwrap();
+            launch.policy.credentials[0].allowed_hosts.clone()
+        };
+        let mut record = VmRecord::new(name.clone(), 1, 128, vec![], vec![], true);
+        record.credential_policy = Some(policy("deploy=DEPLOY_AUTH@api.vendor.test"));
+        let mut entry = crate::api::handlers::machines::machine_entry_from_record(
+            &record,
+            crate::agent::AgentManager::for_vm(&name).unwrap(),
+        );
+        assert_eq!(
+            hosts(&super::restart_features(&mut entry, &record).unwrap()),
+            ["api.vendor.test"]
+        );
+
+        record.credential_policy = Some(policy("deploy=DEPLOY_AUTH@other.vendor.test"));
+        assert_eq!(
+            hosts(&super::restart_features(&mut entry, &record).unwrap()),
+            ["other.vendor.test"]
+        );
+
+        record.credential_policy = None;
+        assert!(super::restart_features(&mut entry, &record)
+            .unwrap()
+            .credentials
+            .is_none());
+        assert!(entry.credentials.is_none());
+    }
 
     #[test]
     fn stale_supervisor_observation_cannot_rewrite_a_new_execution() {
@@ -524,10 +632,12 @@ mod restart_timing_tests {
             .insert(record.name.clone(), scheduled);
         for error in [
             supervisor.check_machine(&record.name).await.unwrap_err(),
-            supervisor
-                .restart_machine(state.db().get_vm(&record.name).unwrap().unwrap())
-                .await
-                .unwrap_err(),
+            Supervisor::restart_machine_owned(
+                &state,
+                state.db().get_vm(&record.name).unwrap().unwrap(),
+            )
+            .await
+            .unwrap_err(),
         ] {
             assert!(
                 error.to_string().contains("environment is moving"),
@@ -714,6 +824,129 @@ mod restart_timing_tests {
         drop(guard);
         assert!(task.await.unwrap().is_err());
         let current = state.db().get_vm(&record.name).unwrap().unwrap();
+        assert_eq!(current.restart.restart_count, 0);
+        assert!(current.pid.is_none());
+    }
+
+    // REGRESSION (supervisor stall): whether a restart's boot ever becomes ready
+    // is up to the guest, so the health pass queues the restart instead of
+    // awaiting it. With one machine's restart parked, the pass must still
+    // return, reach the other machines, and not queue that restart again.
+    #[tokio::test]
+    async fn pending_restart_does_not_stall_the_health_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("machines.db")).unwrap();
+        let mut hung = VmRecord::new(
+            "supervisor-hung-restart".into(),
+            1,
+            128,
+            vec![],
+            vec![],
+            false,
+        );
+        hung.restart.policy = crate::config::RestartPolicy::Always;
+        hung.state = RecordState::Failed;
+        db.insert_vm(&hung.name, &hung).unwrap();
+        // A longer backoff: this one is only scheduled, never launched.
+        let mut other = VmRecord::new(
+            "supervisor-hung-other".into(),
+            1,
+            128,
+            vec![],
+            vec![],
+            false,
+        );
+        other.restart.policy = crate::config::RestartPolicy::Always;
+        other.restart.restart_count = 3;
+        other.state = RecordState::Failed;
+        db.insert_vm(&other.name, &other).unwrap();
+        let state = Arc::new(ApiState::with_db(db));
+        assert_eq!(state.load_persisted_machines().len(), 2);
+        let (_tx, rx) = watch::channel(false);
+        let mut supervisor = Supervisor::new(state.clone(), rx);
+
+        // Park the restart past the lifecycle lock, on the start-operation
+        // lock, for as long as this test holds that lock.
+        let start_lock = crate::agent::fork::lock_fork_source(&hung.name).unwrap();
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, supervisor.check_all_machines())
+            .await
+            .expect("the health pass waited for a restart that cannot finish");
+        assert!(supervisor.restarting.contains_key(&hung.name));
+        assert!(supervisor.next_restart_at.contains_key(&other.name));
+
+        tokio::time::timeout(limit, supervisor.check_all_machines())
+            .await
+            .expect("a later health pass waited for the pending restart");
+        assert_eq!(supervisor.restarting.len(), 1);
+        assert!(!supervisor.restarting[&hung.name].is_finished());
+
+        // Release the restart into a record that no longer asks for one, so it
+        // ends without launching anything, and see it reaped.
+        state
+            .db()
+            .update_vm(&hung.name, |r| r.restart.user_stopped = true)
+            .unwrap();
+        drop(start_lock);
+        tokio::time::timeout(limit, async {
+            while !supervisor.restarting[&hung.name].is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the released restart did not finish");
+        supervisor.reap_restarts().await;
+        assert!(supervisor.restarting.is_empty());
+        let current = state.db().get_vm(&hung.name).unwrap().unwrap();
+        assert_eq!(current.restart.restart_count, 0);
+        assert!(current.pid.is_none());
+    }
+
+    // Handing restarts off must not let shutdown overtake one: the supervisor
+    // still ends only once a restart under way has, so its caller does not go
+    // on to detach or drain machines beneath a launch.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_restart_under_way() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("machines.db")).unwrap();
+        let name = "supervisor-shutdown-restart";
+        let mut record = VmRecord::new(name.into(), 1, 128, vec![], vec![], false);
+        record.restart.policy = crate::config::RestartPolicy::Always;
+        record.state = RecordState::Failed;
+        db.insert_vm(name, &record).unwrap();
+        let state = Arc::new(ApiState::with_db(db));
+        assert_eq!(state.load_persisted_machines(), vec![name.to_string()]);
+        let (tx, rx) = watch::channel(false);
+
+        let start_lock = crate::agent::fork::lock_fork_source(name).unwrap();
+        let mut run = tokio::spawn(Supervisor::new(state.clone(), rx).run());
+        let limit = Duration::from_secs(10);
+        // The first tick queues the restart, which parks holding the lifecycle lock.
+        tokio::time::timeout(limit, async {
+            while state.lifecycle_lock(name).try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the supervisor did not queue the restart");
+        tx.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut run)
+                .await
+                .is_err(),
+            "the supervisor shut down with a restart still under way"
+        );
+
+        state
+            .db()
+            .update_vm(name, |r| r.restart.user_stopped = true)
+            .unwrap();
+        drop(start_lock);
+        tokio::time::timeout(limit, run)
+            .await
+            .expect("the supervisor did not shut down after the restart ended")
+            .unwrap();
+        let current = state.db().get_vm(name).unwrap().unwrap();
         assert_eq!(current.restart.restart_count, 0);
         assert!(current.pid.is_none());
     }

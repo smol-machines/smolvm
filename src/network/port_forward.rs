@@ -311,9 +311,9 @@ mod tests {
         // freed port may already belong to another test's listener, so what is
         // checked is that nothing on it reaches this machine any more.
         if let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, a)) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            // macOS refuses the option on a connection the peer has closed,
+            // which also has nothing left to wait for.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.write_all(b"late");
             let _ = stream.shutdown(Shutdown::Write);
             let mut reply = String::new();

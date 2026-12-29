@@ -24,6 +24,22 @@ fn artifact_parent(output: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// A scratch directory for the compressed assets of the pack written to
+/// `output`, beside it. The assets are a machine's whole disks: they get no
+/// more exposure than the pack itself, so the directory is on the output's
+/// filesystem rather than in the temp directory every user of the host (and,
+/// on a node, every VMM) shares, and only the packing user may enter it.
+fn scratch_dir_beside(output: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".smolvm-pack-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(artifact_parent(output))
+}
+
 fn prepare_artifact_parent(parent: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     let mut missing = Vec::new();
@@ -612,7 +628,7 @@ impl Packer {
         use crate::format::{SectionHeader, SECTION_HEADER_SIZE};
 
         let stub_size = stub_data.len() as u64;
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = scratch_dir_beside(output)?;
 
         // Compress assets
         let assets_temp = temp_dir.path().join("assets.tar.zst");
@@ -771,7 +787,7 @@ pub fn embed_libs_in_binary(binary_path: &Path, staging_dir: &Path) -> Result<()
         return Ok(());
     }
 
-    let temp_dir = tempfile::tempdir()?;
+    let temp_dir = scratch_dir_beside(binary_path)?;
     let libs_temp = temp_dir.path().join("libs.tar.zst");
 
     // Compress libs
@@ -1132,6 +1148,20 @@ mod tests {
         })
         .is_err());
         assert_eq!(fs::read(&output).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compressed_assets_are_staged_beside_the_pack_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The scratch copy is the pack's assets (a machine's disks): it must not
+        // land in the shared temp directory, nor be open to another user.
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir_beside(&directory.path().join("packed")).unwrap();
+        assert_eq!(scratch.path().parent(), Some(directory.path()));
+        let mode = fs::metadata(scratch.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", scratch.path().display());
     }
 
     #[test]

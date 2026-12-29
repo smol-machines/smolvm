@@ -22,6 +22,11 @@ kill_orphan_smolvm_processes
 
 # API server configuration
 API_SOCKET="${XDG_RUNTIME_DIR:-/tmp}/smolvm.sock"
+# A root server on Linux keeps its default socket out of /tmp, which its VMMs can write.
+if [[ -z "${XDG_RUNTIME_DIR:-}" && "$(uname -s)" == "Linux" && "$(id -u)" == "0" \
+    && "${SMOLVM_VM_UID_DROP:-}" != "off" ]]; then
+    API_SOCKET="/run/smolvm/smolvm.sock"
+fi
 API_URL="http://localhost"
 SERVER_LOG="$(mktemp -t smolvm-api-test-server.XXXXXX)"
 SERVER_PID=""

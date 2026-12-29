@@ -22,7 +22,7 @@
 //! `smolvm.slice`, capped at `MemoryMax` = host minus the host reserve (see
 //! `systemd_scope::configure_vm_slice_memory`); there is no `MemoryHigh`. The
 //! guard reads the slice's own `memory.current`, `memory.max` and
-//! `memory.events` (not `process::host_memory_stats`, so slice headroom is
+//! `memory.events.local` (not `process::host_memory_stats`, so slice headroom is
 //! never counted twice) and acts before the kernel has to:
 //!
 //! - At [`crate::systemd_scope::VM_SLICE_RECLAIM_TARGET_PERCENT`] (85%) of the
@@ -231,7 +231,10 @@ pub struct SliceSample {
     pub current_bytes: u64,
     /// `memory.max` (`MemoryMax`), finite.
     pub max_bytes: u64,
-    /// `memory.events` `max`: how often the slice has hit `memory.max`.
+    /// `memory.events.local` `max`: how often the slice has hit its own
+    /// `memory.max`. `memory.events` also counts every VM under it that hit
+    /// its own cap, which says nothing about the slice and which a guest can
+    /// bring about.
     pub max_events: u64,
 }
 
@@ -336,7 +339,7 @@ pub fn parse_memory_max(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok()
 }
 
-/// The `max` counter from a cgroup `memory.events`.
+/// The `max` counter from a cgroup `memory.events.local`.
 pub fn parse_events_max(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let (key, value) = line.split_once(' ')?;
@@ -350,7 +353,10 @@ pub fn parse_events_max(text: &str) -> Option<u64> {
 // Unix rather than Linux so it compiles (and finds no slice) on macOS too.
 #[cfg(unix)]
 struct SliceReader {
-    files: Option<[std::fs::File; 3]>,
+    dir: std::path::PathBuf,
+    /// Current, maximum, and the slice's own events, which kernels before 5.2
+    /// do not have: the guard then goes by how full the slice is alone.
+    files: Option<(std::fs::File, std::fs::File, Option<std::fs::File>)>,
     buf: Vec<u8>,
 }
 
@@ -362,7 +368,12 @@ impl SliceReader {
     }
 
     fn new() -> Self {
+        Self::at(Self::dir())
+    }
+
+    fn at(dir: std::path::PathBuf) -> Self {
         Self {
+            dir,
             files: None,
             buf: vec![0; 4096],
         }
@@ -377,18 +388,19 @@ impl SliceReader {
     /// yet: systemd creates it with the first VM).
     fn read(&mut self) -> Option<SliceSample> {
         if self.files.is_none() {
-            let dir = Self::dir();
-            let open = |name: &str| std::fs::File::open(dir.join(name)).ok();
-            self.files = Some([
+            let open = |name: &str| std::fs::File::open(self.dir.join(name)).ok();
+            self.files = Some((
                 open("memory.current")?,
                 open("memory.max")?,
-                open("memory.events")?,
-            ]);
+                open("memory.events.local"),
+            ));
         }
-        let files = self.files.as_ref()?;
+        let (current, max, events) = self.files.as_ref()?;
+        let files = [Some(current), Some(max), events.as_ref()];
         let mut values = [0u64; 3];
         let mut gone = false;
-        for (i, file) in files.iter().enumerate() {
+        for (i, file) in files.into_iter().enumerate() {
+            let Some(file) = file else { continue };
             let Some(n) = Self::read_one(file, &mut self.buf) else {
                 gone = true;
                 break;
@@ -878,6 +890,29 @@ async fn resume(state: &Arc<ApiState>, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A VM reaching its own cap counts in the slice's `memory.events`, and
+    /// must not make the guard act on the other VMs.
+    #[cfg(unix)]
+    #[test]
+    fn a_vm_at_its_own_cap_is_not_the_slice_at_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("memory.current", "1000\n");
+        write("memory.max", "100000\n");
+        write("memory.events", "low 0\nhigh 0\nmax 7\noom 0\n");
+        write("memory.events.local", "low 0\nhigh 0\nmax 0\noom 0\n");
+        let mut reader = SliceReader::at(dir.path().into());
+        assert_eq!(reader.read().unwrap().max_events, 0);
+        write("memory.events", "low 0\nhigh 0\nmax 42\noom 0\n");
+        assert_eq!(reader.read().unwrap().max_events, 0);
+        write("memory.events.local", "low 0\nhigh 0\nmax 3\noom 0\n");
+        assert_eq!(reader.read().unwrap().max_events, 3);
+
+        std::fs::remove_file(dir.path().join("memory.events.local")).unwrap();
+        let sample = SliceReader::at(dir.path().into()).read().unwrap();
+        assert_eq!((sample.current_bytes, sample.max_events), (1000, 0));
+    }
 
     fn t() -> Thresholds {
         Thresholds {

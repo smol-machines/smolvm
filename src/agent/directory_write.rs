@@ -94,8 +94,8 @@ impl<F: FnMut(u64)> DirectoryWriter<'_, F> {
             },
             Duration::from_secs(FILE_WRITE_IDLE_TIMEOUT_SECS),
         )?;
-        while done && matches!(response, AgentResponse::Progress { .. }) {
-            response = self.client.receive()?;
+        if done {
+            response = self.client.receive_upload_result(response, total)?;
         }
         expect_ok(response, "upload folder")?;
         self.sent = total;

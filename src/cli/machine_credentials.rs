@@ -219,6 +219,34 @@ pub fn host_sourced_bindings(record: &smolvm::config::VmRecord) -> Vec<(String, 
         .collect()
 }
 
+/// A warning naming the bindings a start or resume from this shell leaves without a value, because `env` lacks their
+/// variable. A binding whose variable has a `[secrets]` reference reads that instead, so it is never named.
+fn unset_warning(
+    name: &str,
+    record: &smolvm::config::VmRecord,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let unset: Vec<String> = host_sourced_bindings(record)
+        .into_iter()
+        .filter(|(_, var)| !record.secret_refs.contains_key(var) && env(var).is_none())
+        .map(|(binding, var)| format!("{binding} (${var})"))
+        .collect();
+    (!unset.is_empty()).then(|| {
+        format!(
+            "Warning: credentials not set in this environment: {}. Requests that use them fail with a 502 until you \
+             set them and run: smolvm machine credentials refresh --name {name}",
+            unset.join(", ")
+        )
+    })
+}
+
+/// Warn when this shell lacks a variable the machine's credentials are read from.
+pub fn warn_unset(name: &str, record: &smolvm::config::VmRecord) {
+    if let Some(warning) = unset_warning(name, record, |var| std::env::var(var).ok()) {
+        eprintln!("{warning}");
+    }
+}
+
 impl RefreshCmd {
     pub fn run(self) -> smolvm::Result<()> {
         let name = self.name.unwrap_or_else(|| "default".to_string());
@@ -283,7 +311,7 @@ impl RefreshCmd {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_sourced_bindings, refresh_values};
+    use super::{host_sourced_bindings, refresh_values, unset_warning};
 
     /// `refresh` reads from this shell only the bindings this host's operator defined, never one an API caller or
     /// embedder set (here `evil`, naming a variable of this shell for its own host), nor any binding of a machine
@@ -312,6 +340,45 @@ mod tests {
         assert!(refresh_values(&host_sourced_bindings(&record), &["evil".into()], env).is_err());
         record.credentials_supplied_by_api = true;
         assert!(host_sourced_bindings(&record).is_empty());
+    }
+
+    #[test]
+    fn a_start_or_resume_names_only_the_credentials_this_shell_leaves_unset() {
+        let mut record =
+            smolvm::config::VmRecord::new("m".into(), 1, 512, Vec::new(), Vec::new(), true);
+        let unset = |_: &str| None;
+        assert_eq!(unset_warning("m", &record, unset), None);
+
+        record.credential_policy = Some(smolvm::credentials::CredentialPolicy {
+            credentials: [
+                "gh=GH_TOKEN",
+                "notion=NOTION_API_KEY",
+                "api=API_TOKEN",
+                "ref=REF_TOKEN",
+            ]
+            .map(|b| {
+                smolvm::credentials::parse_credential_flag(&format!("{b}@example.com")).unwrap()
+            })
+            .into(),
+        });
+        record.credentials_supplied_bindings.insert("api".into());
+        record
+            .secret_refs
+            .insert("REF_TOKEN".into(), smolvm::secrets::env_ref("OTHER"));
+        let warning =
+            unset_warning("m", &record, |v| (v == "GH_TOKEN").then(|| "t".into())).unwrap();
+        assert!(
+            warning.contains(": notion ($NOTION_API_KEY). "),
+            "{warning}"
+        );
+        assert!(
+            warning.ends_with("credentials refresh --name m"),
+            "{warning}"
+        );
+        assert_eq!(unset_warning("m", &record, |_| Some("t".into())), None);
+
+        record.credentials_supplied_by_api = true;
+        assert_eq!(unset_warning("m", &record, unset), None);
     }
 
     fn bindings() -> Vec<(String, String)> {

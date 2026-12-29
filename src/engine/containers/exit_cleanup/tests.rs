@@ -3,6 +3,19 @@ use crate::db::transfer_admission::preparation::{Phase, Preparation};
 use sha2::{Digest, Sha256};
 
 fn fixture(root: &std::path::Path) -> (Arc<Engine>, Arc<Container>) {
+    let db = crate::db::SmolvmDb::open_at(&root.join("test.db")).unwrap();
+    fixture_with(root, db, |vm| {
+        vm.state = crate::config::RecordState::Stopped
+    })
+}
+
+/// [`fixture`] on `db`, with `machine` deciding what the exited container's
+/// machine is recorded as doing.
+fn fixture_with(
+    root: &std::path::Path,
+    db: crate::db::SmolvmDb,
+    machine: impl FnOnce(&mut crate::config::VmRecord),
+) -> (Arc<Engine>, Arc<Container>) {
     let id = "a".repeat(64);
     let engine = Engine::open_with_db(
         crate::engine::EngineConfig {
@@ -10,12 +23,12 @@ fn fixture(root: &std::path::Path) -> (Arc<Engine>, Arc<Container>) {
             socket: root.join("api.sock"),
         },
         Some(id.clone()),
-        crate::db::SmolvmDb::open_at(&root.join("test.db")).unwrap(),
+        db,
     )
     .unwrap();
     let mut vm = crate::config::VmRecord::new("exit-owner".into(), 1, 128, vec![], vec![], false);
     vm.labels.insert(MACHINE_LABEL.into(), id.clone());
-    vm.state = crate::config::RecordState::Stopped;
+    machine(&mut vm);
     engine.db.insert_vm(&vm.name, &vm).unwrap();
     let mut record: ContainerRecord = serde_json::from_value(serde_json::json!({
         "id": id, "name": "exit", "created": "", "image": "", "image_id": "",
@@ -312,6 +325,82 @@ async fn retry_shared_cleanup(remove_guest: bool) {
     );
     let owners: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(owners["containers"], serde_json::json!([]));
+}
+
+/// Run `test` again in a process whose smolvm home is a scratch directory:
+/// ending a machine goes through the process-wide database and data
+/// directory.
+fn isolated(test: &str, run: impl FnOnce(&std::path::Path)) {
+    const ROOT: &str = "SMOL_EXIT_CLEANUP_TEST";
+    if let Ok(root) = std::env::var(ROOT) {
+        run(std::path::Path::new(&root));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("rootfs")).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("engine::containers::exit_cleanup::tests::{test}"),
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(ROOT, root.path())
+        .env("SMOLVM_DATA_DIR", root.path().join("data"))
+        .env("SMOLVM_AGENT_ROOTFS", root.path().join("rootfs"))
+        .env("HOME", root.path().join("data"))
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn removal_ends_a_machine_its_guest_kept_running_after_the_exit() {
+    isolated(
+        "removal_ends_a_machine_its_guest_kept_running_after_the_exit",
+        |root| {
+            for force in [false, true] {
+                // The guest reported the exit and then declined to shut down:
+                // the container is exited, its cleanup pending, its VMM alive.
+                let mut vmm = std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap();
+                let pid = vmm.id() as i32;
+                let started = crate::process::process_start_time(pid).unwrap();
+                let (engine, c) = fixture_with(
+                    &root.join(format!("force-{force}")),
+                    crate::db::SmolvmDb::open().unwrap(),
+                    |vm| {
+                        vm.state = crate::config::RecordState::Running;
+                        vm.pid = Some(pid);
+                        vm.pid_start_time = Some(started);
+                    },
+                );
+                let machine = c.record().machine;
+                assert!(pending(&c.record()));
+                let removed = tokio::runtime::Runtime::new()
+                    .unwrap()
+                    .block_on(remove(&engine, &c, force, false));
+                let ended = !crate::process::is_our_process_strict(pid, Some(started));
+                let _ = vmm.kill();
+                let _ = vmm.wait();
+                removed.unwrap();
+                assert!(ended, "removal left the container's machine running");
+                assert!(engine.db.get_vm(&machine).unwrap().is_none());
+                assert!(engine.store.load_container(&c.id()).unwrap().is_none());
+                assert!(!engine.containers.read().contains_key(&c.id()));
+            }
+        },
+    );
 }
 
 #[test]

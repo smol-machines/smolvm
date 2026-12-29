@@ -54,7 +54,9 @@ recorded run:
 curl -sSL https://smolmachines.com/install.sh | bash -s -- --version 1.23.0   # a recorded run
 ```
 
-On macOS two `warning:` lines about notarization appear on every install and are not a problem.
+On macOS two `warning:` lines about notarization appear when the installer cannot confirm that Apple
+notarized the binary: on every install of a release before v1.41.3, and for a later release only
+when the check cannot reach Apple. They are not a problem.
 On Linux `info: KVM access verified` appears only when your user can already open `/dev/kvm`.
 
 To install without touching an existing one, point `HOME` at a scratch directory: every path

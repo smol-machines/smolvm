@@ -58,7 +58,18 @@ pub fn registry_client(registry: &str, config: &RegistryConfig, auth: &PullAuth)
     //   * The smol registry's apex "smolmachines.com" (what the guest's
     //     `registry_pull_hosts` yields) serves the API at the "registry." subdomain;
     //     the already-canonical "registry.smolmachines.com" maps to itself.
-    let effective = config.get_mirror(registry).unwrap_or(registry);
+    let mirror = config.get_mirror(registry).filter(|m| *m != registry);
+    let effective = mirror.unwrap_or(registry);
+    // A login the caller passed is for the registry the image names. A mirror
+    // is another host, so it gets only what is saved for the mirror itself.
+    let auth = match auth {
+        PullAuth::Basic { .. } | PullAuth::Bearer(_) | PullAuth::Identity(_)
+            if mirror.is_some() =>
+        {
+            &PullAuth::FromConfig
+        }
+        auth => auth,
+    };
     let api_host = match effective {
         "docker.io" => "registry-1.docker.io",
         h if h == "smolmachines.com" || h.ends_with(".smolmachines.com") => SMOLMACHINES_REGISTRY,
@@ -1767,6 +1778,17 @@ mirror = "ghcr-mirror.example.com"
         let mirrored = registry_client("origin.example.invalid", &config, &PullAuth::FromConfig);
         assert_eq!(mirrored.base_url(), "https://mirror.example.invalid");
         assert_eq!(mirrored.identity_token(), Some("mirror-secret"));
+
+        // A login the caller passed is the image's registry's, not the mirror's.
+        let explicit = PullAuth::Basic {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let mirrored = registry_client("origin.example.invalid", &config, &explicit);
+        assert_eq!(mirrored.basic_credentials(), None);
+        assert_eq!(mirrored.identity_token(), Some("mirror-secret"));
+        let direct = registry_client("other.example.invalid", &config, &explicit);
+        assert_eq!(direct.basic_credentials(), Some(("u", "p")));
 
         config.registries.remove("mirror.example.invalid");
         let anonymous = registry_client("origin.example.invalid", &config, &PullAuth::FromConfig);

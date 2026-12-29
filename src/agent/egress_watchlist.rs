@@ -37,6 +37,11 @@ static SOURCE: OnceLock<Source> = OnceLock::new();
 /// Read and validate the watchlist at `path`, returning its bytes.
 fn read_valid(path: &Path) -> Result<Vec<u8>, String> {
     let contents = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    valid(path, contents)
+}
+
+/// Validate `contents`, read from the watchlist at `path`.
+fn valid(path: &Path, contents: Vec<u8>) -> Result<Vec<u8>, String> {
     let text =
         std::str::from_utf8(&contents).map_err(|_| format!("{} is not UTF-8", path.display()))?;
     Watchlist::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -136,8 +141,24 @@ fn refresh_once(source: &Source) {
     if modified == state.modified {
         return;
     }
+    // A read that fails says nothing about the edit, unless the source is
+    // gone: leave the change unrecorded so the next round reads it again.
+    let contents = match std::fs::read(&source.path) {
+        Ok(contents) => contents,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                state.modified = modified;
+            }
+            tracing::warn!(
+                path = %source.path.display(),
+                error = %e,
+                "egress watchlist changed but could not be read; keeping the previous list"
+            );
+            return;
+        }
+    };
     state.modified = modified;
-    match read_valid(&source.path) {
+    match valid(&source.path, contents) {
         Ok(contents) => {
             state.contents = contents;
             // Forget machines deleted since they were provisioned. Nothing else
@@ -229,6 +250,45 @@ mod tests {
             std::fs::read_to_string(vm.join(EGRESS_WATCHLIST_FILE)).unwrap(),
             updated,
             "a bad edit leaves the last good copy"
+        );
+    }
+
+    /// A changed source whose read fails is read again at the next refresh,
+    /// not taken as seen until its next edit.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_source_that_cannot_be_read_is_tried_again() {
+        let root = tempfile::tempdir().unwrap();
+        // A directory under the name fails the read, whoever runs the test.
+        let path = root.path().join("list");
+        std::fs::create_dir(&path).unwrap();
+        let vm = root.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        let source = Source {
+            path: path.clone(),
+            state: Mutex::new(SourceState {
+                contents: Vec::new(),
+                modified: None,
+                provisioned: HashSet::from([vm.clone()]),
+            }),
+        };
+        refresh_once(&source);
+        assert_eq!(source.state.lock().unwrap().modified, None);
+
+        // Readable under the mtime the failed read saw: still a change.
+        let seen = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, VALID).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(seen)
+            .unwrap();
+        refresh_once(&source);
+        assert_eq!(
+            std::fs::read_to_string(vm.join(EGRESS_WATCHLIST_FILE)).unwrap(),
+            VALID
         );
     }
 

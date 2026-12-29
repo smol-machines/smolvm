@@ -1456,7 +1456,7 @@ diff --color -ruN -x build -x '*.o' -x '*.dylib' -x '*.a' -x .git -x '*.symbols'
  
  struct vkr_renderer_state {
     const struct vkr_renderer_callbacks *cbs;
-@@ -233,6 +244,320 @@
+@@ -233,6 +244,325 @@
     return vkr_context_import_resource(ctx, res_id, fd_type, fd, size);
  }
  
@@ -1646,12 +1646,11 @@ diff --color -ruN -x build -x '*.o' -x '*.dylib' -x '*.a' -x .git -x '*.symbols'
 +   vkDeviceWaitIdle(dev->base.handle.device);
 +
 +
-+   const uint32_t bpp = img->bytes_per_pixel ? img->bytes_per_pixel : 4;
-+   (void)bpp;
-+   const VkrImageToMemoryCopy region = {
++   if (!dst || !width || !height || !dst_stride || height > SIZE_MAX / dst_stride)
++      return false;
++   VkrImageToMemoryCopy region = {
 +      .sType = VKR_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY,
 +      .pHostPointer = dst,
-+      .memoryRowLength = dst_stride / bpp,
 +      .memoryImageHeight = height,
 +      .imageSubresource = {
 +         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1711,6 +1710,12 @@ diff --color -ruN -x build -x '*.o' -x '*.dylib' -x '*.a' -x .git -x '*.symbols'
 +
 +   bool copied = false;
 +   for (uint32_t c = 0; c < candidate_count; c++) {
++      /* The row length is in texels. Each candidate may use a different
++       * format, so validate the actual copy against the caller's pitch. */
++      const uint32_t bpp = candidates[c]->bytes_per_pixel;
++      if (!bpp || dst_stride % bpp || width > dst_stride / bpp)
++         continue;
++      region.memoryRowLength = dst_stride / bpp;
 +      for (uint32_t i = 0; i < ARRAY_SIZE(layouts); i++) {
 +         const VkrCopyImageToMemoryInfo info = {
 +            .sType = VKR_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO,
@@ -1841,7 +1846,7 @@ diff --color -ruN -x build -x '*.o' -x '*.dylib' -x '*.a' -x .git -x '*.symbols'
  
  struct venus_fence {
     uint32_t flags;
-@@ -95,12 +100,37 @@
+@@ -95,12 +100,39 @@
  static int
  venus_context_transfer_3d(struct virgl_context *base,
                            struct virgl_resource *res,
@@ -1865,6 +1870,8 @@ diff --color -ruN -x build -x '*.o' -x '*.dylib' -x '*.a' -x .git -x '*.symbols'
 +       info->iovec && info->box) {
 +      const uint32_t width = (uint32_t)info->box->width;
 +      const uint32_t height = (uint32_t)info->box->height;
++      if (!info->stride && width > UINT32_MAX / 4)
++         return -1;
 +      const uint32_t stride = info->stride ? info->stride : width * 4;
 +      void *dst = info->iovec[0].iov_base;
 +
@@ -1882,7 +1889,7 @@ diff --color -ruN -x build -x '*.o' -x '*.dylib' -x '*.a' -x .git -x '*.symbols'
     return -1;
  }
  
-@@ -123,9 +153,10 @@
+@@ -123,9 +155,10 @@
     uint64_t map_ptr;
     struct virgl_resource_vulkan_info vulkan_info;
  

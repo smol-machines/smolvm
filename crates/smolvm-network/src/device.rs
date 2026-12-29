@@ -37,6 +37,7 @@
 //!   -> poll loop later wakes frame writer
 //! ```
 
+use crate::egress::EgressPolicy;
 use crate::queues::NetworkFrameQueues;
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
@@ -59,6 +60,8 @@ pub struct VirtioNetworkDevice {
     queues: Arc<NetworkFrameQueues>,
     mtu: usize,
     staged_guest_frame: Option<Vec<u8>>,
+    /// Decides which guest frames the egress counter leaves out.
+    egress: EgressPolicy,
     /// Set when smoltcp emitted at least one frame for the guest.
     pub(crate) frames_emitted: AtomicBool,
 }
@@ -90,8 +93,15 @@ impl VirtioNetworkDevice {
             queues,
             mtu,
             staged_guest_frame: None,
+            egress: EgressPolicy::unrestricted(),
             frames_emitted: AtomicBool::new(false),
         }
+    }
+
+    /// Leave frames to the hosts `egress` names as uncounted out of the counter.
+    pub fn with_egress(mut self, egress: EgressPolicy) -> Self {
+        self.egress = egress;
+        self
     }
 
     /// Stage one guest frame so the poll loop can inspect it before smoltcp consumes it.
@@ -135,7 +145,9 @@ impl phy::Device for VirtioNetworkDevice {
         // This is the single point where a guest-outbound frame is accepted into
         // the stack (frames the poll loop dropped never reach here), so it's the
         // natural place to meter egress. Count the full ethernet frame.
-        self.queues.add_egress_bytes(frame.len() as u64);
+        if !self.egress.uncounted_frame(&frame) {
+            self.queues.add_egress_bytes(frame.len() as u64);
+        }
         Some((DeviceRxToken { frame }, DeviceTxToken { device: self }))
     }
 

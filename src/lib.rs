@@ -90,6 +90,7 @@ pub mod cuda_host;
 pub mod data;
 pub mod db;
 pub mod deletion;
+mod digest_cache;
 pub mod disk_grants;
 pub mod disk_utils;
 pub mod dns_filter;
@@ -118,6 +119,8 @@ pub mod lazy_ram_broker;
 pub mod log_rotation;
 /// One machine description, resolved the same way by every creation path.
 pub mod machine_spec;
+/// A captured machine's RAM sent straight to the host restoring it.
+pub mod memory_handoff;
 #[cfg(unix)]
 pub mod mighty_volume;
 pub mod network;

@@ -692,7 +692,7 @@ pub struct RunCmd {
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
-            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
+            "block_private", "allow_private", "enforce_sni", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
         help_heading = "Machine source"
     )]
     pub from: Option<PathBuf>,
@@ -780,8 +780,10 @@ pub struct RunCmd {
     #[arg(long, help_heading = "Container")]
     pub allow_system_mounts: bool,
 
-    /// Expose port from container to host (single port or one-to-one range, repeatable; append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]", help_heading = "Network")]
+    /// Expose port from container to host (single port or one-to-one range, repeatable; append /udp for UDP).
+    /// Ports listen on the host's loopback; an address in front, as in
+    /// `192.168.1.10:8080:80` or `0.0.0.0:8080:80`, publishes on that host address.
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]", help_heading = "Network")]
     pub port: Vec<PortMappingSpec>,
 
     /// Enable outbound network access
@@ -908,6 +910,15 @@ pub struct RunCmd {
     /// registry (implies --block-private). Can be used multiple times.
     #[arg(long = "allow-private", value_name = "CIDR", value_parser = parse_cidr, help_heading = "Network")]
     pub allow_private: Vec<String>,
+
+    /// Also check the name a connection asks for against the --allow-host
+    /// list, not only its address: the TLS SNI (or HTTP Host header) must name
+    /// an allowed host. Without it, an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Note that a
+    /// connection that names no host (SSH, a ClientHello with no SNI) is
+    /// refused. Requires --allow-host or --allow-host-pattern.
+    #[arg(long, help_heading = "Network")]
+    pub enforce_sni: bool,
 
     /// Let the guest reach services on the HOST's own loopback (127.0.0.1 / ::1),
     /// through its gateway or host.docker.internal. This is the default for a
@@ -1773,6 +1784,7 @@ impl RunCmd {
         params.nested_virt = params.nested_virt || self.nested_virt;
         params.rosetta = params.rosetta || self.rosetta;
         params.no_workspace = params.no_workspace || self.no_workspace;
+        params.enforce_sni = params.enforce_sni || self.enforce_sni;
         params.oci_platform = self.oci_platform.clone();
         params.guest_subnet = self.guest_subnet.clone();
         if self.guest_subnet.is_some() {
@@ -1803,6 +1815,11 @@ impl RunCmd {
             (Some(from_smolfile), None) => Some(from_smolfile),
             (None, some) => some,
         };
+        smolvm::machine_spec::check_sni_enforceable(
+            params.enforce_sni,
+            params.dns_filter_hosts.as_deref(),
+            "machine run",
+        )?;
         merge_cli_credentials(&mut params, &self.credential)?;
         // Checked now: an ephemeral machine boots before its spec is resolved.
         params.extra_ca_roots = crate::cli::host_network::join_extra_ca_roots([
@@ -1925,6 +1942,7 @@ impl RunCmd {
                 // `--from` rejects the egress flags at parse time
                 // (`conflicts_with_all`), so there is no policy to carry.
                 egress: None,
+                gpu_override: None,
                 // `--from` conflicts with `--secret-env`/`--secret-file` at parse
                 // time, so there are never CLI secret refs to forward here.
                 secret_refs: Default::default(),
@@ -2031,16 +2049,18 @@ impl RunCmd {
                     debug: false,
                     cuda: params.cuda,
                     auto_graph: self.auto_graph,
-                    // A user-supplied artifact's manifest keeps deciding the
-                    // network default (no override), but any allow-list / DNS
-                    // filter from the flags or Smolfile must still be enforced.
+                    // The user named an image, so the network and the GPU are
+                    // on only when the flags or the Smolfile ask for them.
                     egress: Some(crate::cli::pack_run::ResolvedEgressPolicy {
-                        network_override: None,
+                        network_override: Some(params.net),
+                        image_reference: true,
                         allowed_cidrs: params.allowed_cidrs.clone(),
                         dns_filter_hosts: params.dns_filter_hosts.clone(),
                         block_private: params.block_private.clone(),
+                        enforce_sni: params.enforce_sni,
                         egress_rules: params.egress_rules.clone(),
                     }),
+                    gpu_override: Some(self.gpu || params.gpu),
                     secret_refs: params.secret_refs.clone(),
                 }
                 .run();
@@ -2201,11 +2221,14 @@ impl RunCmd {
                 // unrestricted egress no matter what the caller asked for.
                 egress: Some(crate::cli::pack_run::ResolvedEgressPolicy {
                     network_override: Some(params.net),
+                    image_reference: false,
                     allowed_cidrs: params.allowed_cidrs.clone(),
                     dns_filter_hosts: params.dns_filter_hosts.clone(),
                     block_private: params.block_private.clone(),
+                    enforce_sni: params.enforce_sni,
                     egress_rules: params.egress_rules.clone(),
                 }),
+                gpu_override: None,
                 secret_refs: params.secret_refs.clone(),
             }
             .run();
@@ -2342,7 +2365,9 @@ impl RunCmd {
             cache_disk: params.cache_disk.clone(),
             disk_volumes: disk_volumes.clone(),
             volume_mounts: Vec::new(),
+            uncounted_hosts: Vec::new(),
             block_private: params.block_private.clone(),
+            enforce_sni: params.enforce_sni,
         };
         // This launch also allows what the `--allow-host` names resolve to now,
         // as `machine start` does for a stored machine. A detached run's record
@@ -2429,6 +2454,7 @@ impl RunCmd {
                 seed_proxy.as_deref(),
                 seed_no_proxy.as_deref(),
                 self.trust_host_certs,
+                vm_common::print_image_download_notice,
             );
         });
         if let Some(signal) = interrupted {
@@ -2452,12 +2478,14 @@ impl RunCmd {
                         .enable_all()
                         .build()
                         .map_err(|e| Error::agent("fetch image", e.to_string()))?;
-                    let fetched =
-                        rt.block_on(smolvm::image_store::fetch_image_archive_for_platform(
+                    let fetched = rt.block_on(
+                        smolvm::image_store::fetch_image_archive_with_download_notice(
                             &reference,
                             &smolvm::registry::PullAuth::FromConfig,
                             platform,
-                        ))?;
+                            vm_common::print_image_download_notice,
+                        ),
+                    )?;
                     packed_layers_dir =
                         smolvm::data::image_source::packed_layers_dir_for_ref(&fetched.local);
                     host_fetched = Some((reference, fetched.digest));
@@ -3041,6 +3069,7 @@ impl RunCmd {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     #[test]
     fn run_needs_host_fetch_matches_machine_start_for_no_net_and_egress_policies() {
@@ -3053,10 +3082,9 @@ mod tests {
             &[],
         ));
 
-        // Outbound enabled via launch plan (e.g. --net or --guest-subnet) with no policy:
-        // the guest can pull directly.
+        // --guest-subnet sets params.net at creation, so the guest pulls directly.
         let mut resources = smolvm::agent::VmResources {
-            network: false,
+            network: true,
             guest_subnet: Some("10.42.0.0/24".to_string()),
             ..Default::default()
         };
@@ -3069,6 +3097,18 @@ mod tests {
             None,
             None,
             &[],
+        ));
+
+        // Blocking an existing machine keeps its link, with the host fetching.
+        resources.network = false;
+        let blocked = smolvm::network::plan_launch_network_with(&resources, None, 0, false);
+        assert!(!blocked.outbound);
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            blocked.outbound,
+            None,
+            None,
+            &[]
         ));
 
         // Inbound-only ports without --net leave outbound false, so host fetches.
@@ -3446,6 +3486,36 @@ mod tests {
             assert!(!r.network);
             assert!(!r.launch_network_plan().outbound);
         }
+    }
+
+    #[test]
+    fn disabling_the_network_keeps_a_bound_secret_out_of_the_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = smolvm::config::VmRecord::new("m".into(), 1, 512, Vec::new(), Vec::new(), true);
+        for var in ["GH_TOKEN", "DB_URL"] {
+            let path = dir.path().join(var);
+            std::fs::write(&path, format!("real {var}")).unwrap();
+            r.secret_refs
+                .insert(var.into(), smolvm::secrets::file_ref(path));
+        }
+        r.credential_policy = Some(smolvm::credentials::CredentialPolicy {
+            credentials: vec![smolvm::credentials::parse_credential_flag(
+                "gh=GH_TOKEN@api.github.com",
+            )
+            .unwrap()],
+        });
+        r.credential_placeholders
+            .insert("gh".into(), "SMOL_PLACEHOLDER_GH_1".into());
+
+        let changes = disable_network(&mut r);
+        assert!(r.credential_policy.is_none());
+        assert!(
+            changes.iter().any(|c| c.contains("GH_TOKEN")),
+            "{changes:?}"
+        );
+        let env = smolvm::secrets::record_env_with_secrets(&r).unwrap();
+        assert!(!env.iter().any(|(var, _)| var == "GH_TOKEN"));
+        assert!(env.contains(&("DB_URL".into(), "real DB_URL".into())));
     }
     use clap::Parser;
 
@@ -4687,6 +4757,55 @@ mod tests {
             updated.cmd,
             ["/usr/lib/systemd/systemd", "--unit=multi-user.target"]
         );
+    }
+
+    /// smolvm#2870: a volume is removed by its guest path alone, whether it is a
+    /// host directory or on the machine's disk, so a machine can be pointed at
+    /// another directory in one update.
+    #[test]
+    fn update_moves_a_guest_path_to_another_host_directory() {
+        use smolvm::config::{RecordState, VmRecord};
+        use smolvm_protocol::disk_volume::DiskVolume;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = smolvm::db::SmolvmDb::open_at(&dir.path().join("state.db")).unwrap();
+        let projects = ["first", "second"].map(|name| {
+            let project = dir.path().join(name);
+            std::fs::create_dir(&project).unwrap();
+            project.canonicalize().unwrap()
+        });
+        let mut record = VmRecord::new("l".to_string(), 2, 1024, vec![], vec![], false);
+        record.state = RecordState::Stopped;
+        record.disk_volumes = vec![DiskVolume::parse("/cache").unwrap()];
+        db.insert_vm("l", &record).unwrap();
+        let update = |args: &[&str]| {
+            let argv = [&["machine", "update", "--name", "l"][..], args].concat();
+            let MachineCmd::Update(cmd) = TestMachineCli::parse_from(argv).command else {
+                panic!("expected machine update command");
+            };
+            cmd.run_with_db(&db).unwrap();
+            let record = db.get_vm("l").unwrap().unwrap();
+            let mounted: Vec<_> = record.host_mounts().into_iter().map(|m| m.source).collect();
+            (mounted, record.disk_volumes)
+        };
+        let cache = || vec![DiskVolume::parse("/cache").unwrap()];
+
+        // The first switch has nothing to remove yet, and still mounts.
+        for project in &projects {
+            let volume = format!("{}:/workspace", project.display());
+            let after = update(&["--remove-volume", "/workspace", "-v", &volume]);
+            assert_eq!(after, (vec![project.clone()], cache()));
+        }
+        // With a host path, only that directory's mount is meant.
+        let other = format!("{}:/workspace", projects[0].display());
+        let after = update(&["--remove-volume", &other]);
+        assert_eq!(after, (vec![projects[1].clone()], cache()));
+
+        assert_eq!(
+            update(&["--remove-volume", "/workspace/"]),
+            (vec![], cache())
+        );
+        assert_eq!(update(&["--remove-volume", "/cache"]), (vec![], vec![]));
     }
 
     #[test]
@@ -5945,7 +6064,7 @@ pub struct CreateCmd {
     pub allow_system_mounts: bool,
 
     /// Expose port from VM to host (single port or one-to-one range, repeatable; append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]")]
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]")]
     pub port: Vec<PortMappingSpec>,
 
     /// Enable outbound network access
@@ -6067,6 +6186,15 @@ pub struct CreateCmd {
     /// registry (implies --block-private). Can be used multiple times.
     #[arg(long = "allow-private", value_name = "CIDR", value_parser = parse_cidr)]
     pub allow_private: Vec<String>,
+
+    /// Also check the name a connection asks for against the --allow-host
+    /// list, not only its address: the TLS SNI (or HTTP Host header) must name
+    /// an allowed host. Without it, an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Note that a
+    /// connection that names no host (SSH, a ClientHello with no SNI) is
+    /// refused. Requires --allow-host or --allow-host-pattern.
+    #[arg(long)]
+    pub enforce_sni: bool,
 
     /// Enable GPU acceleration (Vulkan via virtio-gpu)
     #[arg(long)]
@@ -6310,7 +6438,15 @@ impl CreateCmd {
     /// Create the machine this command describes and return its record,
     /// without reporting it. Front ends that wrap `machine create` (the `smol`
     /// CLI) call this so every option takes the one path.
-    pub fn create(mut self) -> smolvm::Result<smolvm::VmRecord> {
+    pub fn create(self) -> smolvm::Result<smolvm::VmRecord> {
+        self.create_with_disk_sizes(&std::collections::HashMap::new())
+    }
+
+    /// Apply the account's disk sizes when first provisioning named volumes.
+    pub fn create_with_disk_sizes(
+        mut self,
+        _sizes: &std::collections::HashMap<String, u64>,
+    ) -> smolvm::Result<smolvm::VmRecord> {
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
@@ -6355,7 +6491,7 @@ impl CreateCmd {
                      root filesystem; remove one of them",
                 ));
             }
-            return self.run_from_smolmachine(sidecar_path, spec, caller);
+            return self.run_from_smolmachine(sidecar_path, false, spec, caller);
         }
 
         // A registry --image can name a smolmachine PACK artifact (e.g.
@@ -6363,11 +6499,11 @@ impl CreateCmd {
         // full .smolmachine sidecar — not an OCI filesystem layer the in-guest
         // puller could unpack (its multi-GiB storage.ext4 would fill the guest
         // disk). Probe the manifest on the host and, if so, pull the sidecar
-        // and continue exactly as `--from`; a failed probe falls back to the
-        // normal in-guest pull.
+        // and continue as `--from`, except that the pack turns on no network or
+        // GPU; a failed probe falls back to the normal in-guest pull.
         if let Some(img) = image.as_deref() {
             if let Some(sidecar) = smolvm::data::pack_ref::resolve_pack_ref_blocking(img)? {
-                return self.run_from_smolmachine(&sidecar, spec, caller);
+                return self.run_from_smolmachine(&sidecar, true, spec, caller);
             }
         }
 
@@ -6413,6 +6549,7 @@ impl CreateCmd {
         let volume_mounts = named_volumes
             .into_iter()
             .map(|(volume, target, read_only)| {
+                let size = _sizes.get(&volume).copied();
                 let (volume, namespace_key) =
                     smolvm::mighty_volume::in_namespace(self.volume_namespace.as_deref(), &volume)?;
                 let volume = smolvm::mighty_volume::StorageVolume::new(
@@ -6422,7 +6559,7 @@ impl CreateCmd {
                             .as_deref()
                             .unwrap_or(&smolvm::mighty_volume::default_daemon_dir()),
                     ),
-                    None,
+                    size,
                 )?
                 .with_attach_flags(
                     // A key named outright is the one used.
@@ -6576,6 +6713,7 @@ impl CreateCmd {
             outbound_localhost_only,
             block_private,
             allow_private,
+            enforce_sni,
             gpu,
             nested_virt,
             gpu_vram_mib,
@@ -6686,6 +6824,7 @@ impl CreateCmd {
             cli.net = true;
         }
         cli.nested_virt |= *nested_virt;
+        cli.enforce_sni |= *enforce_sni;
         if guest_subnet.is_some() {
             cli.guest_subnet = guest_subnet.clone();
         }
@@ -6774,10 +6913,12 @@ impl CreateCmd {
     }
 
     /// Create a machine from a .smolmachine artifact: a pack, or a live
-    /// checkpoint to restore.
+    /// checkpoint to restore. `image_reference` is set when the user named an
+    /// image and its registry answered with the artifact.
     fn run_from_smolmachine(
         &self,
         sidecar_path: &std::path::Path,
+        image_reference: bool,
         spec: smolvm::machine_spec::CreateSpec,
         caller: smolvm::machine_spec::Caller,
     ) -> smolvm::Result<smolvm::VmRecord> {
@@ -6843,7 +6984,11 @@ impl CreateCmd {
         // what the artifact supplies or fixes: one set of rules for every
         // creation path. Refusals happen here, before any disk work.
         let resolved = smolvm::machine_spec::resolve(
-            smolvm::machine_spec::SpecSource::from_manifest(&manifest),
+            if image_reference {
+                smolvm::machine_spec::SpecSource::ImageReference(&manifest)
+            } else {
+                smolvm::machine_spec::SpecSource::from_manifest(&manifest)
+            },
             self.artifact_spec(spec),
             caller,
         )?;
@@ -6935,6 +7080,7 @@ impl CreateCmd {
                 checkpoint
                     .as_ref()
                     .map_or(&manifest.volumes, |checkpoint| &checkpoint.volumes),
+                Default::default(),
             )?;
 
             if checkpoint.is_none() {
@@ -6973,11 +7119,15 @@ impl CreateCmd {
             } else if smolvm_pack::extract::shared_extract_enabled() {
                 #[cfg(target_os = "linux")]
                 {
-                    let lease = smolvm::artifact_cache::materialize_shared_pack_lease(
+                    let lease = smolvm::artifact_cache::materialize_shared_pack_lease_with_options(
                         sidecar_path,
                         footer.as_ref().expect("file artifact has a footer"),
                         &cache_dir,
                         false,
+                        smolvm_pack::extract::SharedExtractOptions {
+                            agent_version: Some(env!("CARGO_PKG_VERSION")),
+                            ..Default::default()
+                        },
                     )
                     .map_err(|e| smolvm::Error::agent("extract sidecar (shared)", e.to_string()))?;
                     Ok((lease.shared_dir, Some(lease.artifact_sha256)))
@@ -7438,6 +7588,17 @@ impl ForkCmd {
                 ),
             ));
         }
+        // A pin is a pair of ports; the child's listen addresses are not
+        // set here, so an address would be dropped without a word.
+        if let Some(addressed) = ports.iter().find(|port| port.listen.is_some()) {
+            return Err(smolvm::Error::config(
+                "branch ports",
+                format!(
+                    "{} cannot be pinned: a branch pin is HOST:GUEST, without a listen address",
+                    addressed.label()
+                ),
+            ));
+        }
         let ports: Vec<(u16, u16)> = ports.into_iter().map(|port| port.to_tuple()).collect();
         // Parse per-fork secret refs (TrustedLocal — host env/absolute file);
         // they merge into the clone's secret_refs and resolve fresh per exec.
@@ -7782,9 +7943,9 @@ impl ResumeCmd {
         // left as it is and the call succeeds, so a retry after a resume that
         // already happened does not fail. Say which one happened, so a resume
         // after a pause that failed does not claim it brought anything back.
-        let was_paused = smolvm::db::SmolvmDb::open()?
+        let paused = smolvm::db::SmolvmDb::open()?
             .get_vm(&self.name)?
-            .is_some_and(|record| record.paused_checkpoint.is_some());
+            .filter(|record| record.paused_checkpoint.is_some());
         smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
             &self.name,
             smolvm::embedded::ResumeOptions {
@@ -7794,8 +7955,9 @@ impl ResumeCmd {
                 ..Default::default()
             },
         )?;
-        if was_paused {
+        if let Some(record) = paused {
             println!("Machine '{}' resumed", self.name);
+            super::machine_credentials::warn_unset(&self.name, &record);
         } else {
             println!("Machine '{}' was not paused; it is running", self.name);
         }
@@ -8138,7 +8300,7 @@ impl ResizeCmd {
 /// Examples:
 ///   smolvm machine update --name myvm -v ./src:/app -p 8080:8080
 ///   smolvm machine update --name myvm --cpus 4 --mem 4096
-///   smolvm machine update --name myvm --remove-volume ./src:/app
+///   smolvm machine update --name myvm --remove-volume /app -v ./other:/app
 ///   smolvm machine update --name myvm --net -e DEBUG=1
 ///   smolvm machine update --name myvm --allow-host pypi.org   # while running
 ///   smolvm machine update --name myvm --remove-allow-private 10.0.1.5/32 --allow-private 10.0.2.9/32
@@ -8165,12 +8327,12 @@ pub struct UpdateCmd {
     #[arg(long)]
     pub allow_system_mounts: bool,
 
-    /// Remove volume mount (HOST:GUEST)
-    #[arg(long, value_name = "HOST:GUEST")]
+    /// Remove volume mount, by its guest path or HOST:GUEST
+    #[arg(long, value_name = "[HOST:]GUEST")]
     pub remove_volume: Vec<String>,
 
     /// Add port mapping or one-to-one range (append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]")]
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]")]
     pub port: Vec<PortMappingSpec>,
 
     /// Remove port mapping or one-to-one range
@@ -8422,8 +8584,11 @@ fn disable_network(r: &mut smolvm::config::VmRecord) -> Vec<String> {
     }
     if r.credential_policy.is_some() {
         changes.push("  cleared credential bindings".to_string());
-        r.credential_policy = None;
-        r.credential_placeholders.clear();
+        for var in smolvm::credentials::clear_bindings(r) {
+            changes.push(format!(
+                "  withheld secret {var}: it fed a cleared binding, so the machine does not get its value"
+            ));
+        }
     }
     // virtio-net without networking or published ports is rejected
     // at launch, so a machine that keeps the backend could never
@@ -8723,7 +8888,7 @@ impl UpdateCmd {
         let mut final_ports: Vec<PortMapping> = record
             .port_mappings()
             .into_iter()
-            .filter(|existing| !remove_ports.contains(existing))
+            .filter(|existing| !remove_ports.iter().any(|rm| existing.is_removed_by(rm)))
             .collect();
         for p in &add_ports {
             if !final_ports.contains(p) {
@@ -8764,6 +8929,26 @@ impl UpdateCmd {
             return Err(smolvm::Error::config(
                 "update",
                 "published UDP ports cannot change on a running machine; stop it first",
+            ));
+        }
+        // The running network takes port pairs, not listen addresses, so a
+        // port that names one is neither added nor removed while it runs: it
+        // would be published on the default address, or leave its address
+        // behind in the record for the next port given that number.
+        let addressed = |ports: &[PortMapping]| {
+            let mut addressed: Vec<PortMapping> = ports
+                .iter()
+                .filter(|p| p.listen.is_some())
+                .copied()
+                .collect();
+            addressed.sort_by_key(|p| (p.host, p.guest));
+            addressed
+        };
+        if addressed(&all) != addressed(&record.port_mappings()) {
+            return Err(smolvm::Error::config(
+                "update",
+                "a published port that names a listen address cannot be added or removed \
+                 on a running machine; stop it first",
             ));
         }
         let next: Vec<(u16, u16)> = all
@@ -8955,29 +9140,18 @@ impl UpdateCmd {
         // Compute the complete mount set in its rich form so changing a stopped
         // machine cannot lose the staged/live distinction or mount order.
         let mut final_mounts = record.host_mounts();
-        for rm in &self.remove_volume {
-            // A mount is named by its paths; its owner and mode may be repeated.
-            let rm = rm
-                .rsplit_once(':')
-                .filter(|(_, options)| options.contains('='))
-                .map_or(rm.as_str(), |(head, _)| head);
-            let rm_without_mode = rm
-                .strip_suffix(":ro")
-                .or_else(|| rm.strip_suffix(":rw"))
-                .or_else(|| rm.strip_suffix(":staged"))
-                .unwrap_or(rm);
-            let canonical_rm = if let Some((rm_src, rm_tgt)) = rm_without_mode.rsplit_once(':') {
-                let resolved = std::fs::canonicalize(rm_src)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(rm_src));
-                Some((resolved, std::path::PathBuf::from(rm_tgt)))
-            } else {
-                None
-            };
-            final_mounts.retain(|mount| {
-                canonical_rm.as_ref().is_none_or(|(source, target)| {
-                    mount.source != *source || mount.target != *target
-                })
-            });
+        let mut final_disk_volumes = record.disk_volumes.clone();
+        let mut removed_volumes = Vec::new();
+        for spec in &self.remove_volume {
+            let removed = smolvm::data::storage::remove_volume(
+                spec,
+                &mut final_mounts,
+                &mut final_disk_volumes,
+            );
+            if removed.is_empty() {
+                eprintln!("No host directory or disk volume to remove at: {spec}");
+            }
+            removed_volumes.extend(removed);
         }
         for mount in &new_mounts {
             if !final_mounts
@@ -8991,15 +9165,8 @@ impl UpdateCmd {
         let (final_live_mounts, final_staged_mounts) =
             HostMount::split_storage_tuples(&final_mounts);
 
-        // Disk volumes are removed by their guest path alone. Their data stays
-        // on the machine's disk, so adding the path back restores it.
-        let (_, removed_disk_volumes) =
-            smolvm::data::storage::split_disk_volume_specs(&self.remove_volume)?;
-        let final_disk_volumes = smolvm::data::storage::merge_disk_volumes(
-            &record.disk_volumes,
-            &removed_disk_volumes,
-            &new_disk_volumes,
-        );
+        let final_disk_volumes =
+            smolvm::data::storage::merge_disk_volumes(&final_disk_volumes, &new_disk_volumes);
         smolvm::data::storage::ensure_disk_volumes_distinct(
             &final_disk_volumes,
             final_mounts.iter().filter_map(|m| m.target.to_str()),
@@ -9034,8 +9201,8 @@ impl UpdateCmd {
                 r.overlay_gb = Some(o);
             }
             if !self.remove_volume.is_empty() || !new_mounts.is_empty() {
-                for rm in &self.remove_volume {
-                    changes.push(format!("  removed volume: {rm}"));
+                for removed in &removed_volumes {
+                    changes.push(format!("  removed volume: {removed}"));
                 }
                 for mount in &new_mounts {
                     let mode = if mount.staged {
@@ -9067,7 +9234,7 @@ impl UpdateCmd {
             let mut ports = r.port_mappings();
             for rm in &remove_ports {
                 let before = ports.len();
-                ports.retain(|existing| existing != rm);
+                ports.retain(|existing| !existing.is_removed_by(rm));
                 if ports.len() < before {
                     changes.push(format!("  removed port: {}", rm.label()));
                 }
@@ -9241,7 +9408,9 @@ impl UpdateCmd {
                     roots.matches("BEGIN CERTIFICATE").count()
                 ));
                 r.extra_ca_roots = Some(roots.clone());
+                r.operator_ca_roots = true;
             } else if self.remove_extra_ca_roots && r.extra_ca_roots.take().is_some() {
+                r.operator_ca_roots = false;
                 changes.push("  extra CA roots: removed".to_string());
             }
 

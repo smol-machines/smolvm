@@ -170,8 +170,16 @@ pub fn sync_mounts(mounts: &[HostMount], client: &mut AgentClient) -> Result<()>
 }
 
 fn sync_one(host_source: &Path, guest_target: &Path, client: &mut AgentClient) -> Result<()> {
-    let temporary = tempfile::Builder::new()
-        .prefix("smolvm-staged-sync-")
+    // The archive is the guest's copy of a host directory, and the temp directory
+    // is shared with every VMM on the host: keep it to this user.
+    let mut temporary = tempfile::Builder::new();
+    temporary.prefix("smolvm-staged-sync-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let temporary = temporary
         .tempdir()
         .map_err(|error| Error::agent("sync staged mount", error.to_string()))?;
     let archive_path = temporary.path().join("contents.tar");
@@ -284,7 +292,21 @@ fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
                 "archive changed between validation and extraction",
             ));
         }
-        refuse_parent_outside(destination, &relative)?;
+        let parent = refuse_parent_outside(destination, &relative)?;
+        if entry_type.is_symlink() {
+            // The first pass measured this link from the directory the archive
+            // names. A symlink among its parents puts it in another one, and
+            // from a shallower one the same `..` climbs out of the mount.
+            let changed = || {
+                Error::agent(
+                    "sync staged mount",
+                    "archive changed between validation and extraction",
+                )
+            };
+            let target = entry.link_name().ok().flatten().ok_or_else(changed)?;
+            let name = relative.file_name().ok_or_else(changed)?;
+            refuse_link_leaving_mount(&parent.join(name), &target)?;
+        }
         prepare_entry_destination(destination, &relative, entry_type)?;
         if !entry
             .unpack_in(destination)
@@ -312,42 +334,61 @@ fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
     prune_stale_paths(destination, Path::new(""), &wanted)
 }
 
-/// Refuse a symlink the guest made whose target is absolute or climbs out of
-/// the mount. Copying it back would leave the host folder holding a pointer to
-/// any host file (an expected output replaced by a link to the user's keys),
-/// which whatever reads the output next would follow. A relative link that
-/// stays inside the mount (a repository's own links, `node_modules/.bin`) is
-/// kept; dropping it instead would delete it from the host on every sync.
+/// Refuse a symlink the guest made whose target is absolute, climbs out of the
+/// mount, or climbs at all after naming something. Copying it back would leave
+/// the host folder holding a pointer to any host file (an expected output
+/// replaced by a link to the user's keys), which whatever reads the output next
+/// would follow. A relative link that stays inside the mount (a repository's
+/// own links, `node_modules/.bin`) is kept; dropping it instead would delete it
+/// from the host on every sync.
+///
+/// Only the `..` a target starts with can be counted: they climb from the
+/// directory holding the link, and `relative` says how deep that is. A `..`
+/// after a name climbs from wherever the name leads, and the guest decides
+/// that with a second link: beside `here -> .`, `here/here/../../x` is two
+/// levels above the link, not beside it. What a name is on the host also
+/// depends on the rest of the archive and on the volume (one that ignores case
+/// finds `Here` for `here`), so such a target is refused, not resolved. With
+/// every link held to this, following one stays inside the mount through any
+/// number of others.
 fn refuse_link_leaving_mount(relative: &Path, target: &Path) -> Result<()> {
-    let refused = || {
+    let refused = |why: &str| {
         Err(Error::agent(
             "sync staged mount",
             format!(
-                "symlink '{}' points outside the mount ({}); staged sync copies back only links that stay inside it",
+                "symlink '{}' {why} ({}); staged sync copies back only links that stay inside it",
                 relative.display(),
                 target.display()
             ),
         ))
     };
     if target.is_absolute() || target.has_root() {
-        return refused();
+        return refused("points outside the mount");
     }
-    // Where the link lives, then its target, resolved lexically against the
-    // mount root: a `..` that would pop past the root leaves the mount.
+    // Where the link lives, then the `..` its target starts with: one that
+    // would pop past the mount root leaves the mount.
     let mut depth: usize = relative
         .parent()
         .map_or(0, |parent| parent.components().count());
+    let mut named = false;
     for component in target.components() {
         match component {
-            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::Normal(_) => named = true,
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
+                if named {
+                    return refused(
+                        "may point outside the mount, as `..` follows a name that can be a link",
+                    );
+                }
                 if depth == 0 {
-                    return refused();
+                    return refused("points outside the mount");
                 }
                 depth -= 1;
             }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return refused(),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return refused("points outside the mount")
+            }
         }
     }
     Ok(())
@@ -359,15 +400,19 @@ fn refuse_link_leaving_mount(relative: &Path, target: &Path) -> Result<()> {
 /// under that link, which is outside the mount even though the entry's own path
 /// is not. A symlink that stays inside `root` is fine, as it is for the
 /// extraction that follows.
-fn refuse_parent_outside(root: &Path, relative: &Path) -> Result<()> {
+///
+/// Returns where below `root` the parent really is, which is not the entry's
+/// own parent when such a symlink leads to it.
+fn refuse_parent_outside(root: &Path, relative: &Path) -> Result<PathBuf> {
     let Some(parent) = relative.parent() else {
-        return Ok(());
+        return Ok(PathBuf::new());
     };
     // The deepest part of the parent that exists decides where the rest lands.
-    let mut existing = root.join(parent);
+    let full = root.join(parent);
+    let mut existing = full.clone();
     while std::fs::symlink_metadata(&existing).is_err() {
         if !existing.pop() || !existing.starts_with(root) {
-            return Ok(());
+            return Ok(parent.to_path_buf());
         }
     }
     let canonical_root = std::fs::canonicalize(root)
@@ -378,7 +423,7 @@ fn refuse_parent_outside(root: &Path, relative: &Path) -> Result<()> {
             format!("cannot resolve '{}': {error}", existing.display()),
         )
     })?;
-    if !resolved.starts_with(&canonical_root) {
+    let Ok(inside) = resolved.strip_prefix(&canonical_root) else {
         return Err(Error::agent(
             "sync staged mount",
             format!(
@@ -386,8 +431,10 @@ fn refuse_parent_outside(root: &Path, relative: &Path) -> Result<()> {
                 relative.display()
             ),
         ));
-    }
-    Ok(())
+    };
+    // What is missing of the parent is created below that, as directories.
+    let missing = full.strip_prefix(&existing).unwrap_or(Path::new(""));
+    Ok(inside.join(missing))
 }
 
 fn prepare_entry_destination(root: &Path, relative: &Path, desired: tar::EntryType) -> Result<()> {
@@ -584,6 +631,93 @@ mod tests {
         assert!(ok("node_modules/.bin/tsc", "../typescript/bin/tsc"));
         assert!(ok("link", "file"));
         assert!(ok("a/b/link", "../../top"));
+        // A name may be a link, so a `..` after one is not counted but refused.
+        assert!(!ok("result.json", "here/here/../../outside"));
+        assert!(!ok("a/b/link", "../c/../../../x"));
+        assert!(!ok("a/link", "b/../sibling"));
+        assert!(ok("tool", "current/bin/tool"));
+        assert!(ok("a/link", "./../sibling/file"));
+    }
+
+    /// The refused link again, sent through a second one: beside `here -> .`
+    /// every `here` is the mount itself, so the `..` after them climb out of it
+    /// although as many names come first. Refused the same way, before the
+    /// host tree changes.
+    #[test]
+    fn a_guest_link_that_climbs_out_through_another_link_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("result.json"), b"{}").unwrap();
+        std::fs::write(host.path().join("stale"), b"keep").unwrap();
+        let archive_path = dir.path().join("staged.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        for (name, target) in [("here", "."), ("result.json", "here/here/../../etc/passwd")] {
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            link.set_mode(0o777);
+            builder.append_link(&mut link, name, target).unwrap();
+        }
+        builder.finish().unwrap();
+        drop(builder);
+
+        let error = apply_archive(&archive_path, host.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("may point outside the mount"), "{error}");
+        assert!(error.contains("'result.json'"), "{error}");
+        assert!(host.path().join("here").symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read(host.path().join("result.json")).unwrap(),
+            b"{}"
+        );
+        assert!(host.path().join("stale").exists(), "nothing was pruned");
+    }
+
+    /// A link is measured from the directory it is written to, not the one the
+    /// archive names: under a symlink to the mount root, `here/up -> ..` is
+    /// `up -> ..`, which climbs out. No agent archives an entry below a link,
+    /// but the archive is the guest's to write.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_written_through_another_link_is_measured_where_it_lands() {
+        for on_host_already in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = tempfile::tempdir().unwrap();
+            let archive_path = dir.path().join("staged.tar");
+            let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+            let mut file = tar::Header::new_gnu();
+            file.set_entry_type(tar::EntryType::Regular);
+            file.set_size(2);
+            file.set_mode(0o644);
+            builder.append_data(&mut file, "up", &b"{}"[..]).unwrap();
+            let mut links = vec![("here/up", "..")];
+            if on_host_already {
+                // only a parent in the archive, so the host's link stays
+                std::os::unix::fs::symlink(".", host.path().join("here")).unwrap();
+            } else {
+                links.insert(0, ("here", "."));
+            }
+            for (name, target) in links {
+                let mut link = tar::Header::new_gnu();
+                link.set_entry_type(tar::EntryType::Symlink);
+                link.set_size(0);
+                link.set_mode(0o777);
+                builder.append_link(&mut link, name, target).unwrap();
+            }
+            builder.finish().unwrap();
+            drop(builder);
+
+            let error = apply_archive(&archive_path, host.path())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("symlink 'up' points outside the mount"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(host.path().join("up")).unwrap(), b"{}");
+            assert!(!host.path().join("up").is_symlink());
+        }
     }
 
     #[cfg(unix)]

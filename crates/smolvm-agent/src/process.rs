@@ -141,9 +141,10 @@ fn parse_exec_as(args: &[String]) -> Result<ExecAs<'_>, String> {
     })
 }
 
-/// Entry point for `smolvm-agent exec-as`: set the credentials, then exec the
-/// command (searching `PATH`). Returns only on failure, with the shell's exit
-/// codes: 127 for a command that does not exist, 126 otherwise.
+/// Entry point for `smolvm-agent exec-as`: make a terminal on stdin the
+/// command's own, set the credentials, then exec the command (searching `PATH`).
+/// Returns only on failure, with the shell's exit codes: 127 for a command that
+/// does not exist, 126 otherwise.
 #[cfg(target_os = "linux")]
 pub fn run_exec_as() -> i32 {
     use std::os::unix::process::CommandExt as _;
@@ -161,6 +162,15 @@ pub fn run_exec_as() -> i32 {
             return 126;
         }
     };
+    // Claimed here and not before nsenter: in the terminal's session, nsenter
+    // would die of a Ctrl-C that the command itself handles.
+    // SAFETY: isatty only inspects stdin.
+    if unsafe { libc::isatty(0) } == 1 {
+        if let Err(error) = crate::pty::slave_pre_exec(0)() {
+            eprintln!("smolvm: claim terminal: {error}");
+            return 126;
+        }
+    }
     let groups: Vec<libc::gid_t> = groups.into_iter().map(|g| g as libc::gid_t).collect();
     // SAFETY: plain credential syscalls on this single-threaded process; the
     // pointer and length describe `groups`, which outlives the call.

@@ -16,7 +16,8 @@ smolvm serve openapi -o ./openapi.json               # the field names from your
 ```
 
 The default listen path differs per platform (`/tmp/smolvm.sock` on macOS,
-`/run/user/<uid>/smolvm.sock` on Linux) and `--help` shows only one; read the path the server reports.
+`/run/user/<uid>/smolvm.sock` on Linux, `/run/smolvm/smolvm.sock` for a root server on Linux) and
+`--help` shows only one; read the path the server reports.
 
 **A plain server has no authentication of any kind.** Whoever can reach the socket or the port can
 create and run machines, so treat it as equivalent to a shell on the host, and prefer the Unix

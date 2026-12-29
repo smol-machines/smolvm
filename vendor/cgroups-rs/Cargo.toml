@@ -1,0 +1,25 @@
+# cgroups-rs 0.5.0 without its systemd support, which the containerd shim never
+# calls and which needs a zbus release affected by RUSTSEC-2026-0724. Drop this
+# copy once a cgroups-rs release uses zbus 6.9 or newer.
+[package]
+name = "cgroups-rs"
+description = "Native Rust crate for managing control groups on Linux"
+repository = "https://github.com/kata-containers/cgroups-rs"
+license = "MIT OR Apache-2.0"
+version = "0.5.0"
+authors = ["The Kata Containers community <kata-dev@lists.katacontainers.io>", "Levente Kurusa <lkurusa@acm.org>", "Sam Wilson <tecywiz121@hotmail.com>"]
+edition = "2018"
+readme = "README.md"
+publish = false
+
+[dependencies]
+log = "0.4"
+nix = { version = "0.25.0", default-features = false, features = ["event", "fs", "process"] }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"], optional = true }
+thiserror = "1"
+
+[dev-dependencies]
+libc = "0.2.76"
+rand = "0.8"
+nix = "0.25"

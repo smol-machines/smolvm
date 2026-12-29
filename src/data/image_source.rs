@@ -295,8 +295,7 @@ fn stage_from_file(path: &Path, cache_base: &Path) -> Result<String> {
         let ours = cache_base
             .canonicalize()
             .is_ok_and(|base| path.starts_with(base));
-        let _ = std::fs::remove_file(&archive_path);
-        if !(ours && std::fs::hard_link(path, &archive_path).is_ok()) {
+        if !(ours && link_archive(path, &archive_path).is_ok()) {
             copy_verified_archive(path, &archive_path, &hash)?;
         }
     }
@@ -338,7 +337,6 @@ fn stage_from_stdin(cache_base: &Path) -> Result<String> {
         make_archive_readable(&archive_path)?;
         return Ok(hash);
     }
-    let _ = std::fs::remove_file(&archive_path);
     create_shared_dir(archive_path.parent().expect("hash dir has a parent"))?;
     // A temp file is created 0600 whatever the umask.
     tmp.persist(&archive_path)
@@ -374,6 +372,20 @@ fn is_private_entry(path: &Path, len: u64) -> bool {
         let private = true;
         meta.is_file() && meta.len() == len && private
     })
+}
+
+/// Put a link to `src` in the cache at `dst`, replacing what is there without a
+/// moment in which nothing is.
+fn link_archive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let dir = dst
+        .parent()
+        .expect("an archive lives in its hash directory");
+    let link = tempfile::Builder::new()
+        .make_in(dir, |path| std::fs::hard_link(src, path))?
+        .into_temp_path();
+    // Renaming one name of a file over another of the same file leaves both;
+    // `link` removes its own when dropped.
+    std::fs::rename(&link, dst)
 }
 
 /// Copy `src` into the cache at `dst`, never as a link, then hash the copy: a
@@ -412,7 +424,8 @@ fn copy_verified_archive(src: &Path, dst: &Path, hash: &str) -> Result<()> {
             format!("{} changed while it was being staged", src.display()),
         ));
     }
-    let _ = std::fs::remove_file(dst);
+    // Replaced and not removed first: another machine made from the same archive
+    // may be about to read the entry it just found.
     tmp.persist(dst)
         .map_err(|e| Error::storage("image archive cache", e.to_string()))?;
     Ok(())
@@ -670,6 +683,47 @@ mod tests {
         make_archive_readable(&archive).unwrap();
         let mode = std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
+    }
+
+    /// Machines created at once from one archive each stage it. None may find
+    /// the entry missing while another puts its own in place.
+    #[test]
+    fn an_archive_staged_by_many_at_once_is_never_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let callers = dir.path().join("mine.tar");
+        std::fs::write(&callers, vec![7u8; 4096]).unwrap();
+        for round in 0..50 {
+            let cache = dir.path().join(format!("cache-{round}"));
+            std::fs::create_dir_all(&cache).unwrap();
+            // Built in the cache's own scratch, so linked and not copied.
+            let ours = cache.join("built.tar");
+            std::fs::write(&ours, vec![8u8; 4096]).unwrap();
+            for archive in [&callers, &ours] {
+                let start = std::sync::Barrier::new(4);
+                let staged = std::thread::scope(|scope| {
+                    let each: Vec<_> = (0..4)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                stage_from_file(archive, &cache)
+                            })
+                        })
+                        .collect();
+                    each.into_iter()
+                        .map(|one| one.join().unwrap())
+                        .collect::<Vec<_>>()
+                });
+                let hash = hash_file(archive).unwrap();
+                for one in staged {
+                    assert_eq!(one.unwrap(), hash, "round {round}");
+                }
+                let entry: Vec<_> = std::fs::read_dir(cache.join(&hash))
+                    .unwrap()
+                    .map(|file| file.unwrap().file_name())
+                    .collect();
+                assert_eq!(entry, [ARCHIVE_FILE], "nothing else is left behind");
+            }
+        }
     }
 
     #[cfg(unix)]

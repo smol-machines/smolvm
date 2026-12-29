@@ -21,10 +21,15 @@ const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xa;
 
-/// Refuse to buffer a single frame larger than this. A client controls the
-/// declared length, so an unbounded value would let one header allocate
-/// arbitrary memory before a single byte of payload arrives.
+/// Refuse a single frame that declares more than this. A client controls the
+/// declared length, so it is only ever a count of payload bytes still to pass
+/// through to the reader, never a size to allocate: a header costs nothing
+/// until its payload arrives.
 const MAX_FRAME: u64 = 16 << 20;
+
+/// RFC 6455 §5.5: the longest payload a control frame may carry. These are the
+/// only payloads held whole, since a Pong or Close has to echo them.
+const MAX_CONTROL: usize = 125;
 
 /// The value for `Sec-WebSocket-Accept`, proving to the client that we
 /// understood the handshake rather than echoing bytes back.
@@ -40,10 +45,13 @@ pub fn accept_key(client_key: &str) -> String {
 /// each write becomes one binary frame.
 pub struct WsStream<S> {
     inner: S,
-    /// Payload decoded from frames but not yet handed to the reader.
-    pending: Vec<u8>,
-    /// How much of `pending` has been consumed.
-    read_at: usize,
+    /// Payload of the current data frame still on the wire. It is decoded
+    /// straight into the reader's buffer as it arrives: buffering a frame
+    /// first would commit whatever its header declares, sent or not.
+    remaining: usize,
+    /// The current data frame's masking key, rotated so that its first byte
+    /// is the one the next payload byte was masked with.
+    mask: [u8; 4],
     /// The peer sent Close, or we did: further reads are EOF.
     closed: bool,
 }
@@ -52,8 +60,8 @@ impl<S: Read + Write> WsStream<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
-            pending: Vec::new(),
-            read_at: 0,
+            remaining: 0,
+            mask: [0; 4],
             closed: false,
         }
     }
@@ -65,8 +73,9 @@ impl<S: Read + Write> WsStream<S> {
         self.send_frame(OP_BINARY, payload)
     }
 
-    /// Read frames until one carries payload. Control frames are answered
-    /// here and never surface to the caller.
+    /// Read frame headers until one announces payload, leaving that payload
+    /// on the wire for `read`. Control frames are answered here and never
+    /// surface to the caller.
     ///
     /// Returns `false` once the stream is closed.
     fn next_payload(&mut self) -> Result<bool> {
@@ -118,31 +127,39 @@ impl<S: Read + Write> WsStream<S> {
             let mut mask = [0u8; 4];
             self.inner.read_exact(&mut mask)?;
 
-            let mut payload = vec![0u8; len as usize];
-            self.inner.read_exact(&mut payload)?;
+            if matches!(opcode, OP_BINARY | OP_TEXT | OP_CONTINUATION) {
+                // Fragmentation is irrelevant to a byte stream: whatever
+                // arrives is simply the next bytes.
+                if len == 0 {
+                    continue;
+                }
+                self.remaining = len as usize;
+                self.mask = mask;
+                return Ok(true);
+            }
+
+            if len > MAX_CONTROL as u64 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "websocket control frame exceeds the maximum accepted size",
+                ));
+            }
+            let mut payload = [0u8; MAX_CONTROL];
+            let payload = &mut payload[..len as usize];
+            self.inner.read_exact(payload)?;
             for (i, byte) in payload.iter_mut().enumerate() {
                 *byte ^= mask[i & 3];
             }
 
             match opcode {
-                OP_BINARY | OP_TEXT | OP_CONTINUATION => {
-                    // Fragmentation is irrelevant to a byte stream: whatever
-                    // arrived is simply the next bytes.
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    self.pending = payload;
-                    self.read_at = 0;
-                    return Ok(true);
-                }
                 OP_PING => {
-                    self.send_frame(OP_PONG, &payload)?;
+                    self.send_frame(OP_PONG, payload)?;
                 }
                 OP_PONG => {}
                 OP_CLOSE => {
                     // Echo the close so the browser sees a clean shutdown
                     // rather than a dropped socket.
-                    let _ = self.send_frame(OP_CLOSE, &payload);
+                    let _ = self.send_frame(OP_CLOSE, payload);
                     self.closed = true;
                     return Ok(false);
                 }
@@ -217,14 +234,25 @@ impl WsStream<std::net::TcpStream> {
 
 impl<S: Read + Write> Read for WsStream<S> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        while self.read_at >= self.pending.len() {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
             if self.closed || !self.next_payload()? {
                 return Ok(0);
             }
         }
-        let n = (self.pending.len() - self.read_at).min(buf.len());
-        buf[..n].copy_from_slice(&self.pending[self.read_at..self.read_at + n]);
-        self.read_at += n;
+        let want = self.remaining.min(buf.len());
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            // The peer left with part of a frame it declared still unsent.
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        for (i, byte) in buf[..n].iter_mut().enumerate() {
+            *byte ^= self.mask[i & 3];
+        }
+        self.mask.rotate_left(n & 3);
+        self.remaining -= n;
         Ok(n)
     }
 }
@@ -378,6 +406,51 @@ mod tests {
         let mut ws = duplex(input);
         let mut got = [0u8; 1];
         assert!(ws.read(&mut got).is_err());
+    }
+
+    #[test]
+    fn a_declared_length_is_not_buffered_before_it_arrives() {
+        // Only the first three bytes of a maximal frame were ever sent: they
+        // are the next bytes of the stream, and the rest costs nothing.
+        let mut input = client_frame(OP_BINARY, b"RFB");
+        input[1] = 0x80 | 127;
+        input.splice(2..2, MAX_FRAME.to_be_bytes());
+        let mut ws = duplex(input);
+        let mut got = [0u8; 3];
+        ws.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"RFB");
+        // The peer leaving mid-frame is an error, not a clean end of stream.
+        assert_eq!(
+            ws.read(&mut got).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn a_frame_read_in_pieces_keeps_its_place_in_the_mask() {
+        let mut input = client_frame(OP_BINARY, b"RFB 003.008\n");
+        input.extend(client_frame(OP_BINARY, b"next"));
+        let mut ws = duplex(input);
+        let mut got = Vec::new();
+        let mut piece = [0u8; 5];
+        loop {
+            match ws.read(&mut piece).unwrap() {
+                0 => break,
+                n => got.extend_from_slice(&piece[..n]),
+            }
+        }
+        assert_eq!(got, b"RFB 003.008\nnext");
+    }
+
+    #[test]
+    fn oversized_control_frame_is_refused() {
+        let mut ws = duplex(client_frame(OP_PING, &[0u8; MAX_CONTROL + 1]));
+        let mut got = [0u8; 1];
+        assert!(ws.read(&mut got).is_err());
+        // The longest one the RFC allows is still echoed whole.
+        let mut ws = duplex(client_frame(OP_PING, &[7u8; MAX_CONTROL]));
+        assert_eq!(ws.read(&mut got).unwrap(), 0);
+        assert_eq!(ws.inner.output.len(), 2 + MAX_CONTROL);
     }
 
     #[test]

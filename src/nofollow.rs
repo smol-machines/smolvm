@@ -40,6 +40,70 @@ pub(crate) fn read_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     read(base, &[name], max)
 }
 
+/// Mode of a file this process keeps to itself in a directory another user
+/// owns ([`read_kept_file`]): read-only, and closed to everyone else. Nothing
+/// this process merely creates there has it whatever the umask (a log it
+/// opens for a machine is at least writable by its owner), so a file with it
+/// is one published as kept, not another of root's files moved to its name.
+#[cfg(unix)]
+pub(crate) const KEPT_FILE_MODE: u32 = 0o400;
+
+/// [`read_file`] of a file this process keeps to itself in a directory
+/// another user may own, and acts on for that user: it says what root gives
+/// the machine, so the machine's user must not have written it. That user can
+/// remove the file or put another at its name, but cannot make one that
+/// belongs to this process's user or root and has [`KEPT_FILE_MODE`]. Owner
+/// alone is not enough: root leaves other files of its own there (the log a
+/// VMM's stderr goes to, a checkpoint's shared disk backing), whose bytes the
+/// machine chose and any of which can be renamed to this name.
+#[cfg(unix)]
+pub(crate) fn read_kept_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    read_capped(&open_kept_file(path)?, max)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_kept_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    read_file(path, max)
+}
+
+/// Give the file at `path` [`KEPT_FILE_MODE`] while it is still kept
+/// ([`read_kept_file`]), before its directory is handed to another user: one
+/// published in a directory that was this process's own needed no mode to be
+/// kept there. A missing file, or one that is not kept, is left as it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn keep_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(file) = open_kept_file(path) {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(KEPT_FILE_MODE));
+    }
+}
+
+/// Open the file at `path` as [`open_read_file`] does, refusing one this
+/// process does not keep to itself ([`read_kept_file`]).
+#[cfg(unix)]
+fn open_kept_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let (base, name) = base_and_name(path)?;
+    let (dir, owner) = unix::open_dirs(base, &[], false)?;
+    let file = std::fs::File::from(unix::open_at(
+        &dir,
+        name,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    )?);
+    unix::check_file(&file, owner.uid)?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    if !unix::kept(meta.uid(), meta.mode(), me, owner.uid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a file this user or root keeps to itself in another user's directory",
+        ));
+    }
+    Ok(file)
+}
+
 /// [`write_replacing`] of the file at `path`, whose directory is the trusted
 /// base: a link at the name is replaced, never written through.
 pub(crate) fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
@@ -137,14 +201,16 @@ pub(crate) fn read_file_tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> 
 
 /// Open the file at `path` without following a link at its name, and
 /// without blocking on a FIFO there, for a caller that checks what it got
-/// (a disk whose size and owner it knows).
+/// (a disk whose size and owner it knows). A terminal there never becomes
+/// this process's controlling one, which whoever holds its other end could
+/// hang up to kill a server that leads its session.
 #[cfg(unix)]
 pub(crate) fn open_file(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
         .write(write)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(path)
 }
 
@@ -201,10 +267,15 @@ pub(crate) fn read(base: &Path, components: &[&str], max: u64) -> std::io::Resul
 }
 
 fn read_capped(file: &std::fs::File, max: u64) -> std::io::Result<Vec<u8>> {
+    let too_long = || std::io::Error::other(format!("larger than {max} bytes"));
+    // a file that says it is longer is refused unread
+    if file.metadata()?.len() > max {
+        return Err(too_long());
+    }
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(file, max + 1), &mut bytes)?;
     if bytes.len() as u64 > max {
-        return Err(std::io::Error::other(format!("larger than {max} bytes")));
+        return Err(too_long());
     }
     Ok(bytes)
 }
@@ -295,19 +366,35 @@ pub(crate) fn remove_tree(base: &Path, components: &[&str]) -> std::io::Result<(
 
 /// The bytes the files in directory `base` and below take on disk (their
 /// blocks, not their lengths: disks are sparse), walked without following a
-/// link, entered no deeper than [`MAX_TREE_DEPTH`] directories. What cannot be
-/// read counts nothing.
+/// link, entered no deeper than [`MAX_TREE_DEPTH`] directories and over no
+/// more than [`MAX_TREE_ENTRIES`] names. What cannot be read, or lies past
+/// either limit, counts nothing.
 #[cfg(target_os = "linux")]
 pub(crate) fn tree_blocks(base: &Path) -> u64 {
-    match unix::open_dirs(base, &[], false) {
-        Ok((dir, _)) => unix::tree_blocks_at(&dir, MAX_TREE_DEPTH),
+    let mut entries = MAX_TREE_ENTRIES;
+    let blocks = match unix::open_dirs(base, &[], false) {
+        Ok((dir, _)) => unix::tree_blocks_at(&dir, MAX_TREE_DEPTH, &mut entries),
         Err(_) => 0,
+    };
+    if entries == 0 {
+        tracing::warn!(
+            dir = %base.display(),
+            "over {MAX_TREE_ENTRIES} names in a directory tree; the rest counts no disk use"
+        );
     }
+    blocks
 }
 
 /// How deep [`tree_blocks`] walks.
 #[cfg(target_os = "linux")]
 const MAX_TREE_DEPTH: usize = 16;
+
+/// How many names [`tree_blocks`] reads, in all the directories of one walk
+/// together. The tree is a machine's, as wide as its owner made it, so the
+/// walk has an end of its own: an unpacked image runs to hundreds of
+/// thousands of names, and this many are read and examined in a few seconds.
+#[cfg(target_os = "linux")]
+const MAX_TREE_ENTRIES: usize = 1 << 20;
 
 /// Replace `base/<components…>` with `bytes`, mode `mode` from its creation:
 /// written to a new file beside it and renamed over it, so a reader never sees
@@ -1075,6 +1162,15 @@ mod unix {
         owner == me || owner == 0 || owner == base_owner
     }
 
+    /// Whether a file `owner` owns with mode `mode` is one a process running
+    /// as `me` keeps to itself below a directory `base_owner` owns: its own
+    /// or root's, and, unless the directory is that same user's (nobody to
+    /// keep it from), with [`KEPT_FILE_MODE`](super::KEPT_FILE_MODE) exactly.
+    pub(super) fn kept(owner: u32, mode: u32, me: u32, base_owner: u32) -> bool {
+        (owner == me || owner == 0)
+            && (owner == base_owner || mode & 0o7777 == super::KEPT_FILE_MODE)
+    }
+
     /// Give `made`, a file this process just created below a machine's
     /// directory, that directory's `owner` when this process is root and the
     /// directory is another user's: a file root writes there stays readable
@@ -1120,6 +1216,22 @@ mod unix {
     }
 
     pub(super) fn list(dir: OwnedFd) -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        each_name(dir, |name| {
+            if let Ok(name) = name.to_str() {
+                names.push(name.to_string());
+            }
+            true
+        })?;
+        Ok(names)
+    }
+
+    /// Hand `visit` each name in `dir` but `.` and `..` as it is read, until
+    /// `visit` returns `false`.
+    fn each_name(
+        dir: OwnedFd,
+        mut visit: impl FnMut(&std::ffi::CStr) -> bool,
+    ) -> std::io::Result<()> {
         let fd = dir.into_raw_fd();
         // SAFETY: a live directory descriptor, owned by the stream from here on.
         let stream = unsafe { libc::fdopendir(fd) };
@@ -1129,7 +1241,6 @@ mod unix {
             unsafe { libc::close(fd) };
             return Err(error);
         }
-        let mut names = Vec::new();
         loop {
             // SAFETY: a live directory stream.
             let entry = unsafe { libc::readdir(stream) };
@@ -1138,15 +1249,13 @@ mod unix {
             }
             // SAFETY: readdir returned a live entry whose name is NUL-terminated.
             let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-            if let Ok(name) = name.to_str() {
-                if name != "." && name != ".." {
-                    names.push(name.to_string());
-                }
+            if !matches!(name.to_bytes(), b"." | b"..") && !visit(name) {
+                break;
             }
         }
         // SAFETY: a live directory stream, closed once.
         unsafe { libc::closedir(stream) };
-        Ok(names)
+        Ok(())
     }
 
     pub(super) fn unlink_at(dir: &OwnedFd, name: &str) -> std::io::Result<()> {
@@ -1158,21 +1267,31 @@ mod unix {
         Ok(())
     }
 
-    /// [`super::tree_blocks`] of the open directory `dir`.
+    /// [`super::tree_blocks`] of the open directory `dir`, over no more than
+    /// `entries` names here and below; `entries` is left at what the walk did
+    /// not use. Each name is examined as it is read, never collected first:
+    /// the directory is as long as its owner made it.
     #[cfg(target_os = "linux")]
-    pub(super) fn tree_blocks_at(dir: &OwnedFd, depth: usize) -> u64 {
-        let Ok(names) = dir.try_clone().and_then(list) else {
+    pub(super) fn tree_blocks_at(dir: &OwnedFd, depth: usize, entries: &mut usize) -> u64 {
+        let Ok(names) = dir.try_clone() else {
             return 0;
         };
         let mut total = 0u64;
-        for name in names {
-            let Ok(stat) = stat_at(dir, &name) else {
-                continue;
+        let _ = each_name(names, |name| {
+            if *entries == 0 {
+                return false;
+            }
+            *entries -= 1;
+            let Ok(name) = name.to_str() else {
+                return true;
+            };
+            let Ok(stat) = stat_at(dir, name) else {
+                return true;
             };
             if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 if depth > 0 {
-                    if let Ok(child) = open_at(dir, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
-                        total = total.saturating_add(tree_blocks_at(&child, depth - 1));
+                    if let Ok(child) = open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+                        total = total.saturating_add(tree_blocks_at(&child, depth - 1, entries));
                     }
                 }
             } else {
@@ -1181,12 +1300,16 @@ mod unix {
                 let blocks = stat.st_blocks as u64;
                 total = total.saturating_add(blocks.saturating_mul(512));
             }
-        }
+            true
+        });
         total
     }
 
     /// Remove `name` in `dir`: a directory with everything in it, entered
-    /// only without following a link; anything else unlinked itself.
+    /// only without following a link; anything else unlinked itself. The
+    /// directory is emptied without a call and a descriptor for each level
+    /// ([`crate::util::empty_dir_flat`]): its depth is the choice of whoever
+    /// can write there, a machine's own user as much as smolvm.
     pub(super) fn remove_tree_at(dir: &OwnedFd, name: &str) -> std::io::Result<()> {
         let child = match open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
             Ok(child) => child,
@@ -1200,9 +1323,7 @@ mod unix {
             }
             Err(e) => return Err(e),
         };
-        for entry in list(child.try_clone()?)? {
-            remove_tree_at(&child, &entry)?;
-        }
+        crate::util::empty_dir_flat(&child)?;
         match remove_dir_at(dir, name) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -1270,9 +1391,82 @@ mod windows {
     }
 }
 
+/// Whether `open` leaves a process that leads a session without a
+/// controlling terminal, as a server a service manager started does, with
+/// one. `open` is given the name of a terminal, and runs in a child that has
+/// just started a session of its own.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn takes_controlling_terminal(open: impl FnOnce(&Path)) -> bool {
+    let (mut master, mut slave) = (-1, -1);
+    let mut name = [0_u8; 64];
+    // SAFETY: valid out-pointers, and a buffer of the length given for the
+    // terminal's name.
+    let named = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0
+            && libc::ttyname_r(slave, name.as_mut_ptr().cast(), name.len()) == 0
+    };
+    assert!(named, "no pseudo-terminal");
+    let name = std::ffi::CStr::from_bytes_until_nul(&name).unwrap();
+    let terminal = Path::new(name.to_str().unwrap());
+    // SAFETY: the child runs `open` on the thread that forked, opens one
+    // more file and exits; it never returns into the test runner.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        // SAFETY: as above; `_exit` runs no inherited destructor.
+        unsafe {
+            if libc::setsid() < 0 {
+                libc::_exit(2);
+            }
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(terminal))).is_err() {
+                libc::_exit(2);
+            }
+            // `/dev/tty` opens only for a process with a controlling terminal
+            let tty = libc::open(c"/dev/tty".as_ptr(), libc::O_RDONLY | libc::O_NOCTTY);
+            libc::_exit(i32::from(tty >= 0));
+        }
+    }
+    let mut status = 0;
+    // SAFETY: the child just forked, and both ends of the terminal, which
+    // nothing else here holds.
+    unsafe {
+        libc::waitpid(pid, &mut status, 0);
+        libc::close(slave);
+        libc::close(master);
+    }
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) < 2,
+        "the child did not get to open anything, status={status:#x}"
+    );
+    libc::WEXITSTATUS(status) == 1
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A terminal at a name [`open_file`] is given (a qcow2 header's backing
+    /// name, which a VMM writes) is not taken as the controlling terminal of
+    /// a process that leads a session without one, as a server does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_at_a_files_name_never_becomes_the_controlling_one() {
+        assert!(!takes_controlling_terminal(|terminal| {
+            let _ = open_file(terminal, false);
+        }));
+        assert!(
+            takes_controlling_terminal(|terminal| {
+                let _ = std::fs::File::open(terminal);
+            }),
+            "a plain open takes it, or this test shows nothing"
+        );
+    }
 
     /// A file named by its path in a machine's directory: a link at the name
     /// is never read, written, opened or created through.
@@ -1387,6 +1581,40 @@ mod tests {
         // root's file in a user's directory (written by an earlier `sudo smolvm`) stays readable
         assert!(unix::owner_allowed(0, 1000, 1000));
         assert!(!unix::owner_allowed(5001, 1000, 1000));
+    }
+
+    /// A file is kept from a directory's owner only as this user's or root's
+    /// with the kept mode: the owner's own file is not, nor is another of
+    /// root's files there, which that owner can rename to any name (handing
+    /// one over takes root, so the rule is checked directly).
+    #[test]
+    fn a_kept_file_is_this_users_or_roots_and_read_only_to_it_alone() {
+        assert!(unix::kept(0, 0o100400, 0, 5001));
+        // the machine's own file at the name
+        assert!(!unix::kept(5001, 0o100400, 0, 5001));
+        assert!(!unix::kept(5001, 0o100600, 0, 5001));
+        // root's log for the machine, as umasks 022 and 077 leave it, and a
+        // checkpoint's shared disk backing
+        assert!(!unix::kept(0, 0o100644, 0, 5001));
+        assert!(!unix::kept(0, 0o100600, 0, 5001));
+        assert!(!unix::kept(0, 0o100444, 0, 5001));
+        assert!(!unix::kept(5002, 0o100400, 0, 5001));
+        // nobody to keep it from in a directory of its owner's own
+        assert!(unix::kept(0, 0o100644, 0, 0));
+        assert!(unix::kept(1000, 0o100644, 1000, 1000));
+        assert!(!unix::kept(5001, 0o100644, 1000, 1000));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept");
+        assert_eq!(
+            read_kept_file(&path, 16).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::write(&path, b"mine").unwrap();
+        assert_eq!(read_kept_file(&path, 16).unwrap(), b"mine");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &path).unwrap();
+        assert!(read_kept_file(&path, 16).is_err());
     }
 
     /// Root hands what it creates in a machine's directory to the directory's
@@ -1581,6 +1809,50 @@ mod tests {
         remove(dir.path(), &["nothing"]).unwrap();
     }
 
+    /// A tree is removed whatever its depth, which whoever can write there
+    /// chooses: here on a stack that a call for each level would overflow,
+    /// and with no descriptor held for each level either. Its links are
+    /// still not followed.
+    #[test]
+    fn a_tree_of_any_depth_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("keep"), b"x").unwrap();
+        let top = dir.path().join("s");
+        std::fs::create_dir_all(top.join("0a1b2c3d/c/c")).unwrap();
+        std::fs::write(top.join("0a1b2c3d/c/layer"), b"x").unwrap();
+        std::os::unix::fs::symlink(other.path(), top.join("0a1b2c3d/c/c/escape")).unwrap();
+        // a name that is no text goes like any other
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"\xff");
+            std::fs::write(top.join("0a1b2c3d").join(name), b"x").unwrap();
+        }
+        // far longer than a path may be, so made as a machine would make it:
+        // each level in the one before
+        let mut deep = pin_dir(dir.path(), &["s"], false).unwrap();
+        // macOS takes far longer over each level the deeper it is
+        for _ in 0..if cfg!(target_os = "linux") {
+            3000
+        } else {
+            2000
+        } {
+            deep = deep.pin("d", true).unwrap();
+        }
+        drop(deep);
+        let base = dir.path().to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || remove_tree(&base, &["s"]))
+            .unwrap()
+            .join()
+            .expect("removal must not overflow its stack")
+            .unwrap();
+        assert!(!top.exists());
+        assert!(other.path().join("keep").exists());
+    }
+
     /// The blocks below a directory are counted without entering a linked
     /// directory.
     #[cfg(target_os = "linux")]
@@ -1598,6 +1870,40 @@ mod tests {
             tree_blocks(dir.path()) < 1 << 20,
             "a linked directory is not entered"
         );
+    }
+
+    /// One walk reads a bounded number of names, whichever directories of the
+    /// tree they are in: a machine cannot make the walk of its directory as
+    /// long as it likes by filling it with names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_blocks_stop_at_the_entry_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+            for file in 0..5 {
+                let path = dir.path().join(sub).join(file.to_string());
+                std::fs::write(path, vec![1u8; 4096]).unwrap();
+            }
+        }
+        let walk = |entries: &mut usize| {
+            let (root, _) = unix::open_dirs(dir.path(), &[], false).unwrap();
+            unix::tree_blocks_at(&root, MAX_TREE_DEPTH, entries)
+        };
+        // two directories and ten files: the whole tree fits
+        let mut entries = 100;
+        let whole = walk(&mut entries);
+        assert_eq!(entries, 88);
+        assert_eq!(whole, tree_blocks(dir.path()));
+        assert!(whole >= 10 * 4096, "{whole}");
+        // enough for one of the directories and its files: the walk ends
+        // there, the other directory unread
+        let mut entries = 6;
+        let part = walk(&mut entries);
+        assert_eq!(entries, 0);
+        assert!((5 * 4096..whole).contains(&part), "{part} of {whole}");
+        // and with nothing to spend it counts nothing
+        assert_eq!(walk(&mut 0), 0);
     }
 
     /// What is done in a pinned directory lands in that directory even after

@@ -201,8 +201,9 @@ async fn fetch_layer(
     crate::client::validate_digest(digest)?;
 
     sweep_abandoned_partials_now_and_then(cache);
+    let cache = &cache.for_registry(client.base_url());
 
-    // 3. Wait out any other pull of this blob, then check the cache: a pull that
+    // 3. Wait out any other pull of this blob from this registry, then check the cache: a pull that
     //    queued behind one fetching the same blob finds it cached here instead of
     //    streaming into the partial file the first one is about to rename away.
     let _download_lock = lock_blob_download(cache, digest).await?;
@@ -212,7 +213,7 @@ async fn fetch_layer(
     // digest must not hand over that tenant's cached pack.
     let vouched = blob_vouched(client, cache, repo, digest).await;
     if !vouched {
-        discard_partial(&cache.blob_path_for(digest).with_extension("partial")).await;
+        discard_partial(&cache.partial_path(digest, "partial")).await;
     }
     if let Some(cached_path) = cache.get(digest).filter(|_| vouched) {
         tracing::info!(digest = %digest, "blob found in cache");
@@ -479,14 +480,12 @@ async fn download_blob(
             ),
         });
     }
-    let partial_path = cache.blob_path_for(digest).with_extension("partial");
+    let partial_path = cache.partial_path(digest, "partial");
     // Parts land at their offsets in a file sized up front, so until the last
     // part arrives it has holes: it gets its own name, renamed to the resumable
     // partial only once it is the blob, so a cancelled ranged pull never leaves
     // a full-length file a single-stream resume would take as complete.
-    let ranged_path = cache
-        .blob_path_for(digest)
-        .with_extension(RANGED_PARTIAL_EXTENSION);
+    let ranged_path = cache.partial_path(digest, RANGED_PARTIAL_EXTENSION);
     // A partial left by an interrupted single-stream pull is resumed by that
     // path rather than thrown away here.
     let resumable = tokio::fs::try_exists(&partial_path).await.unwrap_or(false);
@@ -629,7 +628,7 @@ async fn download_with_resume(
     cache: &BlobCache,
     on_progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PullResult> {
-    let partial_path = cache.blob_path_for(digest).with_extension("partial");
+    let partial_path = cache.partial_path(digest, "partial");
 
     for attempt in 1..=MAX_ATTEMPTS {
         // Resume from whatever a previous attempt left behind. A stale partial
@@ -821,25 +820,33 @@ async fn fetch_into_partial(
 /// A transfer delivering less than [`STALL_MIN_BYTES`] in a [`STALL_WINDOW`] is
 /// treated as stalled. The read timeout only bounds the gap between reads, so a
 /// sender trickling a byte every few seconds would otherwise hold the pull (and
-/// the blob's download lock, which every other pull of that blob waits on)
+/// the download lock other pulls of that blob from its registry wait on)
 /// forever. About 1 KiB/s: far below any real link.
 pub(crate) const STALL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) const STALL_MIN_BYTES: u64 = 64 * 1024;
 
 /// Tracks a transfer's progress against the stall floor.
-pub(crate) struct StallGuard {
+pub struct StallGuard {
     window: std::time::Duration,
     min_bytes: u64,
     started: std::time::Instant,
     bytes: u64,
 }
 
+impl Default for StallGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StallGuard {
-    pub(crate) fn new() -> Self {
+    /// A guard with the floor every registry transfer is held to.
+    pub fn new() -> Self {
         Self::with(STALL_WINDOW, STALL_MIN_BYTES)
     }
 
-    pub(crate) fn with(window: std::time::Duration, min_bytes: u64) -> Self {
+    /// A guard that wants `min_bytes` in every `window`.
+    pub fn with(window: std::time::Duration, min_bytes: u64) -> Self {
         Self {
             window,
             min_bytes,
@@ -849,7 +856,7 @@ impl StallGuard {
     }
 
     /// Note `n` bytes received; an error once a whole window delivered too little.
-    pub(crate) fn note(&mut self, n: usize, digest: &str, total: u64) -> Result<()> {
+    pub fn note(&mut self, n: usize, digest: &str, total: u64) -> Result<()> {
         self.bytes += n as u64;
         if self.started.elapsed() >= self.window {
             if self.bytes < self.min_bytes {
@@ -931,7 +938,7 @@ pub(crate) async fn stream_verify_adopt<S>(
 where
     S: futures_util::Stream<Item = reqwest::Result<bytes::Bytes>>,
 {
-    let partial_path = cache.blob_path_for(digest).with_extension("partial");
+    let partial_path = cache.partial_path(digest, "partial");
     let mut file = tokio::fs::File::create(&partial_path).await?;
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
@@ -1556,7 +1563,9 @@ mod tests {
         cache
             .record_origin(&server.uri(), "myrepo", &digest)
             .unwrap();
-        let partial = cache.blob_path_for(&digest).with_extension("partial");
+        let partial = cache
+            .for_registry(&server.uri())
+            .partial_path(&digest, "partial");
         std::fs::write(&partial, &data).unwrap();
 
         let result = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
@@ -1578,7 +1587,9 @@ mod tests {
         let server = registry_refusing_ranges(&data, &digest, 0, 1).await;
         let tmp = tempfile::tempdir().unwrap();
         let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
-        let partial = cache.blob_path_for(&digest).with_extension("partial");
+        let partial = cache
+            .for_registry(&server.uri())
+            .partial_path(&digest, "partial");
         std::fs::write(&partial, vec![0u8; data.len()]).unwrap();
 
         let result = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
@@ -1599,7 +1610,9 @@ mod tests {
         cache
             .record_origin(&server.uri(), "myrepo", &digest)
             .unwrap();
-        let partial = cache.blob_path_for(&digest).with_extension("partial");
+        let partial = cache
+            .for_registry(&server.uri())
+            .partial_path(&digest, "partial");
         std::fs::write(&partial, &data[..100]).unwrap();
 
         let result = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
@@ -1616,7 +1629,9 @@ mod tests {
         let server = registry_refusing_ranges(&data, &digest, 0, 1).await;
         let tmp = tempfile::tempdir().unwrap();
         let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
-        let partial = cache.blob_path_for(&digest).with_extension("partial");
+        let partial = cache
+            .for_registry(&server.uri())
+            .partial_path(&digest, "partial");
         std::fs::write(&partial, &data).unwrap();
 
         let result = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])

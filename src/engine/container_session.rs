@@ -15,6 +15,11 @@ const FRAME_LIMIT: usize = 2 * wire::MAX_INPUT_BYTES;
 const RETRY_MIN: Duration = Duration::from_millis(25);
 const RETRY_MAX: Duration = Duration::from_secs(1);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
+/// A VM restore yields a handful of recovery notices. The guest decides how
+/// often its transport drops and which cursors each snapshot claims, and the
+/// caller persists every notice, so only this many pass per [`NOTICE_WINDOW`].
+const NOTICE_LIMIT: u32 = 8;
+const NOTICE_WINDOW: Duration = Duration::from_secs(600);
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -394,6 +399,20 @@ impl Session {
             notice(&message);
         }
         self.discard_rewound_input(input, &mut notice);
+        // Reconnects repeat at the guest's pace. Recovery itself is unchanged;
+        // only how much of it is reported to the caller is bounded.
+        let (mut since, mut reported) = (Instant::now(), 0);
+        let mut notice = |message: &str| {
+            if since.elapsed() >= NOTICE_WINDOW {
+                (since, reported) = (Instant::now(), 0);
+            }
+            if reported < NOTICE_LIMIT {
+                notice(message);
+            } else if reported == NOTICE_LIMIT {
+                notice("The guest keeps reporting container session discontinuities; further recovery notices are withheld for now");
+            }
+            reported = reported.saturating_add(1);
+        };
         loop {
             let (reader, writer) = self
                 .connection

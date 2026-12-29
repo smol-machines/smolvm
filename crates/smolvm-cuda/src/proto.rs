@@ -1838,7 +1838,7 @@ pub fn decode_request(payload: &[u8]) -> io::Result<Request> {
             let shared_bytes = c.u32()?;
             let stream = c.u64()?;
             let n = c.u32()? as usize;
-            let mut params = Vec::with_capacity(n);
+            let mut params = Vec::with_capacity(n.min(1 << 10));
             for _ in 0..n {
                 params.push(c.bytes()?);
             }
@@ -2599,6 +2599,18 @@ mod tests {
         b.extend_from_slice(&7u64.to_le_bytes()); // module
         b.extend_from_slice(&100u64.to_le_bytes()); // claims 100-byte name…
         b.extend_from_slice(b"short"); // …but only 5 bytes follow
+        assert!(decode_request(&b).is_err());
+    }
+
+    #[test]
+    fn launch_kernel_parameter_count_does_not_size_the_allocation() {
+        // Declares u32::MAX parameters but carries none: must fail decoding
+        // rather than reserve ~96 GiB up front and abort the process.
+        let mut b = vec![Op::LaunchKernel as u8];
+        b.extend_from_slice(&0u64.to_le_bytes()); // function
+        b.extend_from_slice(&[0u8; 6 * 4 + 4]); // grid, block, shared_bytes
+        b.extend_from_slice(&0u64.to_le_bytes()); // stream
+        b.extend_from_slice(&u32::MAX.to_le_bytes()); // parameter count
         assert!(decode_request(&b).is_err());
     }
 }

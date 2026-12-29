@@ -9,7 +9,7 @@
 //! are raw data; the existing outer frame limit remains in force.
 
 use crate::container_session::{Control, Event, Input, OutputStream, MAX_INPUT_BYTES};
-use crate::{AgentRequest, AgentResponse, Envelope, MAX_FRAME_SIZE};
+use crate::{AgentRequest, AgentResponse, DirectoryEntry, Envelope, MAX_FRAME_SIZE};
 use std::io::{self, Write};
 
 /// Supported binary streaming version.
@@ -44,6 +44,43 @@ fn decode_session(payload: &[u8]) -> io::Result<(u64, &[u8])> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Most a JSON response's structure may weigh: 4 for each object or array and
+/// 1 for each further member or element. Decoding spends tens to hundreds of
+/// bytes of heap on each (a one-member object in a `serde_json::Value` is a
+/// 632-byte map node), so the frame limit alone does not bound what a peer's
+/// frame costs: 32 MiB of `{"":0}` decodes into more than 3 GiB. Under this one
+/// a frame's values cost about as much as the largest frame itself. Directory
+/// listings, which are longer, go through [`decode_directory_response`].
+const MAX_JSON_WEIGHT: usize = 1 << 18;
+
+/// Refuse a JSON body with more values than any response needs, before decoding
+/// allocates for them. String contents, and so base64 payloads, are free. What
+/// is counted is exact up to the first syntax error, where decoding stops too.
+fn check_json_weight(body: &[u8]) -> io::Result<()> {
+    let (mut weight, mut in_string, mut escaped) = (0usize, false, false);
+    for &byte in body {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => weight += 4,
+            b',' => weight += 1,
+            _ => {}
+        }
+        if weight > MAX_JSON_WEIGHT {
+            return Err(invalid("JSON response holds too many values"));
+        }
+    }
+    Ok(())
 }
 
 fn kind(body: &[u8]) -> io::Result<Option<u8>> {
@@ -202,6 +239,7 @@ pub fn decode_response(body: &[u8]) -> io::Result<(AgentResponse, bool)> {
         struct Version {
             binary_stream: Option<u8>,
         }
+        check_json_weight(body)?;
         let version: Version = serde_json::from_slice(body).map_err(|e| invalid(&e.to_string()))?;
         let response = serde_json::from_slice(body).map_err(|e| invalid(&e.to_string()))?;
         return Ok((response, version.binary_stream == Some(VERSION)));
@@ -236,9 +274,110 @@ pub fn decode_response(body: &[u8]) -> io::Result<(AgentResponse, bool)> {
     Ok((response, true))
 }
 
+/// The answer to [`AgentRequest::ListDirectory`].
+#[derive(Debug)]
+pub enum DirectoryResponse {
+    /// The directory's entries.
+    Entries(Vec<DirectoryEntry>),
+    /// Anything else the agent answered, such as an error.
+    Other(AgentResponse),
+}
+
+/// Decode the answer to a directory listing. Its entries are read straight into
+/// place, without a [`serde_json::Value`] between, so a listing may fill a whole
+/// frame and still cost only a few times its size.
+pub fn decode_directory_response(body: &[u8]) -> io::Result<DirectoryResponse> {
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        entries: Vec<DirectoryEntry>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Status {
+        Ok,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        #[serde(rename = "status")]
+        _status: Status,
+        data: Listing,
+    }
+    if kind(body)?.is_none() {
+        if let Ok(reply) = serde_json::from_slice::<Reply>(body) {
+            return Ok(DirectoryResponse::Entries(reply.data.entries));
+        }
+    }
+    decode_response(body).map(|(response, _)| DirectoryResponse::Other(response))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_responses_with_too_many_values_are_refused_before_decoding() {
+        let refused = |body: String| {
+            decode_response(body.as_bytes())
+                .is_err_and(|e| e.to_string() == "JSON response holds too many values")
+        };
+        let data = |item: &str, count: usize| {
+            let items = vec![item; count].join(",");
+            format!(r#"{{"status":"ok","data":[{items}]}}"#)
+        };
+        // An empty array weighs 5 with its comma, and the envelope 8 more.
+        let fitting = (MAX_JSON_WEIGHT - 8) / 5;
+        assert!(decode_response(data("[]", fitting).as_bytes()).is_ok());
+        assert!(refused(data("[]", fitting + 1)));
+        assert!(refused(data(r#"{"":0}"#, 2_400_000)));
+        // Fields no variant reads are buffered by serde all the same.
+        assert!(refused(format!(
+            r#"{{"status":"pong","version":1,"x":[0{}]}}"#,
+            ",0".repeat(MAX_JSON_WEIGHT)
+        )));
+        // What a string holds never counts, escaped quotes included.
+        let quoted = format!(
+            r#"{{"status":"error","message":"\\\"{}"}}"#,
+            "{[,".repeat(MAX_JSON_WEIGHT)
+        );
+        assert!(decode_response(quoted.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_directory_listing_may_fill_a_frame() {
+        let entry = r#"{"name":"file","kind":"file","size":1}"#;
+        let count = MAX_FRAME_SIZE as usize / (entry.len() + 1) - 2;
+        let entries = vec![entry; count].join(",");
+        let body = format!(r#"{{"status":"ok","data":{{"entries":[{entries}]}}}}"#);
+        assert!(body.len() <= MAX_FRAME_SIZE as usize);
+        match decode_directory_response(body.as_bytes()).unwrap() {
+            DirectoryResponse::Entries(entries) => assert_eq!(entries.len(), count),
+            other => panic!("not a listing: {other:?}"),
+        }
+
+        for (body, listing) in [
+            (r#"{"status":"ok","data":{"entries":[]}}"#, true),
+            (r#"{"data":{"entries":[]},"status":"ok"}"#, true),
+            (r#"{"status":"ok","data":{}}"#, false),
+            (r#"{"status":"ok"}"#, false),
+            (
+                r#"{"status":"error","message":"no","data":{"entries":[]}}"#,
+                false,
+            ),
+        ] {
+            let decoded = decode_directory_response(body.as_bytes()).unwrap();
+            assert_eq!(
+                matches!(decoded, DirectoryResponse::Entries(_)),
+                listing,
+                "{body}"
+            );
+        }
+        // A reply that is not a listing gets no larger allowance.
+        let maps = vec![r#"{"":0}"#; 200_000].join(",");
+        assert!(decode_directory_response(
+            format!(r#"{{"status":"ok","data":[{maps}]}}"#).as_bytes()
+        )
+        .is_err());
+    }
 
     #[test]
     fn sequenced_container_io_preserves_raw_bytes_with_bounded_overhead() {

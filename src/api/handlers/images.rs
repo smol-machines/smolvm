@@ -35,12 +35,13 @@ pub async fn list_images(
     let tid = trace_id.map(|t| t.0 .0.clone());
     let entry = state.get_machine(&machine_id)?;
 
-    // Check if machine VM is actually alive, return empty list if not
-    {
-        let entry = entry.lock();
-        if !entry.manager.is_process_alive() {
-            return Ok(Json(ListImagesResponse { images: Vec::new() }));
-        }
+    // Check if machine VM is actually alive, return empty list if not. The
+    // entry can be held for a whole boot, so wait for it off the reactor.
+    let probe = entry.clone();
+    let alive =
+        tokio::task::spawn_blocking(move || probe.lock().manager.is_process_alive()).await?;
+    if !alive {
+        return Ok(Json(ListImagesResponse { images: Vec::new() }));
     }
 
     let images = with_machine_client_traced(&entry, tid, |c| c.list_images()).await?;

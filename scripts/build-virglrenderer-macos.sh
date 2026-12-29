@@ -91,6 +91,9 @@ install_name_tool -id @loader_path/libvirglrenderer.1.dylib "$OUT"
 otool -L "$OUT" | awk 'NR>1 {print $1}' | grep -E 'libMoltenVK|libepoxy' | while read -r dep; do
     install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$OUT"
 done
+if otool -l "$OUT" | grep -F "path $EPOXY/lib (offset" >/dev/null; then
+    install_name_tool -delete_rpath "$EPOXY/lib" "$OUT"
+fi
 codesign --force --sign - "$OUT" 2>/dev/null
 python3 "$ROOT/scripts/check-macos-deployment-target.py" "$OUT" "$EPOXY_OUT"
 echo "Installed: $OUT"

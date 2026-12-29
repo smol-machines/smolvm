@@ -126,11 +126,10 @@ fn preparation_crash_releases_ownership_without_reviving_boot_authority() {
         let preparation = db
             .reserve_vm_preparation(Some("web"), &root.join("storage.img"), &[])
             .unwrap();
-        fs::write(
-            root.join("prepared"),
-            serde_json::to_vec(&preparation.ticket).unwrap(),
-        )
-        .unwrap();
+        publish(
+            &root.join("prepared"),
+            &serde_json::to_vec(&preparation.ticket).unwrap(),
+        );
         loop {
             std::thread::park();
         }
@@ -461,6 +460,13 @@ impl Drop for OwnedChild {
     }
 }
 
+/// Put a file `wait_file` waits for in place whole: it looks only for the name.
+fn publish(path: &Path, contents: &[u8]) {
+    let staged = path.with_extension("tmp");
+    fs::write(&staged, contents).unwrap();
+    fs::rename(staged, path).unwrap();
+}
+
 fn wait_file(path: &Path, child: &mut OwnedChild) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !path.exists() {
@@ -491,11 +497,10 @@ fn startup_survives_controller_crash_on_both_sides_of_boot_admission() {
             let _reservation = db
                 .reserve_vm_launch(Some(record), &root.join("storage.img"), &[], &[])
                 .unwrap();
-            fs::write(
-                root.join("ticket"),
-                serde_json::to_vec(&_reservation.ticket).unwrap(),
-            )
-            .unwrap();
+            publish(
+                &root.join("ticket"),
+                &serde_json::to_vec(&_reservation.ticket).unwrap(),
+            );
             loop {
                 if root.join("detach").exists() {
                     return;
@@ -511,7 +516,7 @@ fn startup_survives_controller_crash_on_both_sides_of_boot_admission() {
         }
         assert_eq!(role, "boot");
         db.admit_vm_boot(&ticket.token).unwrap();
-        fs::write(root.join("admitted"), b"ready").unwrap();
+        publish(&root.join("admitted"), b"ready");
         loop {
             std::thread::park();
         }
@@ -625,4 +630,79 @@ fn a_socket_file_is_never_the_same_resource_as_a_disk() {
     assert!(!super::same_resource(&disk, &socket).unwrap());
     assert!(!super::same_resource(&socket, &disk).unwrap());
     assert!(super::same_resource(&socket, &socket).unwrap());
+}
+
+/// A running machine's process owns its data directory and can put a link
+/// where a runtime path recorded for it was. A link to itself failed every
+/// create, start, stop and delete on the node with "Too many levels of
+/// symbolic links"; a link to another machine's disk refused that machine's
+/// start.
+#[cfg(unix)]
+#[test]
+fn a_link_planted_at_an_owned_path_is_no_resource_and_fails_no_other_machine() {
+    use std::os::unix::fs::symlink;
+    if !crate::test_support::in_own_process!() {
+        return;
+    }
+    let (root, db, storage, record) = fixture();
+    let dir = root.path().join("machine");
+    fs::create_dir_all(dir.join("disks")).unwrap();
+    let control = dir.join("control.sock");
+    let extra = dir.join("disks/extra.raw");
+    let running = db
+        .reserve_vm_launch(
+            Some(record),
+            &storage,
+            &[],
+            &[control.clone(), extra.clone()],
+        )
+        .unwrap();
+    db.admit_vm_boot(&running.ticket.token).unwrap();
+    let running = db.get_vm("web").unwrap().unwrap();
+
+    let other_dir = root.path().join("other");
+    fs::create_dir(&other_dir).unwrap();
+    let other_disk = other_dir.join("storage.img");
+    fs::write(&other_disk, b"another disk").unwrap();
+    db.insert_vm(
+        "other",
+        &VmRecord::new("other".into(), 1, 128, vec![], vec![], false),
+    )
+    .unwrap();
+    let other = db.get_vm("other").unwrap().unwrap();
+
+    symlink("control.sock", &control).unwrap();
+    fs::remove_dir(dir.join("disks")).unwrap();
+    symlink("disks", dir.join("disks")).unwrap();
+    assert!(!same_resource(&control, &other_disk).unwrap());
+    assert!(!same_resource(&other_disk, &extra).unwrap());
+    drop(
+        db.reserve_vm_preparation(Some("other"), &other_disk, &[])
+            .unwrap(),
+    );
+    drop(
+        db.reserve_vm_control(&other, &other_dir, std::slice::from_ref(&other_disk))
+            .unwrap(),
+    );
+    drop(db.reserve_vm_control(&running, &dir, &[]).unwrap());
+
+    fs::remove_file(dir.join("disks")).unwrap();
+    fs::write(dir.join("disks"), b"not a directory").unwrap();
+    assert!(!same_resource(&extra, &other_disk).unwrap());
+
+    fs::remove_file(&control).unwrap();
+    symlink(&other_disk, &control).unwrap();
+    assert!(!same_resource(&control, &other_disk).unwrap());
+    drop(
+        db.reserve_vm_preparation(Some("other"), &other_disk, &[])
+            .unwrap(),
+    );
+
+    // Another name of the disk itself is still refused.
+    fs::remove_file(&control).unwrap();
+    fs::hard_link(&other_disk, &control).unwrap();
+    assert!(db
+        .reserve_vm_preparation(Some("other"), &other_disk, &[])
+        .is_err());
+    assert_eq!(fs::read(&other_disk).unwrap(), b"another disk");
 }

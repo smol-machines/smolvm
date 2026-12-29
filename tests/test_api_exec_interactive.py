@@ -6,7 +6,8 @@ Run against a dedicated local serve:
     python3 tests/test_api_exec_interactive.py URL [IMAGE]
 
 Creates one small machine (bare, or from IMAGE to cover image machines, which run
-the command in a container), checks the endpoint, and deletes the machine. The
+the command in a container), checks the endpoint, and deletes the machine. With IMAGE
+it also opens terminals on a branch of the machine and on a restored copy of it. The
 WebSocket client is the few dozen lines of RFC 6455 this needs, so the test has no
 dependencies.
 
@@ -148,6 +149,34 @@ def receive(ws, count):
     return data
 
 
+def receive_until(ws, text):
+    data = b''
+    while text not in data:
+        kind, message = ws.receive()
+        assert kind == 'binary', (kind, message, data)
+        data += message
+
+
+def check_terminals(base, machine):
+    """Ctrl-C reaches what each terminal runs, and a later terminal still answers."""
+    for _ in range(2):
+        ws = session(base, machine, cmd='/bin/sh')
+        ws.send_binary(b'echo go$((1+1)); sleep 600\n')
+        receive_until(ws, b'go2')
+        ws.send_binary(b'\x03')
+        ws.send_binary(b'echo back$((1+1))\n')
+        receive_until(ws, b'back2')
+        ws.close()
+    # A program that handles Ctrl-C keeps its terminal.
+    ws = session(base, machine, cmd='/bin/sh',
+                 arg=['-c', 'trap "echo caught" INT; echo ready; while :; do sleep 1; done'])
+    receive_until(ws, b'ready')
+    for _ in range(2):
+        ws.send_binary(b'\x03')
+        receive_until(ws, b'caught')
+    ws.close()
+
+
 def pattern(length, seed):
     return bytes((seed + i) % 251 for i in range(length))
 
@@ -158,9 +187,11 @@ def main():
     api = base + '/api/v1/machines'
 
     def call(method, path, body=None):
+        checkpoint = isinstance(body, bytes)
         request = urllib.request.Request(api + path, method=method,
-            data=json.dumps(body or {}).encode() if method == 'POST' else None,
-            headers={'Content-Type': 'application/json'})
+            data=body if checkpoint else json.dumps(body or {}).encode() if method == 'POST' else None,
+            headers={'Content-Type': 'application/vnd.smolmachines.checkpoint' if checkpoint
+                     else 'application/json'})
         try:
             with urllib.request.urlopen(request, timeout=300) as response:
                 return response.status, json.load(response)
@@ -174,7 +205,7 @@ def main():
     try:
         status, result = call('POST', '', spec)
         assert status == 200, result
-        status, result = call('POST', '/' + name + '/start')
+        status, result = call('POST', '/' + name + '/start' + ('?branchable=true' if image else ''))
         assert status == 200, result
 
         # The argument vector reaches the program, an empty argument included.
@@ -235,7 +266,27 @@ def main():
             print('PASS tty=true is a terminal', flush=True)
         finally:
             ws.close()
+
+        if image:
+            check_terminals(base, name)
+            status, result = call('POST', '/' + name + '/branches', {'name': name + '-branch'})
+            assert status == 200, result
+            check_terminals(base, name + '-branch')
+            print('PASS terminals on a branch', flush=True)
+
+            request = urllib.request.Request(api + '/' + name + '/checkpoint', method='POST')
+            with urllib.request.urlopen(request, timeout=300) as response:
+                checkpoint = response.read()
+            status, result = call('PUT', '/' + name + '-restored/checkpoint?ports=[]', checkpoint)
+            assert status == 200, result
+            status, result = call('POST', '/' + name + '-restored/start')
+            assert status == 200, result
+            check_terminals(base, name + '-restored')
+            print('PASS terminals on a restored machine', flush=True)
     finally:
+        if image:
+            for suffix in ('-branch', '-restored'):
+                call('DELETE', '/' + name + suffix + '?force=true')
         status, result = call('DELETE', '/' + name + '?force=true')
         assert status == 200, result
 

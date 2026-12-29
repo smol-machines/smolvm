@@ -15,7 +15,8 @@
 //! - text `{"type":"lost","from","to"}` when the reader asked for output no
 //!   longer held;
 //! - text `{"type":"stdin","applied":N}` after each stdin frame, and
-//!   `{"type":"error","message"}` for a frame that could not be applied;
+//!   `{"type":"error","code","message"}` for a frame that could not be applied,
+//!   with the HTTP stdin route's code (`EXEC_EXITED` once the command ended);
 //! - text `{"type":"exit","exitCode","error"}` last, then a normal close.
 //!
 //! Client to server:
@@ -24,8 +25,9 @@
 //!   (512 KiB) of bytes;
 //! - text `{"type":"eof","seq":N}` (close stdin), `{"type":"resize","cols","rows"}`,
 //!   `{"type":"ack","offset":N}` (the client holds every byte before N; the
-//!   command may run at most one output window past it), `{"type":"terminate"}`
-//!   (kill the command).
+//!   command may run at most one output window past it, or fewer bytes when
+//!   they come in many small pieces, so acknowledge output as it is taken),
+//!   `{"type":"terminate"}` (kill the command).
 //!
 //! A WebSocket that closes or drops without `terminate` only detaches: the
 //! command keeps running, and a new attach with `?after=` the client's offset
@@ -306,7 +308,10 @@ async fn start_session(
                 crate::agent::RunConfig::new(image, req.command.clone())
                     .with_env(env)
                     .with_workdir(workdir)
-                    .with_user(req.user.clone())
+                    .with_user(crate::api::handlers::machine_command_user(
+                        req.user.clone(),
+                        machine_rec.as_ref(),
+                    ))
                     .with_mounts(mounts_config)
                     .with_timeout(timeout)
                     .with_tty(req.tty)
@@ -387,9 +392,9 @@ enum Plan {
     Image(Box<crate::agent::RunConfig>),
 }
 
-/// Run a session's command in a task of its own, on the agent connection
-/// `connect` opens. The receiver answers once the command runs, or with the
-/// error that kept it from starting; the session records how it ended.
+/// Run a session's command in a task and on a thread of its own, on the agent
+/// connection `connect` opens. The receiver answers once the command runs, or
+/// with the error that kept it from starting; the session records how it ended.
 fn spawn_runner<C>(
     session: Arc<ExecSession>,
     connect: C,
@@ -405,7 +410,7 @@ where
     let run_session = session.clone();
     let start = std::time::Instant::now();
     tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || -> crate::Result<i32> {
+        let result = on_session_thread(move || -> crate::Result<i32> {
             let mut client = connect()?;
             let on_started = {
                 let session = run_session.clone();
@@ -426,7 +431,7 @@ where
             match plan {
                 Plan::Image(config) => {
                     if client.query(&config.image)?.is_none() {
-                        client.pull_with_registry_config(&config.image)?;
+                        client.pull_for_command(&config.image, config.timeout)?;
                     }
                     client.run_session_io(*config, input, on_started, on_output)
                 }
@@ -463,9 +468,9 @@ where
                     error: Some(format!("{e}")),
                 }
             }
-            Err(join) => Exit {
+            Err(thread) => Exit {
                 code: None,
-                error: Some(format!("exec session task failed: {join}")),
+                error: Some(format!("exec session task failed: {thread}")),
             },
         };
         if let Some(tx) = started_tx.lock().take() {
@@ -478,6 +483,31 @@ where
         session.finish(exit);
     });
     started_rx
+}
+
+/// Run `work` on a thread of its own and wait for what it returns.
+///
+/// A session's command runs for as long as the guest says it does, and a
+/// machine may hold as many sessions as the runtime's blocking pool has
+/// threads. On that pool they would leave none for the short blocking work of
+/// every other request (record lookups, starts, stops, `/readyz`), on every
+/// machine, until they ended.
+async fn on_session_thread<F, T>(work: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("smolvm-exec-session".into())
+        .spawn(move || {
+            let _ = done_tx.send(work());
+        })
+        .map_err(|e| format!("spawn session thread: {e}"))?;
+    // The sender dropped without an answer: `work` panicked.
+    done_rx
+        .await
+        .map_err(|_| "session thread panicked".to_string())
 }
 
 /// Read an exec session's output.
@@ -590,6 +620,14 @@ fn stdin_error(e: StdinError) -> ApiError {
             "a stdin frame is missing (last frame applied: {applied})"
         )),
     }
+}
+
+/// The attach socket's frame for stdin it could not apply, with the code the
+/// HTTP stdin route answers (`EXEC_EXITED` for input sent after the command
+/// ended), so a client can tell that race from a real failure either way.
+fn stdin_error_frame(e: StdinError) -> serde_json::Value {
+    let error = stdin_error(e);
+    serde_json::json!({"type": "error", "code": error.code(), "message": error.message()})
 }
 
 /// Resize an exec session's terminal.
@@ -798,10 +836,7 @@ async fn attach(socket: WebSocket, session: Arc<ExecSession>, after: u64) {
                             Ok(applied) | Err(StdinError::Gap { applied }) => {
                                 serde_json::json!({"type": "stdin", "applied": applied})
                             }
-                            Err(e) => serde_json::json!({
-                                "type": "error",
-                                "message": format!("{:?}", stdin_error(e)),
-                            }),
+                            Err(e) => stdin_error_frame(e),
                         };
                         if out_tx.send(text(reply)).await.is_err() {
                             return;
@@ -828,10 +863,7 @@ async fn attach(socket: WebSocket, session: Arc<ExecSession>, after: u64) {
                                     Ok(applied) | Err(StdinError::Gap { applied }) => {
                                         serde_json::json!({"type": "stdin", "applied": applied})
                                     }
-                                    Err(e) => serde_json::json!({
-                                        "type": "error",
-                                        "message": format!("{:?}", stdin_error(e)),
-                                    }),
+                                    Err(e) => stdin_error_frame(e),
                                 };
                                 if out_tx.send(text(reply)).await.is_err() {
                                     return;
@@ -1008,8 +1040,61 @@ mod tests {
             .unwrap();
     }
 
+    /// Sessions outlast the requests that start them, for as long as the guest
+    /// likes: as many of them as the blocking pool has threads must leave the
+    /// pool to the blocking work of other requests.
+    #[test]
+    fn running_sessions_leave_the_blocking_pool_free() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let reg = ExecSessions::with_limits(Limits::default());
+            let mut running = Vec::new();
+            for id in ["exec-pool001", "exec-pool002"] {
+                running.push(start(&reg, id, &["sleep", "30"], false, None).await);
+            }
+            // What `/readyz` asks of the pool.
+            let probe = tokio::task::spawn_blocking(|| ());
+            tokio::time::timeout(Duration::from_secs(5), probe)
+                .await
+                .expect("running sessions hold every blocking thread")
+                .unwrap();
+            for (session, guest) in running {
+                assert_eq!(session.state(), SessionState::Running);
+                session.kill("deleted").await;
+                tokio::task::spawn_blocking(move || guest.finish())
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+
     /// A WebSocket attach dropped mid-session and resumed from the client's
     /// offset: every byte once, stdin resent across the switch applied once.
+    /// Stdin the attach socket could not apply is reported with the code the
+    /// HTTP stdin route gives, not as a Rust debug string.
+    #[test]
+    fn an_attach_reports_stdin_after_the_exit_with_its_code() {
+        let frame = stdin_error_frame(StdinError::Exited {
+            applied: 3,
+            code: Some(0),
+        });
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["code"], "EXEC_EXITED");
+        let message = frame["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("the command has exited (exit code 0)"),
+            "{message}"
+        );
+        assert_eq!(
+            stdin_error_frame(StdinError::Closed { applied: 1 })["code"],
+            "CONFLICT"
+        );
+    }
+
     #[tokio::test]
     async fn an_attach_resumed_after_a_drop_loses_and_repeats_nothing() {
         use axum::extract::ws::WebSocketUpgrade;

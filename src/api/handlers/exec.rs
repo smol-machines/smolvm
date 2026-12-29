@@ -49,6 +49,13 @@ pub(crate) async fn require_running(
         if !record.is_process_alive() {
             return Ok(false);
         }
+        // A frozen fork base is alive but paused and never answers: each probe
+        // below would wait out its timeout, then report it as not running.
+        if crate::agent::state_probe::is_frozen_fork_base(&name, &record) {
+            return Err(ApiError::Conflict(format!(
+                "machine '{name}' is a frozen fork base and cannot run commands"
+            )));
+        }
         let manager = crate::agent::AgentManager::for_existing_vm_record(&record)?;
         {
             let mut current = entry.lock();
@@ -187,6 +194,7 @@ async fn exec_buffered(
         // machine rather than merely reuse its overlay.
         let machine_for_run = machine_rec.clone();
         let machine_image = machine_rec.and_then(|r| r.image);
+        let timeout = req.timeout_secs.map(Duration::from_secs);
         let pid = if let Some(image) = machine_image {
             let mounts_config = {
                 let e = entry.lock();
@@ -198,7 +206,7 @@ async fn exec_buffered(
             };
             with_machine_client_traced(&entry, tid, move |c| {
                 if c.query(&image)?.is_none() {
-                    c.pull_with_registry_config(&image)?;
+                    c.pull_for_command(&image, timeout)?;
                 }
                 // The volumes are derived from the env the machine will see, so
                 // keep a copy before the builder consumes it.
@@ -264,7 +272,7 @@ async fn exec_buffered(
             // round-trip on every exec, and works once cached even on
             // network-restricted machines.
             if c.query(&image)?.is_none() {
-                c.pull_with_registry_config(&image)?;
+                c.pull_for_command(&image, timeout)?;
             }
             let env_for_volumes = env.clone();
             let config = crate::agent::RunConfig::new(image, command)
@@ -377,7 +385,7 @@ pub async fn exec_stream(
             };
             with_machine_client_traced(&entry_exec, tid, move |c| {
                 if c.query(&image)?.is_none() {
-                    c.pull_with_registry_config(&image)?;
+                    c.pull_for_command(&image, timeout)?;
                 }
                 // The volumes are derived from the env the machine will see, so
                 // keep a copy before the builder consumes it.
@@ -408,7 +416,7 @@ pub async fn exec_stream(
         // event instead of silently ending the stream.
         if let Err(e) = result {
             let _ = err_tx
-                .send(crate::agent::ExecEvent::Error(format!("{e:?}")))
+                .send(crate::agent::ExecEvent::Error(e.message().to_string()))
                 .await;
         }
     });
@@ -640,6 +648,10 @@ pub struct InteractiveQuery {
     /// instead: a byte stream in both directions with nothing between them and
     /// the command, no terminal line discipline, and stderr kept apart.
     pub tty: Option<bool>,
+    /// Run as this user: a name from the image or a numeric `uid[:gid]`.
+    /// Without one, the program runs as the machine's user, else the image's
+    /// USER. Only meaningful for image machines.
+    pub user: Option<String>,
 }
 
 /// Largest piece of a WebSocket message forwarded to the command as one stdin
@@ -763,7 +775,8 @@ fn interactive_command(
         ("id" = String, Path, description = "Machine name"),
         ("cmd" = Option<String>, Query, description = "Program to run (the machine's shell when absent)"),
         ("arg" = Option<Vec<String>>, Query, description = "One argument to the program, repeated in order"),
-        ("tty" = Option<bool>, Query, description = "Run on a pseudo-terminal (the default) or on pipes")
+        ("tty" = Option<bool>, Query, description = "Run on a pseudo-terminal (the default) or on pipes"),
+        ("user" = Option<String>, Query, description = "User to run as (image machines): a name or `uid[:gid]`; the machine's user when absent")
     ),
     responses(
         (status = 101, description = "Switching to the WebSocket terminal protocol"),
@@ -790,6 +803,7 @@ pub async fn exec_interactive(
 
     let machine_record = state.lookup_vm(&id).await?;
     let machine_image = machine_record.as_ref().and_then(|r| r.image.clone());
+    let user = crate::api::handlers::machine_command_user(q.user.clone(), machine_record.as_ref());
     // An interactive session may be what establishes the workload container,
     // and the mount lives there.
     let machine_for_run = machine_record.clone();
@@ -859,6 +873,7 @@ pub async fn exec_interactive(
                         let config = crate::agent::RunConfig::new(image, command)
                             .with_env(env.clone())
                             .with_workdir(workdir)
+                            .with_user(user)
                             .with_mounts(mounts_config)
                             .with_tty(tty)
                             .in_machine_opt(machine_for_run.as_ref(), &id, &env);
@@ -1082,7 +1097,12 @@ pub async fn stream_logs(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     let log_path = match query.source.as_deref() {
-        None | Some("console") => console_log_path(&state, &id)?,
+        None | Some("console") => {
+            // Locks the machine's entry, which can be held for a whole boot,
+            // and may read the database: both off the reactor.
+            let (state, id) = (state.clone(), id.clone());
+            tokio::task::spawn_blocking(move || console_log_path(&state, &id)).await??
+        }
         Some("workload") => workload_log_path(&state, &id).await?,
         Some(other) => {
             return Err(ApiError::BadRequest(format!(

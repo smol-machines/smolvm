@@ -800,6 +800,8 @@ mod tests {
             "169.254.169.253",
             "169.254.170.2",
             "169.254.170.23",
+            "169.254.0.23",
+            "169.254.42.42",
             "100.100.100.200",
         ] {
             for proto in [TCP, UDP, ICMP, 132, 0, 255] {
@@ -951,10 +953,13 @@ mod tests {
             arp(GUEST_MAC, 2, GUEST_MAC, ip("0.0.0.0"), "10.88.0.1"),
             Err(FrameDrop::ArpSender)
         );
-        assert_eq!(
-            arp(GUEST_MAC, 1, GUEST_MAC, GUEST_IP, "169.254.169.254"),
-            Err(FrameDrop::Metadata)
-        );
+        for target in ["169.254.169.254", "169.254.0.23", "169.254.42.42"] {
+            assert_eq!(
+                arp(GUEST_MAC, 1, GUEST_MAC, GUEST_IP, target),
+                Err(FrameDrop::Metadata),
+                "{target}"
+            );
+        }
         // RARP and InARP opcodes, and a non-Ethernet/IPv4 header.
         for op in [0, 3, 4, 8] {
             assert_eq!(

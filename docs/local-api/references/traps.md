@@ -66,6 +66,13 @@ On Linux it is `smolvm.sock` under `XDG_RUNTIME_DIR` when that is set
 (`unix:///run/user/<uid>/smolvm.sock`) and `/tmp/smolvm.sock` otherwise; macOS always gets
 `/tmp/smolvm.sock`, and Windows `127.0.0.1:8080`. The help prints the value for the user who ran it.
 
+A root server on Linux without `XDG_RUNTIME_DIR` gets `/run/smolvm/smolvm.sock` instead: it runs
+each VMM under its own uid, every VMM may write in `/tmp`, and machines outlive the server, so a
+socket there could be taken over by a compromised VMM while the server is restarted
+(`SMOLVM_VM_UID_DROP=off` keeps `/tmp`). For the same reason, give such a server no `--listen`
+path in `/tmp` or in any other directory its machines can write; it starts with a warning on a
+socket in a world-writable directory.
+
 ## `serve openapi` writes to stdout by default
 
 Pass `-o`, or you will paste a 150 KB spec into your terminal. On Windows it writes its

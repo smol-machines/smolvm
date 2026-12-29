@@ -591,13 +591,36 @@ jobs:
           path: dist/smolvm-*-windows-x86_64.zip
 
   # ==========================================================================
+  # Start a machine with the Windows bundle, on Windows
+  # ==========================================================================
+  boot-windows:
+    name: Boot dist (windows-x86_64)
+    needs: build-dist-windows
+    # This image has the Windows Hypervisor Platform turned on.
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-windows-x86_64
+          path: built
+
+      - name: Start a machine and run a command in it
+        shell: pwsh
+        run: |
+          7z x -y -obundle (Resolve-Path built/smolvm-*-windows-x86_64.zip).Path
+          scripts/check-windows-boot.ps1 (Resolve-Path bundle/*/smolvm.exe).Path
+
+  # ==========================================================================
   # Create GitHub Release
   # ==========================================================================
   release:
     name: Create Release
     if: startsWith(github.ref, 'refs/tags/v')
     # CI as well as the bundles: this is where a release that does not pass is stopped.
-    needs: [ci, build-dist, build-dist-windows]
+    needs: [ci, build-dist, build-dist-windows, boot-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

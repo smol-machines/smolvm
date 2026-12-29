@@ -75,9 +75,28 @@ pub type TensorBundlePublisher =
 #[cfg(unix)]
 static TENSOR_BUNDLE_PUBLISHER: Mutex<Option<Arc<TensorBundlePublisher>>> = Mutex::new(None);
 
+/// Live events one connection may own. Creating one costs the guest a few
+/// bytes (`EventCreateBatch` makes 256 per quiet frame) and the host a driver
+/// object plus its bookkeeping until the connection ends, so the count is
+/// bounded the way device memory is by the VRAM quota. Frameworks pool a few
+/// thousand events at most.
+const MAX_SESSION_EVENTS: usize = 65_536;
+/// Live streams one connection may own, for the same reason. Frameworks keep
+/// far fewer streams than events.
+const MAX_SESSION_STREAMS: usize = 65_536;
+
 const AUTO_GRAPH_CACHE_ENTRIES: usize = 32;
 const AUTO_GRAPH_MAX_OPS: usize = 512;
 const AUTO_GRAPH_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Budget for P3b capture-replay logs: what one session may record during a
+/// capture, and what one golden layout may retain for its clones. The logs
+/// are guest-sent wire bytes (one `LibCall` frame can approach `MAX_MSG`) and
+/// the guest decides how long a capture stays open, so an uncapped log pins
+/// whatever the guest sends. Real captures are far smaller: vLLM records
+/// about 1200 kernel launches and library calls per graph, for a few dozen
+/// graphs. A log over budget is dropped; the clone falls back to node rebuild
+/// or fails loudly, as it does for concurrent captures.
+const CAPTURE_REPLAY_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct AutoGraphEntry {
@@ -135,14 +154,28 @@ enum IpcExport {
 static IPC_EXPORTS: std::sync::Mutex<Option<HashMap<[u8; 64], IpcExport>>> =
     std::sync::Mutex::new(None);
 
-fn publish_ipc_handle(export: IpcExport) -> CuResult<[u8; 64]> {
-    let mut token = [0u8; 64];
+/// Publish `export` for `object` (an allocation or event its session owns) and
+/// record the token in that session's `tokens`. An object has one token for as
+/// long as it lives: exporting it again refreshes the entry and returns the
+/// same token, so a guest repeating the call cannot grow the table past the
+/// objects it owns.
+fn publish_ipc_handle(
+    tokens: &mut HashMap<u64, [u8; 64]>,
+    object: u64,
+    export: IpcExport,
+) -> CuResult<[u8; 64]> {
     let mut exports = IPC_EXPORTS.lock().unwrap();
     let exports = exports.get_or_insert_with(HashMap::new);
+    if let Some(&token) = tokens.get(&object) {
+        exports.insert(token, export);
+        return Ok(token);
+    }
+    let mut token = [0u8; 64];
     for _ in 0..8 {
         getrandom::fill(&mut token).map_err(|_| 999)?;
         if let std::collections::hash_map::Entry::Vacant(entry) = exports.entry(token) {
             entry.insert(export);
+            tokens.insert(object, token);
             return Ok(token);
         }
     }
@@ -166,6 +199,14 @@ fn remove_ipc_handle(token: &[u8; 64]) {
     }
 }
 
+/// Withdraw the token of an `object` its session has freed or destroyed, so the
+/// token stops naming it and the entry does not outlive it.
+fn withdraw_ipc_handle(tokens: &mut HashMap<u64, [u8; 64]>, object: u64) {
+    if let Some(token) = tokens.remove(&object) {
+        remove_ipc_handle(&token);
+    }
+}
+
 /// Install or clear the clone worker's tensor-bundle sink.
 #[cfg(unix)]
 pub fn set_tensor_bundle_publisher(publisher: Option<Arc<TensorBundlePublisher>>) {
@@ -176,7 +217,7 @@ pub fn set_tensor_bundle_publisher(publisher: Option<Arc<TensorBundlePublisher>>
 /// the golden's `CUfunction` (re-resolved in the worker); `params` are the raw
 /// bytes of each kernel argument in declaration order (address-preserving fork
 /// keeps device pointers valid verbatim, so they are copied, not translated).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct GraphKernelNode {
     pub func: u64,
     pub grid: [u32; 3],
@@ -188,7 +229,7 @@ pub struct GraphKernelNode {
 /// M3b: a captured CUDA graph reduced to kernel nodes + dependency edges, so a
 /// clone worker can rebuild it in its own context. `edges` are `(from, to)`
 /// indices into `nodes` (from runs before to).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct GraphSer {
     pub nodes: Vec<GraphKernelNode>,
     pub edges: Vec<(u32, u32)>,
@@ -207,6 +248,15 @@ pub trait Backend: Send {
     fn begin_session(&mut self, _resume_token: u64) -> u64 {
         0
     }
+    /// The connection is over: destroy the cuBLAS / cuDNN objects it created
+    /// through [`Backend::lib_call`] and left behind, while the memory, streams
+    /// and contexts they refer to are still there.
+    fn release_library_objects(&mut self) {}
+    /// The connection is over and its session objects are reclaimed: release
+    /// what the backend itself holds in the connection's contexts (pinned
+    /// staging, host registrations, loaded libraries) while those are alive.
+    /// The contexts the session created are destroyed right after.
+    fn end_session(&mut self) {}
     fn device_get_count(&mut self) -> CuResult<i32>;
     fn device_get_name(&mut self, device: i32) -> CuResult<String>;
     fn device_total_mem(&mut self, device: i32) -> CuResult<u64>;
@@ -223,6 +273,12 @@ pub trait Backend: Send {
     fn ctx_set_current(&mut self, _ctx: u64) -> CuResult<()> {
         Err(CUDA_ERROR_NOT_SUPPORTED)
     }
+    /// The context current on this connection's serving thread, 0 for none:
+    /// the one a stream, event or module created now belongs to and is freed
+    /// with (see `RetiredContext`). Only the backend can tell:
+    /// destroying the current context makes the one under it current again,
+    /// and a clone worker binds its context before any session exists.
+    fn ctx_get_current(&mut self) -> u64;
     fn ctx_enable_peer_access(&mut self, _peer_ctx: u64, _flags: u32) -> CuResult<()> {
         Err(CUDA_ERROR_NOT_SUPPORTED)
     }
@@ -232,6 +288,10 @@ pub trait Backend: Send {
     fn ctx_get_stream_priority_range(&mut self) -> CuResult<(i32, i32)>;
     fn primary_ctx_retain(&mut self, device: i32) -> CuResult<u64>;
     fn primary_ctx_release(&mut self, device: i32) -> CuResult<()>;
+    /// Whether `device`'s primary context exists, i.e. the process still
+    /// holds a reference on it. A backend that cannot tell says it does not,
+    /// so that nothing created in it is trusted after a release.
+    fn primary_ctx_active(&mut self, device: i32) -> bool;
     fn module_load_data(&mut self, image: &[u8]) -> CuResult<u64>;
     fn module_get_function(&mut self, module: u64, name: &str) -> CuResult<u64>;
     fn module_get_global(&mut self, _module: u64, _name: &str) -> CuResult<(u64, u64)> {
@@ -510,8 +570,16 @@ pub trait Backend: Send {
     /// by the embedder. Guest RAM is usually split around the 4 GiB PCI hole.
     fn set_guest_ram(&mut self, _regions: Vec<(u64, u64, u64)>) {}
     /// Fork-CLONE variant: `regions` are the clone's own (gpa, host_va, len);
-    /// the backend reaches its LIVE pages through /proc/<pid>/mem. Default no-op.
-    fn set_guest_ram_procmem(&mut self, _pid: u32, _regions: Vec<(u64, u64, u64)>) -> bool {
+    /// the backend reaches its LIVE pages through `mem`, that process's open
+    /// /proc/<pid>/mem. The embedder opens it, while it can still verify whose
+    /// memory it is, and hands over the descriptor rather than the pid: a pid
+    /// is reused, a descriptor keeps naming the one address space. Returns
+    /// whether the backend took it. Default no-op.
+    fn set_guest_ram_procmem(
+        &mut self,
+        _mem: std::fs::File,
+        _regions: Vec<(u64, u64, u64)>,
+    ) -> bool {
         false
     }
     /// Zero-copy H2D from guest RAM: gather `segments` and DMA to `dptr`.
@@ -713,19 +781,22 @@ struct Session {
     current_context: u64,
     streams: HashMap<u64, u64>,
     events: HashMap<u64, u64>,
+    /// Pool ids → raw `CUmemoryPool`. An id can outlast its pool, which another
+    /// connection may have created and destroyed: see [`WORKER_MEM_POOLS`].
     mem_pools: HashMap<u64, u64>,
     owned_mem_pools: std::collections::HashSet<u64>,
     cublas_handles: HashMap<u64, u64>,
-    /// Guest-minted virtual graph/exec handles → real (bit-63 tagged). The guest
-    /// invents stable handles and the host maps them after successful capture /
-    /// instantiation. Shared via
+    /// Guest-minted virtual graph/exec handles → (kind, real) (bit-63 tagged).
+    /// The guest invents stable handles and the host maps them after successful
+    /// capture / instantiation. Shared via
     /// [`GRAPH_HANDOFF`] so a fork clone inherits a snapshot of its parent's
     /// captured graphs (the reals are context-scoped, valid across connections).
-    graph_vhandles: std::sync::Arc<std::sync::Mutex<HashMap<u64, u64>>>,
-    /// Real graph/exec handles THIS session created (not inherited). Only these
-    /// are destroyed on reclaim — mirrors `owned_modules`, so a clone dropping
-    /// never frees a graph its (still-live) parent handed it.
-    owned_graph_reals: std::collections::HashSet<u64>,
+    graph_vhandles: std::sync::Arc<GraphVhMap>,
+    /// Real graph/exec handles THIS session created (not inherited), each with
+    /// the kind it was created as. Only these are destroyed on reclaim — mirrors
+    /// `owned_modules`, so a clone dropping never frees a graph its (still-live)
+    /// parent handed it.
+    owned_graph_reals: HashMap<u64, GraphKind>,
     /// Live resources this connection created, reclaimed when it ends —
     /// a guest that dies mid-run must not leak GPU memory (device
     /// allocations are the multi-GB hazard; modules/streams/events are
@@ -746,9 +817,17 @@ struct Session {
     owned_modules: std::collections::HashSet<u64>,
     owned_streams: std::collections::HashSet<u64>,
     owned_events: std::collections::HashSet<u64>,
+    /// Raw contexts this session made with `CtxCreate` and has not destroyed.
+    /// Kept apart from `contexts`, which also names the shared primary
+    /// contexts (released through `primary_retains`, never destroyed).
+    owned_contexts: std::collections::HashSet<u64>,
     primary_retains: HashMap<i32, u32>,
     peer_contexts: HashMap<i32, u64>,
-    ipc_exports: Vec<[u8; 64]>,
+    /// Exported allocation (dptr) → its token in [`IPC_EXPORTS`]. One token per
+    /// live allocation however often it is exported, withdrawn when it is freed.
+    ipc_exported_mem: HashMap<u64, [u8; 64]>,
+    /// Exported event (raw) → its token, under the same rule.
+    ipc_exported_events: HashMap<u64, [u8; 64]>,
     /// Imported pointer → (bytes, requires cuIpcCloseMemHandle). Same-context
     /// opens borrow the producer's raw object and must not close it.
     ipc_opened_mem: HashMap<u64, (u64, bool)>,
@@ -794,6 +873,9 @@ struct Session {
     /// alternative to node-by-node graph rebuild, which can't reconstruct
     /// library-API (cuBLAS) kernels or non-kernel nodes.
     capture_rec: Option<(u64, Vec<Vec<u8>>)>,
+    /// What `capture_rec` holds so far, in [`replay_op_bytes`], charged
+    /// against [`CAPTURE_REPLAY_MAX_BYTES`].
+    capture_rec_bytes: usize,
     /// Capture roots currently active while recording clone replay logs. A single log
     /// can safely absorb opaque library calls only while this set has one item.
     capture_rec_roots: std::collections::HashSet<u64>,
@@ -816,9 +898,17 @@ struct Session {
 /// Free everything a finished connection still owns. Failures are ignored —
 /// the driver may already have reclaimed (context destruction, device reset).
 fn reclaim_session(sess: &mut Session, b: &mut dyn Backend) {
-    for token in std::mem::take(&mut sess.ipc_exports) {
+    for token in std::mem::take(&mut sess.ipc_exported_mem)
+        .into_values()
+        .chain(std::mem::take(&mut sess.ipc_exported_events).into_values())
+    {
         remove_ipc_handle(&token);
     }
+    // Library handles first: they refer to the memory and streams freed below.
+    for (_, handle) in std::mem::take(&mut sess.cublas_handles) {
+        let _ = b.cublas_destroy(handle);
+    }
+    b.release_library_objects();
     for (dptr, (_, needs_close)) in std::mem::take(&mut sess.ipc_opened_mem) {
         if needs_close {
             let _ = b.ipc_close_mem_handle(dptr);
@@ -826,7 +916,7 @@ fn reclaim_session(sess: &mut Session, b: &mut dyn Backend) {
     }
     for (event, needs_destroy) in std::mem::take(&mut sess.ipc_opened_events) {
         if let Some(raw) = sess.events.remove(&event) {
-            if needs_destroy {
+            if needs_destroy && worker_handle_take_own(&WORKER_EVENTS, raw) {
                 let _ = b.event_destroy(raw);
             }
         }
@@ -837,17 +927,40 @@ fn reclaim_session(sess: &mut Session, b: &mut dyn Backend) {
         }
     }
     for (d, _size) in std::mem::take(&mut sess.owned_dptrs) {
-        let _ = b.mem_free(d);
+        if device_range_take_own(RangeKind::Allocation, d) {
+            let _ = b.mem_free(d);
+        }
     }
     for pool in std::mem::take(&mut sess.owned_mem_pools) {
-        let _ = b.mem_pool_destroy(pool);
+        if worker_handle_take_own(&WORKER_MEM_POOLS, pool) {
+            let _ = b.mem_pool_destroy(pool);
+        }
     }
     // VMM teardown order: unmap, release physical, free reservations.
+    // The fork layout is shared with the process's other channels and can
+    // outlive this session, so forget each range before the driver frees it,
+    // as the explicit `MemUnmap` / `MemAddressFree` do: a clone spawn
+    // re-reserves every range the layout still lists and exports every chunk's
+    // handle. A sibling channel that panicked may have poisoned the lock; the
+    // frees below must run regardless.
+    sess.owned_vmm_maps
+        .retain(|&va, _| device_range_take_own(RangeKind::Mapping, va));
+    sess.owned_vmm_reservations
+        .retain(|&va, _| device_range_take_own(RangeKind::Reservation, va));
+    if !sess.owned_vmm_maps.is_empty() || !sess.owned_vmm_reservations.is_empty() {
+        let mut layout = sess.golden_layout.lock().unwrap_or_else(|e| e.into_inner());
+        for va in sess.owned_vmm_maps.keys() {
+            layout.maps.remove(va);
+        }
+        for va in sess.owned_vmm_reservations.keys() {
+            layout.reservations.remove(va);
+        }
+    }
     for (va, size) in std::mem::take(&mut sess.owned_vmm_maps) {
         let _ = b.mem_unmap(va, size);
     }
     for (h, _size) in std::mem::take(&mut sess.owned_vmm_handles) {
-        if worker_handle_take(&WORKER_VMM_HANDLES, h) {
+        if worker_handle_take_own(&WORKER_VMM_HANDLES, h) {
             let _ = b.mem_release(h);
         }
     }
@@ -855,39 +968,53 @@ fn reclaim_session(sess: &mut Session, b: &mut dyn Backend) {
         let _ = b.mem_address_free(va, size);
     }
     for m in std::mem::take(&mut sess.owned_modules) {
-        if worker_module_take(m) {
+        if worker_handle_take_own(&WORKER_MODULES, m) {
             let _ = b.module_unload(m);
+            let mut layout = sess.golden_layout.lock().unwrap_or_else(|e| e.into_inner());
+            forget_module(&mut layout, m);
         }
     }
     for st in std::mem::take(&mut sess.owned_streams) {
-        if worker_handle_take(&WORKER_STREAMS, st) {
+        if worker_handle_take_own(&WORKER_STREAMS, st) {
             let _ = b.stream_destroy(st);
         }
     }
     for e in std::mem::take(&mut sess.owned_events) {
-        if worker_handle_take(&WORKER_EVENTS, e) {
+        if worker_handle_take_own(&WORKER_EVENTS, e) {
             let _ = b.event_destroy(e);
         }
     }
     // A resume of this session's token from here on copies nothing; one that
     // copied earlier marked what it took (see `graph_handoff_register`).
     sess.graph_vhandles.lock().unwrap().clear();
-    for real in std::mem::take(&mut sess.owned_graph_reals) {
+    for (real, kind) in std::mem::take(&mut sess.owned_graph_reals) {
         // Only reals this session created — never a graph inherited from a
         // still-live parent (those stay in the shared map, owned by the parent),
-        // nor one handed off to a session that can still launch it.
+        // nor one handed off to a session that can still launch it, nor a
+        // template: a clone that inherited only the exec re-instantiates its
+        // template on launch (Path 2), so it stays alive as in `GraphDestroy`.
         // Exec vs graph is unknown here; try exec destroy first, then graph
         // destroy — the wrong one errors harmlessly.
-        if graph_handed_off(real) {
+        if graph_handed_off(real) || template_graph_is(real) {
             continue;
         }
-        let _ = b
-            .graph_exec_destroy(real)
-            .or_else(|_| b.graph_destroy(real));
+        // Each goes to the destroy of the kind it was created as; the driver
+        // is never asked to tell a graph from an exec.
+        let _ = match kind {
+            GraphKind::Exec => b.graph_exec_destroy(real),
+            GraphKind::Graph => b.graph_destroy(real),
+        };
+    }
+    // Contexts go last, once nothing of this connection lives in them: first
+    // what the backend itself keeps there, then the contexts `CtxCreate` made
+    // (nobody can name them once the session is gone), then the primary ones.
+    b.end_session();
+    for ctx in std::mem::take(&mut sess.owned_contexts) {
+        let _ = destroy_context(b, ctx);
     }
     for (device, count) in std::mem::take(&mut sess.primary_retains) {
         for _ in 0..count {
-            let _ = b.primary_ctx_release(device);
+            let _ = release_primary_context(b, device);
         }
     }
 }
@@ -899,13 +1026,25 @@ impl Session {
     }
 }
 
+/// The C type of a graph object in a session's tables. A captured graph
+/// (`CUgraph`) and an instantiated one (`CUgraphExec`) are pointers to
+/// different driver structs that the wire carries as the same `u64`, so the
+/// host must not hand an object of one kind to a call that takes the other:
+/// the driver would read, write or free it as the wrong struct. Mirrors
+/// `VhKind` in `host::gpu` for the library-handle map.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GraphKind {
+    Graph,
+    Exec,
+}
+
 /// Registry of live sessions' `graph_vhandles` maps, keyed by the lineage token
 /// [`Backend::begin_session`] returns. `Weak` refs so a session's entry
 /// evaporates when its connection closes. Parallels the cuBLAS `HANDOFF` in
 /// `host::gpu`, but lives here because graph vhandles are session state (the
 /// generic dispatch owns them, not the concrete GPU backend). A fork clone
 /// resuming a parent token adopts a snapshot of the parent's captured graphs.
-type GraphVhMap = std::sync::Mutex<HashMap<u64, u64>>;
+type GraphVhMap = std::sync::Mutex<HashMap<u64, (GraphKind, u64)>>;
 static GRAPH_HANDOFF: std::sync::Mutex<Option<HashMap<u64, std::sync::Weak<GraphVhMap>>>> =
     std::sync::Mutex::new(None);
 
@@ -955,6 +1094,9 @@ fn template_graph_is(graph: u64) -> bool {
 /// so the owner (see `owned_graph_reals`) must not free one of these while the
 /// other session can still launch it: they are never freed, like templates.
 /// Mirrors `HANDED_OFF` in `host::gpu` for the library-handle map.
+///
+/// Also holds every exec in [`REPLAYED_EXECS`]: each session of a clone worker
+/// that launches the inherited vhandle adopts that one exec.
 static HANDED_OFF_GRAPHS: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
     std::sync::Mutex::new(None);
 
@@ -966,10 +1108,24 @@ fn graph_handed_off(real: u64) -> bool {
         .is_some_and(|s| s.contains(&real))
 }
 
+/// `sess` destroyed for good an exec that went by `names`, so no clone can
+/// inherit it any more: release what `GraphInstantiate` recorded under them to
+/// rebuild it.
+fn forget_destroyed_exec(sess: &Session, names: &[u64]) {
+    let mut layout = sess.golden_layout.lock().unwrap();
+    let mut changed = false;
+    for &vh in names {
+        changed |= layout.forget_exec(vh);
+    }
+    if changed {
+        layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
+    }
+}
+
 /// Copy `resume_token`'s captured-graph map into `dst`, then register `dst`
 /// under `my_token` (the same token the backend minted for cuBLAS handoff, so
 /// both handle families share one lineage). The reals are context-scoped host
-/// handles valid in the shared primary context, so copying vh→real is enough;
+/// handles valid in the shared primary context, so copying vh→(kind, real) is enough;
 /// they are marked [`HANDED_OFF_GRAPHS`] under the parent's map lock (which
 /// its destroys take before deciding to free) so the parent stops freeing them.
 fn graph_handoff_register(dst: &std::sync::Arc<GraphVhMap>, resume_token: u64, my_token: u64) {
@@ -988,7 +1144,12 @@ fn graph_handoff_register(dst: &std::sync::Arc<GraphVhMap>, resume_token: u64, m
                 .lock()
                 .unwrap()
                 .get_or_insert_with(std::collections::HashSet::new)
-                .extend(parent.values().copied().filter(|&real| real != 0));
+                .extend(
+                    parent
+                        .values()
+                        .map(|&(_, real)| real)
+                        .filter(|&real| real != 0),
+                );
             *dst.lock().unwrap() = parent.clone();
         }
     }
@@ -1204,11 +1365,16 @@ struct GoldenLayout {
     /// recorded at the golden's `GraphInstantiate` under Path 3. The worker
     /// rebuilds the graph in its own context and maps both virtual handles to
     /// its rebuilt reals, so the clone's inherited `GraphLaunch` resolves.
-    graphs: Vec<(u64, u64, GraphSer)>,
+    /// An entry is dropped when its exec is destroyed (see
+    /// [`GoldenLayout::forget_exec`]), and execs of one template share its
+    /// snapshot: the guest sizes a graph once, at capture, but can instantiate
+    /// it with a few bytes any number of times.
+    graphs: Vec<(u64, u64, std::sync::Arc<GraphSer>)>,
     /// P3b: capture-replay op-logs, `(graph_vh, exec_vh, ordered op payloads)`.
     /// The worker re-captures the recorded ops in its own context instead of
     /// rebuilding nodes — the only path that reproduces cuBLAS-kernel and
     /// non-kernel graph nodes. Preferred over `graphs` when present for an exec.
+    /// Dropped with the exec, like `graphs`.
     graph_oplogs: Vec<(u64, u64, Vec<Vec<u8>>)>,
     /// P3b: capture recordings finished (EndCapture) but not yet instantiated,
     /// keyed by graph_vh; moved into `graph_oplogs` with the exec_vh at
@@ -1221,10 +1387,39 @@ struct GoldenLayout {
     /// clone's first post-fork cuBLASLt call on a pre-fork handle fails
     /// CUBLAS_STATUS_NOT_INITIALIZED (or worse, dereferences a foreign
     /// pointer). Only context-level creates are recorded; descriptors are
-    /// transient and recreated by the workload itself.
+    /// transient and recreated by the workload itself. Maintained by
+    /// [`record_lib_handle`]: live contexts only, and only the bytes the
+    /// create reads.
     lib_handles: Vec<(u8, u16, u64, Vec<u8>)>,
     /// Host GPU the golden is pinned to — clones must reconstruct on it.
     device_base: i32,
+}
+
+impl GoldenLayout {
+    /// Record the portable form of the graph `exec_vh` was instantiated from.
+    /// Instantiating a template again yields the same nodes, so the new exec
+    /// shares the snapshot its template's last exec recorded.
+    fn record_graph(&mut self, graph: u64, exec_vh: u64, ser: GraphSer) {
+        let ser = self
+            .graphs
+            .iter()
+            .rev()
+            .find(|(g, _, _)| *g == graph)
+            .filter(|(_, _, known)| **known == ser)
+            .map(|(_, _, known)| known.clone())
+            .unwrap_or_else(|| std::sync::Arc::new(ser));
+        self.graphs.push((graph, exec_vh, ser));
+    }
+
+    /// Drop what `GraphInstantiate` recorded for `exec_vh`: the exec was
+    /// destroyed, or its handle now names a new exec, so no clone can inherit
+    /// it. Returns whether the state serialized into a handoff changed.
+    fn forget_exec(&mut self, exec_vh: u64) -> bool {
+        let recorded = self.graphs.len() + self.graph_oplogs.len();
+        self.graphs.retain(|(_, exec, _)| *exec != exec_vh);
+        self.graph_oplogs.retain(|(_, exec, _)| *exec != exec_vh);
+        self.graphs.len() + self.graph_oplogs.len() != recorded
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1232,6 +1427,14 @@ struct ModuleImageStore {
     writable: std::fs::File,
     bytes: u64,
     ranges: HashMap<u64, (u64, u64)>,
+    /// `(fnv64, length)` → offset of every image already appended, so loading
+    /// the same bytes again (a reload by hash, a re-upload, an unload/reload
+    /// cycle) reuses them instead of growing the file.
+    images: HashMap<(u64, u64), u64>,
+    /// Most bytes the file may hold. Nothing in it is reclaimed while the
+    /// layout lives, so past this the layout takes the owned-image fallback
+    /// instead of letting one connection fill the host's temp directory.
+    budget: u64,
 }
 type LayoutCell = std::sync::Mutex<GoldenLayout>;
 static DPTR_HANDOFF: std::sync::Mutex<Option<HashMap<u64, std::sync::Weak<AllocTable>>>> =
@@ -1553,7 +1756,11 @@ pub fn module_handoff_snapshot(
         .collect();
     let streams = g.streams.iter().map(|(&h, &f)| (h, f)).collect();
     let events = g.events.iter().map(|(&h, &f)| (h, f)).collect();
-    let graphs = g.graphs.clone();
+    let graphs = g
+        .graphs
+        .iter()
+        .map(|(graph, exec, ser)| (*graph, *exec, GraphSer::clone(ser)))
+        .collect();
     let lib_handles = g.lib_handles.clone();
     Some((modules, funcs, streams, events, graphs, lib_handles))
 }
@@ -1791,6 +1998,58 @@ pub fn prewarm_clone_worker(b: &mut dyn Backend) {
     );
 }
 
+/// Upper bound on [`GoldenLayout::lib_handles`]. A process holds a handful of
+/// library contexts (one per library, device and thread); every entry costs
+/// each clone worker one library create, so the list must not grow with the
+/// number of creates a guest cares to send.
+const MAX_LIB_HANDLES: usize = 1024;
+
+/// Path 3 bookkeeping for one successful library call: keep
+/// [`GoldenLayout::lib_handles`] equal to the guest's live top-level library
+/// contexts. The guest value is the minted vhandle id (cuBLAS/cuDNN pass it in
+/// args) or the returned raw pointer (cuBLASLt returns it in the output).
+///
+/// Only what the replay needs is kept — the 8-byte id the cuBLAS/cuDNN create
+/// reads, nothing for cuBLASLt — never the request's argument blob, whose
+/// length is the guest's choice up to the frame limit. A destroy drops the
+/// entry again, and a re-create under the same guest value replaces it, as it
+/// replaces the id's mapping.
+fn record_lib_handle(layout: &LayoutCell, lib: u8, func: u16, args: &[u8], out: &[u8]) {
+    let lead = |b: &[u8]| Some(u64::from_le_bytes(b.get(..8)?.try_into().unwrap()));
+    let (guest, create) = match (lib, func) {
+        // cublasCreate_v2 / cudnnCreate: guest-minted id leads args.
+        (1, 0) | (2, 0) => (lead(args), true),
+        // cublasLtCreate: raw host pointer returned to the guest.
+        (4, 11) => (lead(out), true),
+        // cublasDestroy_v2 / cudnnDestroy / cublasLtDestroy: the guest value
+        // recorded at create leads args.
+        (1, 1) | (2, 1) | (4, 12) => (lead(args), false),
+        _ => return,
+    };
+    let Some(h) = guest else { return };
+    let mut layout = layout.lock().unwrap();
+    let before = layout.lib_handles.len();
+    layout
+        .lib_handles
+        .retain(|&(l, _, g, _)| !(l == lib && g == h));
+    let mut changed = layout.lib_handles.len() != before;
+    if create && layout.lib_handles.len() < MAX_LIB_HANDLES {
+        if std::env::var_os("SMOLVM_CUDA_LIB_SEED_DEBUG").is_some() {
+            eprintln!("[lib-rec] lib={lib} func={func} h={h:#x}");
+        }
+        let create_args = if lib == 4 {
+            Vec::new()
+        } else {
+            h.to_le_bytes().to_vec()
+        };
+        layout.lib_handles.push((lib, func, h, create_args));
+        changed = true;
+    }
+    if changed {
+        layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
+    }
+}
+
 /// Replay the golden's top-level library-handle creates in THIS worker's
 /// process. cuBLAS/cuDNN creates carry the guest-minted id in their args, so
 /// the generated dispatch installs id→worker-handle itself; cuBLASLt returns a
@@ -1984,23 +2243,33 @@ thread_local! {
     // Lazy sources: golden module handle → image; golden fn handle → (module, name).
     static MOD_IMAGES: ImageMap = std::cell::RefCell::new(HashMap::new());
     static FUNC_META: MetaMap = std::cell::RefCell::new(HashMap::new());
-    // M2: golden VMM physical handle → THIS worker's handle backing the same VA.
-    // `None` = not a clone worker (raw passthrough). The clone frees inherited
-    // chunks by their GOLDEN handle values; passing one raw into cuMemRelease in
-    // the worker's context SEGFAULTS the driver (SEGV_MAPERR inside cuMemRelease).
-    static VMM_TRANS: std::cell::RefCell<Option<HashMap<u64, u64>>> =
-        const { std::cell::RefCell::new(None) };
-    // M3b: guest virtual graph/exec handle → THIS worker's rebuilt graph/exec.
-    // A clone forked at a graph-capture point inherits the guest's virtual
-    // handles; the golden's reals are context-scoped, so `raw_graph` remaps them
-    // to the worker's rebuilt reals here.
-    static GRAPH_TRANS: HandleMap = std::cell::RefCell::new(HashMap::new());
+    // M3b: guest virtual graph/exec handle → THIS worker's rebuilt graph/exec,
+    // with its kind. A clone forked at a graph-capture point inherits the
+    // guest's virtual handles; the golden's reals are context-scoped, so
+    // `raw_graph` remaps them to the worker's rebuilt reals here.
+    static GRAPH_TRANS: std::cell::RefCell<HashMap<u64, (GraphKind, u64)>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
-/// Install a clone worker's golden→worker VMM physical-handle map (M2). Until
-/// installed, MemMap/MemRelease pass handles through raw (daemon/golden path).
+/// M2: golden VMM physical handle → THIS worker's handle backing the same VA.
+/// `None` = not a clone worker (raw passthrough). The clone frees inherited
+/// chunks by their GOLDEN handle values; passing one raw into cuMemRelease in
+/// the worker's context SEGFAULTS the driver (SEGV_MAPERR inside cuMemRelease).
+/// Process-global: the worker holds each of these allocations once, and a
+/// release consumes its entry for every channel. This was a thread_local
+/// copied into each attached channel, so a clone with two channels could
+/// release (or map after releasing) the same worker handle once per channel.
+static VMM_TRANS: std::sync::Mutex<Option<HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+
+/// Install a clone worker's golden→worker VMM physical-handle map (M2), once,
+/// for every channel the process serves. Until installed, MemMap/MemRelease
+/// pass handles through raw (daemon/golden path).
 pub fn set_vmm_trans(map: HashMap<u64, u64>) {
-    VMM_TRANS.with(|m| *m.borrow_mut() = Some(map));
+    // Live like a handle this worker created, until a channel releases it.
+    for &handle in map.values() {
+        worker_handle_register(&WORKER_VMM_HANDLES, handle, 0);
+    }
+    *VMM_TRANS.lock().unwrap() = Some(map);
 }
 
 /// Address ranges whose reconstructed physical allocation is shared with the
@@ -2146,8 +2415,8 @@ pub fn rebuild_clone_graphs(b: &mut dyn Backend, graphs: Vec<(u64, u64, GraphSer
                 Ok(wexec) => {
                     GRAPH_TRANS.with(|m| {
                         let mut m = m.borrow_mut();
-                        m.insert(graph_vh, wgraph);
-                        m.insert(exec_vh, wexec);
+                        m.insert(graph_vh, (GraphKind::Graph, wgraph));
+                        m.insert(exec_vh, (GraphKind::Exec, wexec));
                     });
                     n += 1;
                 }
@@ -2299,7 +2568,7 @@ fn xlat_mod(b: &mut dyn Backend, golden: u64) -> u64 {
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(golden, w);
-            worker_module_register(w);
+            worker_module_register(w, b.ctx_get_current());
             w
         }
         Err(e) => {
@@ -2368,8 +2637,8 @@ fn xlat_func(b: &mut dyn Backend, golden: u64) -> u64 {
         return golden;
     };
     let wm = xlat_mod(b, gm);
-    if wm == 0 {
-        return 0; // module reload failed; a NULL function errors cleanly
+    if !module_is_live(wm) {
+        return 0; // reload failed or module unloaded; a NULL function errors cleanly
     }
     match b.module_get_function(wm, &name) {
         Ok(w) => {
@@ -2637,6 +2906,8 @@ fn create_module_image_store() -> std::io::Result<ModuleImageStore> {
                     writable: file,
                     bytes: 0,
                     ranges: HashMap::new(),
+                    images: HashMap::new(),
+                    budget: module_cache_budget(),
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -2665,8 +2936,27 @@ fn retain_module_image(layout: &mut GoldenLayout, handle: u64, image: &[u8]) {
         }
     }
     let store = layout.module_image_store.as_mut().unwrap();
-    let offset = store.bytes;
     let length = image.len() as u64;
+    // The same bytes are loaded repeatedly (a reload by hash costs the guest
+    // 50 bytes, a re-upload its length): point the new handle at the copy the
+    // store already holds instead of appending it again.
+    let key = (fnv64(image), length);
+    if let Some(&offset) = store.images.get(&key) {
+        if module_image_store_holds(&store.writable, offset, image) {
+            store.ranges.insert(handle, (offset, length));
+            return;
+        }
+    }
+    let offset = store.bytes;
+    let budget = store.budget;
+    if offset.saturating_add(length) > budget {
+        layout.module_image_store = None;
+        layout.module_image_store_failed = true;
+        eprintln!(
+            "[cuda-module-store] disabled: {length} more bytes would exceed its {budget} byte budget"
+        );
+        return;
+    }
     if let Err(error) = store.writable.write_all(image) {
         layout.module_image_store = None;
         layout.module_image_store_failed = true;
@@ -2674,7 +2964,61 @@ fn retain_module_image(layout: &mut GoldenLayout, handle: u64, image: &[u8]) {
         return;
     }
     store.ranges.insert(handle, (offset, length));
+    store.images.insert(key, offset);
     store.bytes = store.bytes.saturating_add(length);
+}
+
+/// Remember the value the golden set for `attrib` on `function`, for a clone
+/// worker to replay on its re-resolved function. An attribute holds one value,
+/// so a repeated set replaces the earlier one instead of appending: the record
+/// stays bounded by functions × attributes however often a guest sets them.
+fn record_func_attr(layout: &mut GoldenLayout, function: u64, attrib: i32, value: i32) {
+    let attrs = layout.func_attrs.entry(function).or_default();
+    match attrs.iter_mut().find(|(recorded, _)| *recorded == attrib) {
+        Some(slot) => slot.1 = value,
+        None => attrs.push((attrib, value)),
+    }
+}
+
+/// Whether the store already holds exactly `image` at `offset`. The
+/// `(fnv64, length)` index is only a hint: a clone must never be handed
+/// different bytes than the golden loaded.
+#[cfg(target_os = "linux")]
+fn module_image_store_holds(file: &std::fs::File, offset: u64, image: &[u8]) -> bool {
+    use std::os::unix::fs::FileExt as _;
+
+    let mut held = vec![0; image.len().clamp(1, 1 << 20)];
+    let mut at = offset;
+    for chunk in image.chunks(held.len()) {
+        let held = &mut held[..chunk.len()];
+        if file.read_exact_at(held, at).is_err() || *held != *chunk {
+            return false;
+        }
+        at += chunk.len() as u64;
+    }
+    true
+}
+
+/// Path 3: drop an unloaded module from the handoff layout — its image, its
+/// store range and the functions resolved in it — so clones are not handed a
+/// dead module and the layout does not keep every image ever loaded.
+fn forget_module(layout: &mut GoldenLayout, module: u64) {
+    if layout.modules.remove(&module).is_none() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(store) = layout.module_image_store.as_mut() {
+        store.ranges.remove(&module);
+    }
+    let func_attrs = &mut layout.func_attrs;
+    layout.functions.retain(|function, (owner, _)| {
+        let keep = *owner != module;
+        if !keep {
+            func_attrs.remove(function);
+        }
+        keep
+    });
+    layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
 }
 
 /// Mark the allocation containing `dptr` as loaded (H2D-written → read-only
@@ -2709,7 +3053,7 @@ fn cow_one(sess: &mut Session, b: &mut dyn Backend, dptr: u64) {
         let _ = b.memcpy_dtod(cdptr, base, size);
         sess.dptr_trans.push((base, size, cdptr));
         sort_trans(&mut sess.dptr_trans); // xlat binary-searches by base
-        sess.owned_dptrs.insert(cdptr, size);
+        own_allocation(sess, cdptr, size);
         sess.alloc_table
             .lock()
             .unwrap()
@@ -3138,16 +3482,28 @@ pub fn serve_with_options<S: Read + Write>(
     backend: &mut dyn Backend,
     options: ServeOptions,
 ) -> std::io::Result<()> {
+    begin_connection();
     let mut sess = Session {
         vram_limit_bytes: options.vram_limit_bytes,
         fork_pool_size: options.fork_pool_size,
         fork_clone: options.fork_clone,
         ..Session::default()
     };
-    let r = serve_inner(stream, backend, &mut sess);
+    // A panic while serving ends the connection like any other failure, and
+    // must not unwind past the reclaim below: the session's device memory and
+    // context retains would stay with this process, which outlives the
+    // connection. The session and backend are only used to free what the
+    // session recorded, and the panic resumes once that is done.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        serve_inner(stream, backend, &mut sess)
+    }));
     // The connection is over (guest exit, crash, or transport error): free
     // everything it still owns so a dead client can't hold GPU memory.
     reclaim_session(&mut sess, backend);
+    let r = match r {
+        Ok(r) => r,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
     // Module staging and NCCL initialization transiently allocate large host
     // buffers on short-lived serving threads. glibc otherwise keeps those
     // freed arenas resident indefinitely; repeated process groups grew daemon
@@ -3315,21 +3671,41 @@ struct HostRings {
     page_size: usize,
     /// Owns an mmap created for file-backed rings. GPA-backed rings point into
     /// guest RAM and therefore carry no mapping here.
-    _file_mapping: Option<RingFileMapping>,
+    file_mapping: Option<RingFileMapping>,
 }
 
 #[cfg(unix)]
 struct RingFileMapping {
     base: *mut libc::c_void,
     len: usize,
+    /// Registry entry the SIGBUS handler consults (see `GuestFileMap`).
+    entry: &'static GuestFileMap,
 }
 
 #[cfg(not(unix))]
 struct RingFileMapping;
 
+#[cfg(not(unix))]
+impl RingFileMapping {
+    fn lost(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(unix)]
+impl RingFileMapping {
+    fn lost(&self) -> bool {
+        self.entry.lost()
+    }
+}
+
 #[cfg(unix)]
 impl Drop for RingFileMapping {
     fn drop(&mut self) {
+        // Forget the range BEFORE unmapping it: once the VA is free another
+        // mapping can land there, and a fault in that one must not be taken
+        // for ours.
+        self.entry.release();
         // SAFETY: base/len are the exact successful mmap result retained by
         // HostRings, and this owner is constructed only once for that mapping.
         unsafe {
@@ -3351,6 +3727,205 @@ fn ring_layout_ok(page_size: usize, req_n: usize, resp_n: usize, bounce_n: usize
         && (1..=MAX_RING_PAGES).contains(&req_n)
         && (1..=MAX_RING_PAGES).contains(&resp_n)
         && bounce_n <= MAX_BOUNCE_PAGES
+}
+
+/// A host mapping of a file the guest can resize.
+///
+/// Ring files (and the host-file registrations in `gpu.rs`) are regular
+/// tmpfs files in a directory the guest writes to, mapped MAP_SHARED by the
+/// host. The length is checked at open, but a tmpfs file cannot be sealed and
+/// nothing stops the guest from truncating it afterwards: every host access to
+/// a page past the new end of file then raises SIGBUS in the serving process —
+/// the shared daemon, which serves every machine, or the VMM when serving
+/// in-process. Since the shrink cannot be prevented, the fault is made
+/// survivable the way libwayland-server survives a client truncating a wl_shm
+/// pool: each such mapping is registered here, and a SIGBUS whose address
+/// falls inside one is answered by mapping anonymous zero pages over it and
+/// marking it lost. The faulting access retries against private memory, and
+/// the serve loop ends that one connection with an error.
+///
+/// Nodes are never freed (a released one is reused by the next mapping), so
+/// the handler can walk the list without locking.
+#[cfg(unix)]
+pub(crate) struct GuestFileMap {
+    /// Mapping base; 0 while the node is free, `CLAIMED` while being filled.
+    base: std::sync::atomic::AtomicUsize,
+    len: std::sync::atomic::AtomicUsize,
+    lost: std::sync::atomic::AtomicBool,
+    next: std::sync::atomic::AtomicPtr<GuestFileMap>,
+}
+
+#[cfg(unix)]
+static GUEST_FILE_MAPS: std::sync::atomic::AtomicPtr<GuestFileMap> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(unix)]
+impl GuestFileMap {
+    const CLAIMED: usize = usize::MAX;
+
+    /// Register `[base, base + len)` as guest-resizable; installs the SIGBUS
+    /// handler the first time. Call right after a successful mmap.
+    pub(crate) fn register(base: usize, len: usize) -> &'static GuestFileMap {
+        use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+
+        install_sigbus_handler();
+        let mut p = GUEST_FILE_MAPS.load(Ordering::Acquire);
+        // SAFETY: nodes are leaked Boxes, so every published pointer stays
+        // valid for the process lifetime.
+        while let Some(node) = unsafe { p.as_ref() } {
+            if node
+                .base
+                .compare_exchange(0, Self::CLAIMED, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                node.len.store(len, Ordering::Relaxed);
+                node.lost.store(false, Ordering::Relaxed);
+                node.base.store(base, Ordering::Release);
+                return node;
+            }
+            p = node.next.load(Ordering::Acquire);
+        }
+        let node: &'static GuestFileMap = Box::leak(Box::new(GuestFileMap {
+            base: AtomicUsize::new(base),
+            len: AtomicUsize::new(len),
+            lost: AtomicBool::new(false),
+            next: AtomicPtr::new(std::ptr::null_mut()),
+        }));
+        let mut head = GUEST_FILE_MAPS.load(Ordering::Relaxed);
+        loop {
+            node.next.store(head, Ordering::Relaxed);
+            match GUEST_FILE_MAPS.compare_exchange_weak(
+                head,
+                node as *const GuestFileMap as *mut GuestFileMap,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return node,
+                Err(current) => head = current,
+            }
+        }
+    }
+
+    /// Did the guest shrink the file under this mapping? Once true, the
+    /// mapping is anonymous zero memory and no longer shared with the guest.
+    fn lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Forget the mapping. Must precede the munmap of its range.
+    fn release(&self) {
+        self.base.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `release` for an owner that kept only the base (gpu.rs host files).
+    pub(crate) fn release_at(base: usize) {
+        if let Some(node) = Self::find(base) {
+            node.release();
+        }
+    }
+
+    /// The registered mapping containing `addr`, if any. Async-signal-safe:
+    /// atomics only, no allocation, no locks.
+    fn find(addr: usize) -> Option<&'static GuestFileMap> {
+        use std::sync::atomic::Ordering;
+
+        let mut p = GUEST_FILE_MAPS.load(Ordering::Acquire);
+        // SAFETY: see `register`.
+        while let Some(node) = unsafe { p.as_ref() } {
+            let base = node.base.load(Ordering::Acquire);
+            if base != 0 && base != Self::CLAIMED {
+                let len = node.len.load(Ordering::Relaxed);
+                if addr >= base && addr - base < len {
+                    return Some(node);
+                }
+            }
+            p = node.next.load(Ordering::Acquire);
+        }
+        None
+    }
+}
+
+/// The SIGBUS disposition that was in place before `on_sigbus`, chained to
+/// for faults outside a registered mapping (the daemon's crash handler, or
+/// the runtime's stack-overflow handler).
+#[cfg(unix)]
+static PREVIOUS_SIGBUS: std::sync::OnceLock<libc::sigaction> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn install_sigbus_handler() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        // SAFETY: reads the current disposition, then installs a handler
+        // that touches atomics and calls mmap/sigaction only.
+        unsafe {
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGBUS, std::ptr::null(), &mut prev);
+            let _ = PREVIOUS_SIGBUS.set(prev);
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_sigbus as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn si_addr(info: &libc::siginfo_t) -> usize {
+    info.si_addr() as usize
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+unsafe fn si_addr(info: &libc::siginfo_t) -> usize {
+    info.si_addr as usize
+}
+
+/// SIGBUS inside a registered guest-file mapping: replace the mapping with
+/// anonymous zero pages, mark it lost and return so the faulting instruction
+/// retries. Anything else goes to the previous handler.
+#[cfg(unix)]
+unsafe extern "C" fn on_sigbus(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    ctx: *mut libc::c_void,
+) {
+    use std::sync::atomic::Ordering;
+
+    if let Some(map) = info
+        .as_ref()
+        .and_then(|info| GuestFileMap::find(si_addr(info)))
+    {
+        let base = map.base.load(Ordering::Relaxed) as *mut libc::c_void;
+        let len = map.len.load(Ordering::Relaxed);
+        let replaced = libc::mmap(
+            base,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            -1,
+            0,
+        );
+        if replaced == base {
+            map.lost.store(true, Ordering::Release);
+            return;
+        }
+    }
+    match PREVIOUS_SIGBUS.get().copied() {
+        Some(prev) if prev.sa_flags & libc::SA_SIGINFO != 0 => {
+            let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                std::mem::transmute(prev.sa_sigaction);
+            handler(sig, info, ctx);
+        }
+        Some(prev) if prev.sa_sigaction != libc::SIG_DFL && prev.sa_sigaction != libc::SIG_IGN => {
+            let handler: extern "C" fn(libc::c_int) = std::mem::transmute(prev.sa_sigaction);
+            handler(sig);
+        }
+        // Default action: restore it and return; the access re-faults and the
+        // process dies exactly as it did before this handler existed.
+        _ => {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+    }
 }
 
 impl HostRings {
@@ -3384,7 +3959,7 @@ impl HostRings {
             resp: unsafe { crate::ring::Ring::from_pages(resp, ps) },
             bounce,
             page_size: ps,
-            _file_mapping: None,
+            file_mapping: None,
         })
     }
 
@@ -3421,6 +3996,9 @@ impl HostRings {
         if base == libc::MAP_FAILED {
             return Err(1);
         }
+        // The guest can still shrink the file: register the range so a SIGBUS
+        // in it ends this connection instead of the process.
+        let entry = GuestFileMap::register(base as usize, total);
         let pages = |start: usize, n: usize| -> Vec<*mut u8> {
             (0..n)
                 .map(|i| (base as usize + (start + i) * ps) as *mut u8)
@@ -3438,8 +4016,21 @@ impl HostRings {
             resp: unsafe { crate::ring::Ring::from_pages(resp, ps) },
             bounce,
             page_size: ps,
-            _file_mapping: Some(RingFileMapping { base, len: total }),
+            file_mapping: Some(RingFileMapping {
+                base,
+                len: total,
+                entry,
+            }),
         })
+    }
+
+    /// File-backed rings only: the guest shrank the ring file and the pages
+    /// now hold private zero memory, so nothing read from or written to them
+    /// reaches the guest any more.
+    fn lost(&self) -> bool {
+        self.file_mapping
+            .as_ref()
+            .is_some_and(RingFileMapping::lost)
     }
 
     /// Copy an oversized response into the bounce buffer. Returns false when
@@ -3467,9 +4058,12 @@ const STALLED_PARKS: u32 = 64;
 /// doorbell. The ring header is guest memory, so a guest can make it claim a
 /// record forever; past [`STALLED_PARKS`] such claims the wait sleeps on the
 /// doorbell with the parked flag left set, so a real publish still kicks and a
-/// guest that has gone is noticed. `None` when the guest closed the socket.
+/// guest that has gone is noticed. `None` when the guest closed the socket. An
+/// error when the ring's memory is `lost` (see [`HostRings::lost`]): nothing
+/// the guest publishes can arrive there any more.
 fn next_request<S: Read>(
     ring: &crate::ring::Ring,
+    lost: impl Fn() -> bool,
     stream: &mut S,
 ) -> std::io::Result<Option<(Vec<u8>, u32)>> {
     let mut stalled = 0u32;
@@ -3487,6 +4081,9 @@ fn next_request<S: Read>(
             }
             ring.park_regardless();
         }
+        if lost() {
+            return Err(ring_file_lost());
+        }
         stalled = 0;
         let mut byte = [0u8; 1];
         match stream.read(&mut byte) {
@@ -3498,30 +4095,37 @@ fn next_request<S: Read>(
     }
 }
 
-/// How long a chunked response waits for the guest to free the bounce pages.
-const CONTINUE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Why a connection ends whose ring file the guest shrank.
+fn ring_file_lost() -> std::io::Error {
+    eprintln!("[ring-file] guest shrank the ring file; closing the connection");
+    std::io::Error::other("ring: file rings lost (guest shrank the ring file)")
+}
 
-/// The guest's continue record during a chunked response. The guest posts it
-/// without a doorbell, so this polls: briefly hot, then backing off to short
-/// sleeps, and gives up after [`CONTINUE_DEADLINE`] rather than holding a
-/// thread for a guest that stopped or went away.
-fn await_continue(ring: &crate::ring::Ring) -> std::io::Result<(Vec<u8>, u32)> {
+/// How long a response waits for the guest to make room for it.
+const RESPONSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Wait until `attempt` succeeds, for what the guest does to the rings without
+/// a doorbell while a response is sent: draining the completion ring, posting
+/// the continue record of a chunked one. Polls briefly hot, then backs off to
+/// short sleeps, and gives up after [`RESPONSE_DEADLINE`] rather than holding
+/// a thread for a guest that stopped or went away.
+fn wait_on_guest<T>(mut attempt: impl FnMut() -> std::io::Result<Option<T>>) -> std::io::Result<T> {
     for _ in 0..20_000 {
-        if let Some(rec) = ring.try_pop() {
-            return Ok(rec);
+        if let Some(done) = attempt()? {
+            return Ok(done);
         }
         std::hint::spin_loop();
     }
     let started = std::time::Instant::now();
     let mut nap = std::time::Duration::from_micros(10);
     loop {
-        if let Some(rec) = ring.try_pop() {
-            return Ok(rec);
+        if let Some(done) = attempt()? {
+            return Ok(done);
         }
-        if started.elapsed() >= CONTINUE_DEADLINE {
+        if started.elapsed() >= RESPONSE_DEADLINE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "ring: no continue record from the guest",
+                "ring: the guest stopped taking a response",
             ));
         }
         std::thread::sleep(nap);
@@ -3653,10 +4257,15 @@ fn serve_rings<S: Read + Write>(
         fn rings_take_parked(rings: &HostRings) -> bool {
             rings.resp.take_parked()
         }
-        if bytes.len() <= crate::ring::INLINE_MAX {
-            while !rings.resp.try_push(bytes, 0) {
-                std::hint::spin_loop(); // guest drains sync responses promptly
+        // A step that is still waiting ends when the ring file is lost.
+        fn or_lost<T>(rings: &HostRings, step: Option<T>) -> std::io::Result<Option<T>> {
+            if step.is_none() && rings.lost() {
+                return Err(ring_file_lost());
             }
+            Ok(step)
+        }
+        if bytes.len() <= crate::ring::INLINE_MAX {
+            wait_on_guest(|| or_lost(rings, rings.resp.try_push(bytes, 0).then_some(())))?;
             return kick(stream);
         }
         let cap = rings.bounce.len() * rings.page_size;
@@ -3670,14 +4279,14 @@ fn serve_rings<S: Read + Write>(
             let mut hdr = [0u8; 16];
             hdr[..8].copy_from_slice(&(total as u64).to_le_bytes());
             hdr[8..].copy_from_slice(&(chunk as u64).to_le_bytes());
-            while !rings.resp.try_push(&hdr, LEN_INDIRECT) {
-                std::hint::spin_loop();
-            }
+            wait_on_guest(|| {
+                or_lost(rings, rings.resp.try_push(&hdr, LEN_INDIRECT).then_some(()))
+            })?;
             kick(stream)?;
             off += chunk;
             if off < total {
                 // Await the guest's continue record before refilling.
-                let (p, f) = await_continue(&rings.req)?;
+                let (p, f) = wait_on_guest(|| or_lost(rings, rings.req.try_pop()))?;
                 if f & LEN_INDIRECT == 0 || p != [0xFF; 16] {
                     return Err(std::io::Error::other("ring: expected continue"));
                 }
@@ -3691,7 +4300,7 @@ fn serve_rings<S: Read + Write>(
             Some(rec) => rec,
             // Adaptive wait: spin briefly, then park and block on a doorbell
             // byte from the guest.
-            None => match next_request(&rings.req, &mut stream)? {
+            None => match next_request(&rings.req, || rings.lost(), &mut stream)? {
                 Some(rec) => rec,
                 None => return Ok(()), // guest closed
             },
@@ -3710,7 +4319,14 @@ fn serve_rings<S: Read + Write>(
             }
             let total = u64::from_le_bytes(payload[..8].try_into().unwrap()) as usize;
             let chunk = u64::from_le_bytes(payload[8..16].try_into().unwrap()) as usize;
-            if total > crate::proto::MAX_MSG || chunk > rings.bounce.len() * rings.page_size {
+            // Bound what is copied, not only what is declared: the chunk must
+            // fit the bounce pages and what is left of the frame, so `pending`
+            // never grows past `total` (and thus MAX_MSG). The bounce area is
+            // guest-sized, so it is no cap on its own.
+            if total > crate::proto::MAX_MSG
+                || chunk > rings.bounce.len() * rings.page_size
+                || chunk > total.saturating_sub(pending.len())
+            {
                 return Err(std::io::Error::other("ring: oversized chunk"));
             }
             // Every chunk of a frame names the size the first one declared, and
@@ -4044,6 +4660,34 @@ fn optrace_write(line: &str, status: i32) {
     }
 }
 
+/// P3b: what one recorded op costs the host: its wire bytes plus the `Vec`
+/// that owns them, so a flood of tiny ops is charged for what it really holds.
+fn replay_op_bytes(op: &[u8]) -> usize {
+    op.len() + std::mem::size_of::<Vec<u8>>()
+}
+
+/// P3b: park a finished capture's replay log under `graph_vh` until
+/// GraphInstantiate pairs it with an exec. A layout retains at most
+/// [`CAPTURE_REPLAY_MAX_BYTES`] of logs, parked and promoted together, or a
+/// guest reaches with many small captures what one large capture may not
+/// hold. Returns false, dropping the log, when it does not fit.
+fn park_capture_oplog(layout: &mut GoldenLayout, graph_vh: u64, log: Vec<Vec<u8>>) -> bool {
+    let retained: usize = layout
+        .pending_oplogs
+        .values()
+        .chain(layout.graph_oplogs.iter().map(|(_, _, ops)| ops))
+        .chain(std::iter::once(&log))
+        .flatten()
+        .map(|op| replay_op_bytes(op))
+        .sum();
+    if retained > CAPTURE_REPLAY_MAX_BYTES {
+        return false;
+    }
+    layout.pending_oplogs.insert(graph_vh, log);
+    layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
+    true
+}
+
 /// P3b: which requests belong INSIDE a capture window and must be recorded for
 /// clone re-capture. Work-issuing ops only — handle bookkeeping (create/destroy)
 /// and queries stay out of the graph. `CublasSetStream` is included so a
@@ -4367,9 +5011,19 @@ fn execute_auto_graph_segment(
     if reqs.iter().any(|req| !auto_graph_capturable(req)) {
         return Err(CUDA_ERROR_INVALID_VALUE);
     }
-    let Some(root) = reqs.iter().find_map(request_stream) else {
-        // Opaque library-only sequences do not expose a launch stream. Keep
-        // their behavior eager instead of guessing at library handle state.
+    // A library call works through an opaque handle whose stream the capture
+    // redirect cannot reach: its work would escape the graph, and a set-stream
+    // call would leave the handle on the private capture stream after it is
+    // destroyed. Keep such segments, and library-only sequences that expose no
+    // launch stream, eager instead of guessing at library handle state.
+    let has_lib_call = reqs
+        .iter()
+        .any(|req| matches!(req, Request::LibCall { .. }));
+    let Some(root) = reqs
+        .iter()
+        .find_map(request_stream)
+        .filter(|_| !has_lib_call)
+    else {
         return execute_auto_graph_eager(sess, b, &reqs);
     };
     let launch_stream = segment_stream(sess, root)?;
@@ -4553,12 +5207,63 @@ fn execute_auto_graph_segment(
 }
 
 fn retain_primary_context(sess: &mut Session, b: &mut dyn Backend, device: i32) -> CuResult<u64> {
-    let raw = b.primary_ctx_retain(device)?;
+    let raw = {
+        // Never between the release and the question in
+        // `release_primary_context`.
+        let mut primary = PRIMARY_CONTEXTS.lock().unwrap();
+        let raw = b.primary_ctx_retain(device)?;
+        let entry = primary
+            .get_or_insert_with(HashMap::new)
+            .entry(device)
+            .or_insert((raw, 0));
+        entry.0 = raw;
+        entry.1 += 1;
+        raw
+    };
     sess.primary_contexts.insert(device, raw);
     sess.context_devices.insert(raw, device);
     *sess.primary_retains.entry(device).or_insert(0) += 1;
     sess.current_context = raw;
     Ok(raw)
+}
+
+/// Destroy a context a session created, and with it every handle of it.
+fn destroy_context(b: &mut dyn Backend, ctx: u64) -> CuResult<()> {
+    let handles = RetiredContext::retire(ctx);
+    let destroyed = b.ctx_destroy(ctx);
+    if destroyed.is_err() {
+        handles.kept();
+    }
+    destroyed
+}
+
+/// Drop one reference on `device`'s primary context. The context is shared by
+/// every session of the process and the driver destroys it with the last
+/// reference, whichever session held it, so ask the driver whether it is
+/// still there rather than count this session's own references. A retain on
+/// another connection between the release and that question would bring up a
+/// new primary context and hide that the old one is gone, so
+/// `PRIMARY_CONTEXTS` stays locked across both, as it is across a retain.
+fn release_primary_context(b: &mut dyn Backend, device: i32) -> CuResult<()> {
+    let mut primary = PRIMARY_CONTEXTS.lock().unwrap();
+    let contexts = primary.get_or_insert_with(HashMap::new);
+    // The driver cannot destroy it while another session holds a reference, so
+    // only what may be the last one takes the handles out of use.
+    let last = match contexts.get_mut(&device) {
+        Some((ctx, references)) => {
+            *references = references.saturating_sub(1);
+            (*references == 0).then_some(*ctx)
+        }
+        None => None,
+    };
+    let handles = RetiredContext::retire(last.unwrap_or(0));
+    let released = b.primary_ctx_release(device);
+    if last.is_some() && !b.primary_ctx_active(device) {
+        contexts.remove(&device);
+    } else {
+        handles.kept();
+    }
+    released
 }
 
 /// Return a retained primary context without changing its reference count when
@@ -4581,13 +5286,53 @@ fn ensure_primary_context(sess: &mut Session, b: &mut dyn Backend, device: i32) 
 /// inherited exec vhandle. Clone workers serve several sessions (one per
 /// guest channel) that each adopt the same oplogs at resume — the registry
 /// makes the re-capture happen once per process, with later sessions just
-/// adopting the finished exec.
+/// adopting the finished exec. An entry is never removed, so the exec it names
+/// belongs to the process and no adopting session may free it (see
+/// `replayed_exec_put`).
 static REPLAYED_EXECS: std::sync::Mutex<Option<HashMap<u64, u64>>> = std::sync::Mutex::new(None);
 
 /// Process-global golden-module → reloaded-module map (see `xlat_mod`). Safe
 /// as a process global: golden handles are raw host pointers (unique), and a
 /// clone worker owns exactly one CUDA context.
 static MOD_TRANS_GLOBAL: std::sync::Mutex<Option<HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+
+/// One kind of raw handle this worker created in its own context: every live
+/// handle, with the number of requests in flight that resolved it. A handle
+/// is a host pointer the driver dereferences, and each connection is served
+/// on its own thread, so "live" has to hold from the check to the end of the
+/// driver call: a request counts as a user of what it resolves until it is
+/// done ([`HandleUses`]), and a destroy waits for the other users to finish
+/// ([`worker_handle_take`], [`RetiredContext`]).
+struct WorkerHandles {
+    live: std::sync::Mutex<std::collections::BTreeMap<u64, HandleUse>>,
+    /// Signalled when a request lets go of a handle a destroy is waiting for.
+    unused: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct HandleUse {
+    /// The context the handle was created in ([`Backend::ctx_get_current`] at
+    /// the time), which the driver frees it with: it stops being live when
+    /// that context is destroyed. 0 is a handle that is not freed with one.
+    owner: u64,
+    /// Requests in flight that resolved the handle for a driver call.
+    users: usize,
+    /// Claimed by a destroy: refused to new requests, freed once unused.
+    retired: bool,
+    /// The connection that created the handle (see [`CONNECTION`]). Any one may
+    /// destroy it by name; a connection's own cleanup frees only what is still
+    /// its own, as the driver reuses the address of a destroyed handle.
+    creator: u64,
+}
+
+impl WorkerHandles {
+    const fn new() -> Self {
+        Self {
+            live: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            unused: std::sync::Condvar::new(),
+        }
+    }
+}
 
 /// Handles of modules THIS worker process loaded into ITS OWN context, across
 /// every channel. A `ModuleUnload` whose resolved handle is NOT in here is a
@@ -4596,45 +5341,182 @@ static MOD_TRANS_GLOBAL: std::sync::Mutex<Option<HashMap<u64, u64>>> = std::sync
 /// would deref a pointer valid only in another context, SIGSEGV-ing the driver.
 /// Process-global (not per-session) so a module loaded on one channel unloads
 /// correctly from another (no leak) while foreign handles are never touched.
-static WORKER_MODULES: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
-    std::sync::Mutex::new(None);
+static WORKER_MODULES: WorkerHandles = WorkerHandles::new();
 /// Streams and events this worker created in its OWN context — same rationale as
 /// WORKER_MODULES: `cuStreamDestroy`/`cuEventDestroy` on a golden-/foreign-context
 /// handle the clone inherited via COW would deref a pointer valid only in another
 /// context. Process-global so a create on one channel destroys correctly from
 /// another (no leak) while foreign handles are skipped.
-static WORKER_STREAMS: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
-    std::sync::Mutex::new(None);
-static WORKER_EVENTS: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
-    std::sync::Mutex::new(None);
+static WORKER_STREAMS: WorkerHandles = WorkerHandles::new();
+static WORKER_EVENTS: WorkerHandles = WorkerHandles::new();
 /// Physical VMM allocations (`cuMemCreate` handles) this worker created, same
 /// rationale and scope as WORKER_STREAMS: a raw handle on the wire is valid on
 /// every channel of the process, never outside it.
-static WORKER_VMM_HANDLES: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
-    std::sync::Mutex::new(None);
+static WORKER_VMM_HANDLES: WorkerHandles = WorkerHandles::new();
 /// Modules `cuLibraryGetModule` handed out (see `host/gpu.rs`): usable like a
 /// module this worker loaded, but owned by their library, so kept out of
 /// WORKER_MODULES — a `ModuleUnload` must not `cuModuleUnload` them.
-static LIBRARY_MODULES: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
+static LIBRARY_MODULES: WorkerHandles = WorkerHandles::new();
+/// Memory pools this worker created, and the devices' default pools, which the
+/// driver never frees. A device's current pool is process-wide state, so a
+/// session can hold an id for a pool another one created.
+static WORKER_MEM_POOLS: WorkerHandles = WorkerHandles::new();
+/// Libraries this worker loaded and not yet unloaded (see `host/gpu.rs`): a
+/// kernel is freed with its library, so launching one uses the library.
+static WORKER_LIBRARIES: WorkerHandles = WorkerHandles::new();
+
+/// The primary context last retained on each device and the references this
+/// process's sessions hold on it, for [`release_primary_context`] to retire
+/// its handles when the driver destroys it.
+static PRIMARY_CONTEXTS: std::sync::Mutex<Option<HashMap<i32, (u64, u64)>>> =
     std::sync::Mutex::new(None);
 
-/// Record a handle this worker just created in its own context.
-fn worker_handle_register(reg: &std::sync::Mutex<Option<std::collections::HashSet<u64>>>, h: u64) {
-    reg.lock()
+/// What a guest names by device address, kept apart in [`DEVICE_RANGES`]: the
+/// driver puts a mapping at the address of its reservation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RangeKind {
+    Allocation,
+    Mapping,
+    Reservation,
+}
+
+/// The device memory sessions of this process hold, with the connection that
+/// got each. One connection may free what another allocated, and the driver
+/// hands the address out again, so a session's own record of an address does
+/// not say that what is there now is still its own.
+#[allow(clippy::type_complexity)]
+static DEVICE_RANGES: std::sync::Mutex<Option<HashMap<(RangeKind, u64), u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Record what this thread's connection just got from the driver at `address`.
+fn device_range_register(kind: RangeKind, address: u64) {
+    let creator = CONNECTION.with(|connection| connection.get());
+    DEVICE_RANGES
+        .lock()
         .unwrap()
-        .get_or_insert_with(std::collections::HashSet::new)
-        .insert(h);
+        .get_or_insert_with(HashMap::new)
+        .insert((kind, address), creator);
+}
+
+/// Forget what is at `address`. Called ahead of the driver call that frees it:
+/// from then on the address may be another connection's.
+fn device_range_forget(kind: RangeKind, address: u64) {
+    if let Some(ranges) = DEVICE_RANGES.lock().unwrap().as_mut() {
+        ranges.remove(&(kind, address));
+    }
+}
+
+/// [`device_range_forget`] for a connection's cleanup: true iff what is at
+/// `address` is still what this connection got there.
+fn device_range_take_own(kind: RangeKind, address: u64) -> bool {
+    let creator = CONNECTION.with(|connection| connection.get());
+    let mut ranges = DEVICE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ranges) = ranges.as_mut() else {
+        return false;
+    };
+    let own = ranges.get(&(kind, address)) == Some(&creator);
+    if own {
+        ranges.remove(&(kind, address));
+    }
+    own
+}
+
+/// Record a device allocation the session made, to be freed with it.
+fn own_allocation(sess: &mut Session, dptr: u64, bytes: u64) {
+    device_range_register(RangeKind::Allocation, dptr);
+    sess.owned_dptrs.insert(dptr, bytes);
+}
+
+thread_local! {
+    /// The connection this thread serves, from its first request to the end of
+    /// its cleanup. Never reused; 0 outside of one.
+    static CONNECTION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Make this thread serve a connection of its own.
+fn begin_connection() {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    CONNECTION.with(|connection| connection.set(id));
+}
+
+thread_local! {
+    /// How deep `dispatch` is nested on this thread.
+    static DISPATCH_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The handles this thread's requests have resolved so far, each with the
+    /// depth it was resolved at (see [`HandleUses`]).
+    static HANDLE_USES: std::cell::RefCell<Vec<(usize, &'static WorkerHandles, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Held by `dispatch` for the length of one request. Every raw handle the
+/// request resolves ([`worker_handle_use`]) stays in use until this
+/// `dispatch` returns, i.e. until every driver call made with it has
+/// returned. The requests a graph segment or a capture replay dispatches end
+/// only their own uses, so the stream their parent resolved before them is
+/// still held when the graph is launched on it after them.
+struct HandleUses;
+
+impl HandleUses {
+    fn begin() -> Self {
+        DISPATCH_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        HandleUses
+    }
+}
+
+impl Drop for HandleUses {
+    fn drop(&mut self) {
+        let depth = DISPATCH_DEPTH.with(|depth| depth.replace(depth.get() - 1));
+        let done = HANDLE_USES.with(|uses| {
+            let mut uses = uses.borrow_mut();
+            let own = uses.partition_point(|&(at, ..)| at < depth);
+            uses.split_off(own)
+        });
+        for (_, reg, h) in done {
+            if let Some(handle) = reg.live.lock().unwrap().get_mut(&h) {
+                handle.users -= 1;
+                if handle.retired {
+                    reg.unused.notify_all();
+                }
+            }
+        }
+    }
+}
+
+/// Record a handle this worker just created in its own context `ctx`.
+fn worker_handle_register(reg: &'static WorkerHandles, h: u64, ctx: u64) {
+    let creator = CONNECTION.with(|connection| connection.get());
+    // A default pool is recorded again each time a guest asks for it.
+    reg.live
+        .lock()
+        .unwrap()
+        .entry(h)
+        .or_insert_with(|| HandleUse {
+            creator,
+            ..HandleUse::default()
+        })
+        .owner = ctx;
 }
 
 /// True iff this worker created `h` and has not destroyed it since. Raw
 /// handles on the wire are host pointers, and the driver dereferences rather
 /// than validates them, so a guest value must pass this before it is handed
 /// to libcuda: a forged or already-freed value is refused as INVALID_HANDLE.
-fn worker_handle_live(
-    reg: &std::sync::Mutex<Option<std::collections::HashSet<u64>>>,
-    h: u64,
-) -> bool {
-    reg.lock().unwrap().as_ref().is_some_and(|s| s.contains(&h))
+/// The request being dispatched becomes a user of the handle, which keeps a
+/// destroy on another connection from freeing it under the driver call. A
+/// call made outside a request (worker start-up) is only checked: nothing
+/// would end its use.
+fn worker_handle_use(reg: &'static WorkerHandles, h: u64) -> bool {
+    let mut live = reg.live.lock().unwrap();
+    let Some(handle) = live.get_mut(&h).filter(|handle| !handle.retired) else {
+        return false;
+    };
+    let depth = DISPATCH_DEPTH.with(|depth| depth.get());
+    if depth > 0 {
+        handle.users += 1;
+        HANDLE_USES.with(|uses| uses.borrow_mut().push((depth, reg, h)));
+    }
+    true
 }
 
 /// Resolve a wire stream to the raw stream the driver may be handed: the
@@ -4644,7 +5526,7 @@ fn worker_handle_live(
 /// this process and is refused.
 fn live_stream(h: u64) -> CuResult<u64> {
     let raw = xlat_stream(h);
-    if raw <= 2 || raw != h || worker_handle_live(&WORKER_STREAMS, raw) {
+    if raw <= 2 || raw != h || worker_handle_use(&WORKER_STREAMS, raw) {
         Ok(raw)
     } else {
         Err(CUDA_ERROR_INVALID_HANDLE)
@@ -4654,7 +5536,7 @@ fn live_stream(h: u64) -> CuResult<u64> {
 /// [`live_stream`] for events.
 fn live_event(h: u64) -> CuResult<u64> {
     let raw = xlat_event(h);
-    if raw != h || worker_handle_live(&WORKER_EVENTS, raw) {
+    if raw != h || worker_handle_use(&WORKER_EVENTS, raw) {
         Ok(raw)
     } else {
         Err(CUDA_ERROR_INVALID_HANDLE)
@@ -4663,28 +5545,160 @@ fn live_event(h: u64) -> CuResult<u64> {
 
 /// Claim `h` for destroy: true (and forgets it, so a double-destroy is a safe
 /// no-op) iff this worker created it; false for a foreign/inherited/already-freed
-/// handle, which must NOT be passed to the driver's destroy call.
-fn worker_handle_take(
-    reg: &std::sync::Mutex<Option<std::collections::HashSet<u64>>>,
-    h: u64,
-) -> bool {
-    reg.lock()
-        .unwrap()
-        .as_mut()
-        .map(|s| s.remove(&h))
-        .unwrap_or(false)
+/// handle, which must NOT be passed to the driver's destroy call. The handle
+/// is refused to new requests at once, and the claim returns only when no
+/// request on another connection is still using it: the caller frees it next.
+///
+/// The waits cannot form a cycle. A request that destroys a handle uses
+/// nothing else, except a library unload inside a graph segment or a capture
+/// replay, which holds at most its parent's streams while it waits for the
+/// library's module; and no request waits for a stream while it uses a module.
+fn worker_handle_take(reg: &'static WorkerHandles, h: u64) -> bool {
+    worker_handle_take_if(reg, h, |_| true)
 }
 
-fn worker_module_register(raw: u64) {
-    worker_handle_register(&WORKER_MODULES, raw);
+/// [`worker_handle_take`] for a connection's cleanup: true only for a handle
+/// this connection created. The one it recorded may be gone, destroyed by
+/// another connection or with its context, and its address in use again.
+fn worker_handle_take_own(reg: &'static WorkerHandles, h: u64) -> bool {
+    let creator = CONNECTION.with(|connection| connection.get());
+    worker_handle_take_if(reg, h, |handle| handle.creator == creator)
+}
+
+fn worker_handle_take_if(
+    reg: &'static WorkerHandles,
+    h: u64,
+    wanted: impl Fn(&HandleUse) -> bool,
+) -> bool {
+    let mut live = reg.live.lock().unwrap();
+    let Some(handle) = live
+        .get_mut(&h)
+        .filter(|handle| !handle.retired && wanted(handle))
+    else {
+        return false;
+    };
+    retire_handle(reg, h, handle);
+    while live.get(&h).is_some_and(|handle| handle.users > 0) {
+        live = reg.unused.wait(live).unwrap();
+    }
+    live.remove(&h);
+    true
+}
+
+/// Refuse `handle` to new requests, and end the uses the request doing so has
+/// of it itself, or it would wait for its own.
+fn retire_handle(reg: &'static WorkerHandles, h: u64, handle: &mut HandleUse) {
+    handle.retired = true;
+    // `try_with`: a backend dropped as its thread exits has no request.
+    handle.users -= HANDLE_USES
+        .try_with(|uses| {
+            let mut uses = uses.borrow_mut();
+            let before = uses.len();
+            uses.retain(|&(_, kind, used)| !(std::ptr::eq(kind, reg) && used == h));
+            before - uses.len()
+        })
+        .unwrap_or(0);
+}
+
+/// The handles created in a context that is about to be destroyed, which the
+/// driver frees with it: claimed as [`worker_handle_take`] claims one, so none
+/// reaches libcuda again, neither for use nor for a second destroy, and no
+/// request on another connection is still using one when the driver frees it.
+///
+/// They leave the registries before the driver call, not after it: the driver
+/// may hand a freed address out again at once, and what another connection
+/// records there must not be mistaken for the handle that is gone.
+struct RetiredContext {
+    handles: Vec<(&'static WorkerHandles, u64, HandleUse)>,
+    functions: gpu::RetiredFunctions,
+}
+
+impl RetiredContext {
+    fn retire(ctx: u64) -> Self {
+        let mut retired = Self {
+            handles: Vec::new(),
+            functions: gpu::RetiredFunctions::default(),
+        };
+        if ctx == 0 {
+            return retired;
+        }
+        let registries = [
+            &WORKER_STREAMS,
+            &WORKER_EVENTS,
+            &WORKER_MODULES,
+            &LIBRARY_MODULES,
+        ];
+        let mut claimed = Vec::new();
+        for reg in registries {
+            for (&h, handle) in reg.live.lock().unwrap().iter_mut() {
+                if handle.owner == ctx && !handle.retired {
+                    retire_handle(reg, h, handle);
+                    claimed.push((reg, h));
+                }
+            }
+        }
+        for (reg, h) in claimed {
+            let mut live = reg.live.lock().unwrap();
+            while live.get(&h).is_some_and(|handle| handle.users > 0) {
+                live = reg.unused.wait(live).unwrap();
+            }
+            if let Some(handle) = live.remove(&h) {
+                retired.handles.push((reg, h, handle));
+            }
+        }
+        retired.functions = gpu::RetiredFunctions::of_context(ctx);
+        retired
+    }
+
+    /// The context is still there after all: its handles are usable again.
+    fn kept(self) {
+        for (reg, h, handle) in self.handles {
+            reg.live.lock().unwrap().insert(
+                h,
+                HandleUse {
+                    retired: false,
+                    ..handle
+                },
+            );
+        }
+        self.functions.kept();
+    }
+}
+
+/// Export the physical behind a fork-layout chunk to a POSIX fd
+/// (`Backend::mem_export_handle`), provided this process created `handle` and
+/// still holds it. A layout is snapshotted without stopping the sessions that
+/// record into it, and lists a chunk until it is unmapped, so its handle may
+/// have been released since — and the driver dereferences an allocation handle
+/// rather than validate it. The export uses the handle like a request does, so
+/// none can free it mid-export.
+pub fn export_live_vmm_handle(b: &mut dyn Backend, handle: u64) -> CuResult<i32> {
+    let _uses = HandleUses::begin();
+    if !worker_handle_use(&WORKER_VMM_HANDLES, handle) {
+        return Err(CUDA_ERROR_INVALID_HANDLE);
+    }
+    b.mem_export_handle(handle)
+}
+
+fn worker_module_register(raw: u64, ctx: u64) {
+    worker_handle_register(&WORKER_MODULES, raw, ctx);
 }
 fn worker_module_take(raw: u64) -> bool {
     worker_handle_take(&WORKER_MODULES, raw)
 }
 /// True iff `raw` is a module this process holds: loaded by this worker or
-/// handed out by one of its live libraries.
+/// handed out by one of its live libraries. Counts as a use of it, like
+/// [`live_stream`].
 fn module_is_live(raw: u64) -> bool {
-    worker_handle_live(&WORKER_MODULES, raw) || worker_handle_live(&LIBRARY_MODULES, raw)
+    worker_handle_use(&WORKER_MODULES, raw) || worker_handle_use(&LIBRARY_MODULES, raw)
+}
+/// The context the live module `raw` belongs to, which is also the one its
+/// functions are freed with.
+fn module_context(raw: u64) -> u64 {
+    [&WORKER_MODULES, &LIBRARY_MODULES]
+        .into_iter()
+        .find_map(|reg| reg.live.lock().unwrap().get(&raw).map(|h| h.owner))
+        .unwrap_or(0)
 }
 
 /// Process-global copies of the lazy-resolve INPUTS (module images + function
@@ -4715,6 +5729,15 @@ fn replayed_exec_get(exec_vh: u64) -> Option<u64> {
 }
 
 fn replayed_exec_put(exec_vh: u64, exec: u64) {
+    // Every session that launches `exec_vh` adopts this one exec, and the
+    // entry outlives them all. Mark it handed off before anyone can adopt it:
+    // otherwise an adopter's GraphExecDestroy or teardown frees the exec the
+    // registry and the other adopters still launch.
+    HANDED_OFF_GRAPHS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(exec);
     REPLAYED_EXECS
         .lock()
         .unwrap()
@@ -4723,10 +5746,15 @@ fn replayed_exec_put(exec_vh: u64, exec: u64) {
 }
 
 /// P3b: adopt a finished re-capture into this session so `raw_graph` resolves
-/// the inherited vhandle to the clone-owned exec from now on.
+/// the inherited vhandle to the clone-owned exec from now on. "Owned" here
+/// only marks it launchable as-is in this context; the exec stays handed off
+/// (see `replayed_exec_put`), so the session never frees it.
 fn adopt_replayed_exec(sess: &mut Session, exec_vh: u64, exec: u64) {
-    sess.graph_vhandles.lock().unwrap().insert(exec_vh, exec);
-    sess.owned_graph_reals.insert(exec);
+    sess.graph_vhandles
+        .lock()
+        .unwrap()
+        .insert(exec_vh, (GraphKind::Exec, exec));
+    sess.owned_graph_reals.insert(exec, GraphKind::Exec);
 }
 
 static REPLAY_CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4887,12 +5915,24 @@ fn replay_capture_graph(sess: &mut Session, b: &mut dyn Backend, exec_vh: u64) -
 }
 
 fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Response) {
+    // Every raw handle this request resolves stays in use until it returns.
+    let _handle_uses = HandleUses::begin();
     // P3b capture-replay recording: while a capture is active on this session,
     // append each capturable op's wire bytes so a clone can re-capture the same
     // sequence in its own context (see StreamBeginCapture / GraphInstantiate).
     if sess.capture_rec.is_some() && is_capturable(&req) {
         let bytes = crate::proto::encode_request(&req);
-        if let Some((_, log)) = sess.capture_rec.as_mut() {
+        sess.capture_rec_bytes = sess
+            .capture_rec_bytes
+            .saturating_add(replay_op_bytes(&bytes));
+        if sess.capture_rec_bytes > CAPTURE_REPLAY_MAX_BYTES {
+            // The capture itself goes on; only its replay log is given up.
+            sess.capture_rec = None;
+            eprintln!(
+                "[cuda-graph] capture exceeds the {} MiB clone replay budget; disabling its replay log",
+                CAPTURE_REPLAY_MAX_BYTES >> 20
+            );
+        } else if let Some((_, log)) = sess.capture_rec.as_mut() {
             log.push(bytes);
         }
     }
@@ -4954,12 +5994,14 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
     fn raw_fn_h(sess: &Session, b: &mut dyn Backend, f: u64) -> u64 {
         xlat_func(b, sess.functions.get(&f).copied().unwrap_or(f))
     }
-    fn raw_graph(sess: &Session, h: u64) -> u64 {
-        // Virtual graph/exec handle → real. An untagged value is a real
-        // handle a pre-vhandle guest got back from this session; like an
-        // unmapped virtual id, one this session never created resolves to 0.
+    fn raw_graph(sess: &Session, h: u64, kind: GraphKind) -> u64 {
+        // Virtual graph/exec handle → real, for a call that takes a `kind`.
+        // An untagged value is a real handle a pre-vhandle guest got back
+        // from this session; like an unmapped virtual id, one this session
+        // never created resolves to 0. So does a handle naming an object of
+        // the other kind (see `GraphKind`).
         if h & VHANDLE_TAG == 0 {
-            return if sess.owned_graph_reals.contains(&h) {
+            return if sess.owned_graph_reals.get(&h) == Some(&kind) {
                 h
             } else {
                 0
@@ -4970,21 +6012,53 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
         // the session map, which — via the handoff registry — still carries the
         // GOLDEN's real handles for the same virtual handle (a foreign-context
         // exec that silently no-ops or faults if launched here).
-        if let Some(r) = GRAPH_TRANS.with(|m| m.borrow().get(&h).copied()) {
-            return r;
+        let entry = GRAPH_TRANS
+            .with(|m| m.borrow().get(&h).copied())
+            .or_else(|| sess.graph_vhandles.lock().unwrap().get(&h).copied());
+        match entry {
+            Some((k, real)) if k == kind => real,
+            _ => 0,
         }
-        sess.graph_vhandles
-            .lock()
-            .unwrap()
-            .get(&h)
-            .copied()
-            .unwrap_or(0)
+    }
+    // Resolve the handle a destroy of kind `kind` is about to free and retire
+    // it: neither `h` nor any other virtual id of the object resolves
+    // afterwards, when the address may be free or hold an object of the other
+    // kind. A handle naming an object of the other kind is left alone.
+    // Returns the real handle with every name it went by.
+    fn retire_graph(sess: &mut Session, h: u64, kind: GraphKind) -> (u64, Vec<u64>) {
+        let real = raw_graph(sess, h, kind);
+        let mut names = vec![h];
+        if real != 0 {
+            sess.graph_vhandles
+                .lock()
+                .unwrap()
+                .retain(|&vh, &mut (_, r)| {
+                    if r == real && vh != h {
+                        names.push(vh);
+                    }
+                    vh != h && r != real
+                });
+            // A clone's patched exec is also reached through the inherited
+            // exec it stands in for.
+            sess.clone_graph_execs
+                .retain(|_, &mut patched| patched != real);
+        }
+        (real, names)
+    }
+    fn raw_pool(sess: &Session, pool: u64) -> CuResult<u64> {
+        let pool = raw(&sess.mem_pools, pool)?;
+        worker_handle_use(&WORKER_MEM_POOLS, pool)
+            .then_some(pool)
+            .ok_or(CUDA_ERROR_INVALID_HANDLE)
     }
     fn raw_event(sess: &Session, event: u64) -> CuResult<u64> {
         // Same raw-on-the-wire convention as streams. The table holds the
-        // events this session imported with IpcOpenEventHandle.
+        // events this session imported with IpcOpenEventHandle. An id in it
+        // is a second name for an event that is destroyed by its raw pointer
+        // (a same-context open borrows the producer's event), so it goes
+        // through the same liveness check as the pointer itself.
         match sess.events.get(&event) {
-            Some(&raw) => Ok(xlat_event(raw)),
+            Some(&raw) => live_event(raw),
             None => live_event(event),
         }
     }
@@ -5129,14 +6203,21 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             let raw = b.ctx_create(device)?;
             let id = sess.mint();
             sess.contexts.insert(id, raw);
+            sess.owned_contexts.insert(raw);
             sess.context_devices.insert(raw, device);
             sess.current_context = raw;
             Ok(Response::Handle(id))
         }
         Request::CtxDestroy { ctx } => {
             let raw = raw(&sess.contexts, ctx)?;
-            b.ctx_destroy(raw)?;
+            // Only what `CtxCreate` made: a primary context is every session's,
+            // and trying would take all of their handles out of use meanwhile.
+            if !sess.owned_contexts.contains(&raw) {
+                return Err(CUDA_ERROR_INVALID_CONTEXT);
+            }
+            destroy_context(b, raw)?;
             sess.contexts.remove(&ctx);
+            sess.owned_contexts.remove(&raw);
             sess.context_devices.remove(&raw);
             if sess.current_context == raw {
                 sess.current_context = 0;
@@ -5196,7 +6277,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                         if let Ok(cdptr) = b.mem_alloc(size) {
                             let _ = b.memcpy_dtod(cdptr, gdptr, size);
                             sess.dptr_trans.push((gdptr, size, cdptr));
-                            sess.owned_dptrs.insert(cdptr, size);
+                            own_allocation(sess, cdptr, size);
                             sess.alloc_table
                                 .lock()
                                 .unwrap()
@@ -5216,7 +6297,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                         if let Ok(cdptr) = b.mem_alloc(size) {
                             let _ = b.memcpy_dtod(cdptr, gva, size);
                             sess.dptr_trans.push((gva, size, cdptr));
-                            sess.owned_dptrs.insert(cdptr, size);
+                            own_allocation(sess, cdptr, size);
                             sess.alloc_table
                                 .lock()
                                 .unwrap()
@@ -5351,16 +6432,22 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
         }
         Request::PrimaryCtxRelease { device } => {
             let device = dev(sess, device);
-            if let Some(count) = sess.primary_retains.get_mut(&device) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    sess.primary_retains.remove(&device);
-                    if let Some(ctx) = sess.primary_contexts.remove(&device) {
-                        sess.context_devices.remove(&ctx);
-                    }
+            // The driver counts primary-context references per process, so
+            // every session served by one daemon draws on the same count. A
+            // release this session holds no retain for would give up another
+            // session's reference and, at zero, reset the context under it:
+            // refuse it here, as the driver does when nothing is retained.
+            let Some(count) = sess.primary_retains.get_mut(&device) else {
+                return Err(CUDA_ERROR_INVALID_CONTEXT);
+            };
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                sess.primary_retains.remove(&device);
+                if let Some(ctx) = sess.primary_contexts.remove(&device) {
+                    sess.context_devices.remove(&ctx);
                 }
             }
-            b.primary_ctx_release(device).map(|_| Response::Ok)
+            release_primary_context(b, device).map(|_| Response::Ok)
         }
         Request::ModuleLoadData { image } => {
             // Return the raw CUmodule as the wire handle (context-scoped, so it
@@ -5369,7 +6456,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 let _ = std::fs::write(&p, &image);
             }
             let raw = b.module_load_data(&image)?;
-            worker_module_register(raw);
+            worker_module_register(raw, b.ctx_get_current());
             sess.owned_modules.insert(raw);
             let image: std::sync::Arc<[u8]> = image.into();
             // Feed the process-wide image cache so later replicas can load by
@@ -5415,6 +6502,12 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             if let Ok(raw_mod) = raw_module(sess, b, module) {
                 if worker_module_take(raw_mod) {
                     b.module_unload(raw_mod)?;
+                    // A clone has nothing to reload for an unloaded module, and
+                    // keeping its image would let upload/unload cycles grow the
+                    // layout and its store by the guest's traffic.
+                    if path3_enabled() {
+                        forget_module(&mut sess.golden_layout.lock().unwrap(), raw_mod);
+                    }
                 }
                 sess.owned_modules.remove(&raw_mod);
             }
@@ -5436,17 +6529,16 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             value,
         } => {
             let raw_fn = raw_fn_h(sess, b, function);
+            b.func_set_attribute(raw_fn, attrib, value)?;
+            // Record for clone replay only what the backend accepted: a
+            // refused request (forged handle, unknown attribute) changed
+            // nothing in the golden and must not grow its layout.
             if path3_enabled() {
                 let mut layout = sess.golden_layout.lock().unwrap();
-                layout
-                    .func_attrs
-                    .entry(raw_fn)
-                    .or_default()
-                    .push((attrib, value));
+                record_func_attr(&mut layout, raw_fn, attrib, value);
                 layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
             }
-            b.func_set_attribute(raw_fn, attrib, value)
-                .map(|_| Response::Ok)
+            Ok(Response::Ok)
         }
         Request::HostGetDevicePointer { source, address } => b
             .host_get_device_pointer(source, address)
@@ -5466,7 +6558,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 return Err(2); // CUDA_ERROR_OUT_OF_MEMORY
             }
             b.mem_alloc(bytes).map(|d| {
-                sess.owned_dptrs.insert(d, bytes);
+                own_allocation(sess, d, bytes);
                 sess.alloc_table.lock().unwrap().insert(d, (bytes, false));
                 Response::Dptr(d)
             })
@@ -5474,6 +6566,8 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
         Request::MemFree { dptr } => {
             // `dptr` is already translated to the clone's copy (if inherited).
             sess.owned_dptrs.remove(&dptr);
+            device_range_forget(RangeKind::Allocation, dptr);
+            withdraw_ipc_handle(&mut sess.ipc_exported_mem, dptr);
             sess.alloc_table.lock().unwrap().remove(&dptr);
             // (removal returns the freed size to the quota ledger)
             if sess.fork_clone && worker_identity_alloc(dptr) {
@@ -5508,24 +6602,35 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 usage,
             )?;
             let id = sess.mint();
+            worker_handle_register(&WORKER_MEM_POOLS, pool, 0);
             sess.mem_pools.insert(id, pool);
             sess.owned_mem_pools.insert(pool);
             Ok(Response::Handle(id))
         }
         Request::MemPoolDestroy { pool } => {
-            let raw_pool = raw(&sess.mem_pools, pool)?;
-            b.mem_pool_destroy(raw_pool)?;
-            sess.mem_pools.remove(&pool);
-            sess.owned_mem_pools.remove(&raw_pool);
+            let pool = raw(&sess.mem_pools, pool)?;
+            // Only its creator destroys a pool; a default pool is the driver's.
+            if !sess.owned_mem_pools.contains(&pool) || !worker_handle_take(&WORKER_MEM_POOLS, pool)
+            {
+                return Err(CUDA_ERROR_INVALID_HANDLE);
+            }
+            if let Err(code) = b.mem_pool_destroy(pool) {
+                worker_handle_register(&WORKER_MEM_POOLS, pool, 0);
+                return Err(code);
+            }
+            // Every id for the pool goes with it, not only the one named:
+            // DeviceGetMemPool mints another whenever it is the current pool.
+            sess.mem_pools.retain(|_, live| *live != pool);
+            sess.owned_mem_pools.remove(&pool);
             Ok(Response::Ok)
         }
         Request::MemPoolSetAttribute { pool, attr, value } => {
-            let raw_pool = raw(&sess.mem_pools, pool)?;
+            let raw_pool = raw_pool(sess, pool)?;
             b.mem_pool_set_attribute(raw_pool, attr, value)
                 .map(|_| Response::Ok)
         }
         Request::MemPoolGetAttribute { pool, attr } => {
-            let raw_pool = raw(&sess.mem_pools, pool)?;
+            let raw_pool = raw_pool(sess, pool)?;
             b.mem_pool_get_attribute(raw_pool, attr)
                 .map(Response::Bytes)
         }
@@ -5533,7 +6638,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             pool,
             mut descriptors,
         } => {
-            let raw_pool = raw(&sess.mem_pools, pool)?;
+            let raw_pool = raw_pool(sess, pool)?;
             for (location_type, location_id, _) in &mut descriptors {
                 if *location_type == 1 {
                     *location_id = dev(sess, *location_id);
@@ -5547,7 +6652,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             location_type,
             location_id,
         } => {
-            let raw_pool = raw(&sess.mem_pools, pool)?;
+            let raw_pool = raw_pool(sess, pool)?;
             let location_id = if location_type == 1 {
                 dev(sess, location_id)
             } else {
@@ -5557,7 +6662,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 .map(Response::Bytes)
         }
         Request::MemPoolTrimTo { pool, min_bytes } => {
-            let raw_pool = raw(&sess.mem_pools, pool)?;
+            let raw_pool = raw_pool(sess, pool)?;
             b.mem_pool_trim_to(raw_pool, min_bytes)
                 .map(|_| Response::Ok)
         }
@@ -5572,9 +6677,9 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             if used.saturating_add(bytes) > limit {
                 return Err(2);
             }
-            let raw_pool = raw(&sess.mem_pools, pool)?;
+            let raw_pool = raw_pool(sess, pool)?;
             let dptr = b.mem_alloc_from_pool_async(bytes, raw_pool, raw_stream(sess, stream)?)?;
-            sess.owned_dptrs.insert(dptr, bytes);
+            own_allocation(sess, dptr, bytes);
             sess.alloc_table
                 .lock()
                 .unwrap()
@@ -5589,7 +6694,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 return Err(2);
             }
             let dptr = b.mem_alloc_async(bytes, raw_stream(sess, stream)?)?;
-            sess.owned_dptrs.insert(dptr, bytes);
+            own_allocation(sess, dptr, bytes);
             sess.alloc_table
                 .lock()
                 .unwrap()
@@ -5597,25 +6702,43 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             Ok(Response::Dptr(dptr))
         }
         Request::MemFreeAsync { dptr, stream } => {
-            b.mem_free_async(dptr, raw_stream(sess, stream)?)?;
+            let stream = raw_stream(sess, stream)?;
+            device_range_forget(RangeKind::Allocation, dptr);
+            if let Err(code) = b.mem_free_async(dptr, stream) {
+                if sess.owned_dptrs.contains_key(&dptr) {
+                    device_range_register(RangeKind::Allocation, dptr);
+                }
+                return Err(code);
+            }
             sess.owned_dptrs.remove(&dptr);
+            withdraw_ipc_handle(&mut sess.ipc_exported_mem, dptr);
             sess.alloc_table.lock().unwrap().remove(&dptr);
             Ok(Response::Ok)
         }
         Request::DeviceGetDefaultMemPool { device } => {
             let pool = b.device_get_default_mem_pool(dev(sess, device))?;
+            worker_handle_register(&WORKER_MEM_POOLS, pool, 0);
             let id = sess.mint();
             sess.mem_pools.insert(id, pool);
             Ok(Response::Handle(id))
         }
         Request::DeviceGetMemPool { device } => {
-            let pool = b.device_get_mem_pool(dev(sess, device))?;
+            let device = dev(sess, device);
+            let pool = b.device_get_mem_pool(device)?;
+            // Another connection may destroy the pool at any time, so it gets an
+            // id only while it is live, and each use of the id asks again.
+            if !worker_handle_use(&WORKER_MEM_POOLS, pool) {
+                if b.device_get_default_mem_pool(device)? != pool {
+                    return Err(CUDA_ERROR_INVALID_HANDLE);
+                }
+                worker_handle_register(&WORKER_MEM_POOLS, pool, 0);
+            }
             let id = sess.mint();
             sess.mem_pools.insert(id, pool);
             Ok(Response::Handle(id))
         }
         Request::DeviceSetMemPool { device, pool } => {
-            let raw_pool = raw(&sess.mem_pools, pool)?;
+            let raw_pool = raw_pool(sess, pool)?;
             b.device_set_mem_pool(dev(sess, device), raw_pool)
                 .map(|_| Response::Ok)
         }
@@ -5632,6 +6755,14 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             bytes,
             stream,
         } => {
+            // Bound the count before a backend sizes its reply buffer from
+            // it: the reply has to fit one frame (`write_msg` refuses more)
+            // and the guest client reads in 64 MiB chunks, so a larger count
+            // is never a legitimate request, only an allocation the host
+            // cannot satisfy (which would abort the serving process).
+            if bytes > crate::proto::MAX_MSG as u64 {
+                return Err(CUDA_ERROR_INVALID_VALUE);
+            }
             let raw = raw_stream(sess, stream)?;
             let data = b.memcpy_dtoh(dptr, bytes, raw)?;
             complete_auto_graph_measurements(sess, Some(raw));
@@ -5669,14 +6800,17 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 .copied()
                 .ok_or(CUDA_ERROR_INVALID_CONTEXT)?;
             let handle = b.ipc_get_mem_handle(dptr)?;
-            let token = publish_ipc_handle(IpcExport::Memory {
+            let token = publish_ipc_handle(
+                &mut sess.ipc_exported_mem,
                 dptr,
-                handle,
-                bytes,
-                context: sess.current_context,
-                device,
-            })?;
-            sess.ipc_exports.push(token);
+                IpcExport::Memory {
+                    dptr,
+                    handle,
+                    bytes,
+                    context: sess.current_context,
+                    device,
+                },
+            )?;
             Ok(Response::Data(token.to_vec()))
         }
         Request::IpcOpenMemHandle { handle, flags } => {
@@ -5735,12 +6869,15 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 return Err(CUDA_ERROR_INVALID_HANDLE);
             }
             let handle = b.ipc_get_event_handle(event)?;
-            let token = publish_ipc_handle(IpcExport::Event {
+            let token = publish_ipc_handle(
+                &mut sess.ipc_exported_events,
                 event,
-                handle,
-                context: sess.current_context,
-            })?;
-            sess.ipc_exports.push(token);
+                IpcExport::Event {
+                    event,
+                    handle,
+                    context: sess.current_context,
+                },
+            )?;
             Ok(Response::Data(token.to_vec()))
         }
         Request::IpcOpenEventHandle { handle } => {
@@ -5752,11 +6889,19 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             else {
                 return Err(CUDA_ERROR_INVALID_HANDLE);
             };
+            // The token outlives the event (it lasts until the exporter
+            // disconnects): never open one whose event is already destroyed.
+            live_event(producer_event)?;
             let (event, needs_destroy) = if sess.current_context == context {
                 (producer_event, false)
             } else {
                 match b.ipc_open_event_handle(handle) {
-                    Ok(imported) => (imported, true),
+                    Ok(imported) => {
+                        // Live like an event this worker created, so that
+                        // `raw_event` admits it until it is destroyed.
+                        worker_handle_register(&WORKER_EVENTS, imported, b.ctx_get_current());
+                        (imported, true)
+                    }
                     Err(201) => (producer_event, false),
                     Err(code) => return Err(code),
                 }
@@ -5811,16 +6956,21 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
         // on one is garbage on the other: torch's capture stream (runtime)
         // fed to a Triton kernel launch (driver) came back INVALID_HANDLE.
         // Raw pointers are valid on every connection, like device pointers.
-        Request::StreamCreate { flags } => b.stream_create(flags).map(|st| {
-            sess.owned_streams.insert(st);
-            worker_handle_register(&WORKER_STREAMS, st);
-            if path3_enabled() {
-                let mut layout = sess.golden_layout.lock().unwrap();
-                layout.streams.insert(st, flags);
-                layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
+        Request::StreamCreate { flags } => {
+            if sess.owned_streams.len() >= MAX_SESSION_STREAMS {
+                return Err(2); // CUDA_ERROR_OUT_OF_MEMORY
             }
-            Response::Handle(st)
-        }),
+            b.stream_create(flags).map(|st| {
+                sess.owned_streams.insert(st);
+                worker_handle_register(&WORKER_STREAMS, st, b.ctx_get_current());
+                if path3_enabled() {
+                    let mut layout = sess.golden_layout.lock().unwrap();
+                    layout.streams.insert(st, flags);
+                    layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
+                }
+                Response::Handle(st)
+            })
+        }
         Request::StreamBeginCapture { stream, mode } => {
             let raw = raw_stream(sess, stream)?;
             b.stream_begin_capture(raw, mode)?;
@@ -5831,6 +6981,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 sess.capture_rec_roots.insert(stream);
                 if sess.capture_rec_roots.len() == 1 && !sess.capture_rec_ambiguous {
                     sess.capture_rec = Some((stream, Vec::new()));
+                    sess.capture_rec_bytes = 0;
                 } else {
                     // A LibCall carries an opaque library handle rather than a
                     // directly attributable stream. Never publish a mixed log
@@ -5873,9 +7024,12 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 }
             };
             if graph_vh & VHANDLE_TAG != 0 {
-                sess.graph_vhandles.lock().unwrap().insert(graph_vh, g);
+                sess.graph_vhandles
+                    .lock()
+                    .unwrap()
+                    .insert(graph_vh, (GraphKind::Graph, g));
             }
-            sess.owned_graph_reals.insert(g);
+            sess.owned_graph_reals.insert(g, GraphKind::Graph);
             // Park the recorded op-log under graph_vh until GraphInstantiate
             // associates it with an exec_vh (what the clone launches).
             if let Some((recorded_stream, log)) = sess.capture_rec.take() {
@@ -5885,13 +7039,17 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                     return Ok(Response::Pair(g, node_count));
                 }
                 if !log.is_empty() {
-                    eprintln!(
-                        "[p3b] golden recorded {} ops for graph {graph_vh:#x}",
-                        log.len()
-                    );
+                    let ops = log.len();
                     let mut layout = sess.golden_layout.lock().unwrap();
-                    layout.pending_oplogs.insert(graph_vh, log);
-                    layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
+                    if park_capture_oplog(&mut layout, graph_vh, log) {
+                        eprintln!("[p3b] golden recorded {ops} ops for graph {graph_vh:#x}");
+                    } else {
+                        eprintln!(
+                            "[cuda-graph] replay logs exceed the {} MiB clone replay budget; \
+                             not keeping one for graph {graph_vh:#x}",
+                            CAPTURE_REPLAY_MAX_BYTES >> 20
+                        );
+                    }
                 }
             }
             Ok(Response::Pair(g, node_count))
@@ -5902,7 +7060,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 .map(|(st, id)| Response::Pair(st, id))
         }
         Request::GraphInstantiate { graph, exec_vh } => {
-            let real_graph = raw_graph(sess, graph);
+            let real_graph = raw_graph(sess, graph, GraphKind::Graph);
             if real_graph == 0 {
                 return Err(CUDA_ERROR_INVALID_HANDLE);
             }
@@ -5916,9 +7074,13 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             // context-scoped). Only kernel-node graphs serialize; anything else
             // returns None and simply isn't recorded (the clone then fails loud
             // on launch rather than mis-executing an unsupported graph).
-            if path3_enabled() {
+            // Keyed by the exec's virtual handle: it is what a clone launches
+            // and what GraphExecDestroy retires the record by. An untagged
+            // exec_vh is neither (see `raw_graph`), so nothing is recorded.
+            if path3_enabled() && exec_vh & VHANDLE_TAG != 0 {
                 let mut layout = sess.golden_layout.lock().unwrap();
-                let mut changed = false;
+                // A reused exec_vh names the new exec from here on.
+                let mut changed = layout.forget_exec(exec_vh);
                 // P3b preferred: promote the parked capture-replay log (keyed by
                 // graph_vh) to a `(graph_vh, exec_vh, log)` entry.
                 if let Some(log) = layout.pending_oplogs.remove(&graph) {
@@ -5932,7 +7094,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 // Node-rebuild fallback (kernel-only graphs): kept for clones
                 // whose exec has no oplog.
                 if let Ok(Some(ser)) = b.graph_introspect(real_graph) {
-                    layout.graphs.push((graph, exec_vh, ser));
+                    layout.record_graph(graph, exec_vh, ser);
                     changed = true;
                 }
                 if changed {
@@ -5940,9 +7102,12 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 }
             }
             if exec_vh & VHANDLE_TAG != 0 {
-                sess.graph_vhandles.lock().unwrap().insert(exec_vh, e);
+                sess.graph_vhandles
+                    .lock()
+                    .unwrap()
+                    .insert(exec_vh, (GraphKind::Exec, e));
             }
-            sess.owned_graph_reals.insert(e);
+            sess.owned_graph_reals.insert(e, GraphKind::Exec);
             Ok(Response::Handle(e))
         }
         Request::GraphLaunch { graph_exec, stream } => {
@@ -5954,9 +7119,11 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             // Normally satisfied by pre-replay at resume; this is the lazy
             // fallback (and retry path for deferred pre-replays).
             if clone_graph_replay_enabled()
-                && !sess
-                    .owned_graph_reals
-                    .contains(&raw_graph(sess, graph_exec))
+                && !sess.owned_graph_reals.contains_key(&raw_graph(
+                    sess,
+                    graph_exec,
+                    GraphKind::Exec,
+                ))
             {
                 // Registry FIRST, independent of this session's oplog stash:
                 // spawn pre-warm re-captures on the worker main thread, while
@@ -5971,9 +7138,11 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 }
             }
             if clone_graph_replay_enabled()
-                && !sess
-                    .owned_graph_reals
-                    .contains(&raw_graph(sess, graph_exec))
+                && !sess.owned_graph_reals.contains_key(&raw_graph(
+                    sess,
+                    graph_exec,
+                    GraphKind::Exec,
+                ))
             {
                 // Only one channel may capture an inherited exec at a time.
                 // Re-check the process registry after acquiring the lock: a
@@ -5992,7 +7161,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                     }
                 }
                 if !sess.clone_graph_oplogs.contains_key(&graph_exec) {
-                    let real = raw_graph(sess, graph_exec);
+                    let real = raw_graph(sess, graph_exec, GraphKind::Exec);
                     if real == 0 {
                         return Err(CUDA_ERROR_INVALID_HANDLE);
                     }
@@ -6014,7 +7183,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                     }
                 }
             }
-            let real = raw_graph(sess, graph_exec);
+            let real = raw_graph(sess, graph_exec, GraphKind::Exec);
             if real == 0 {
                 return Err(CUDA_ERROR_INVALID_HANDLE);
             }
@@ -6024,7 +7193,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             // captured itself (owned_graph_reals) is already correct; eager mode
             // has no graphs, so this branch never fires there.
             let inherited_isolated =
-                !sess.dptr_trans.is_empty() && !sess.owned_graph_reals.contains(&real);
+                !sess.dptr_trans.is_empty() && !sess.owned_graph_reals.contains_key(&real);
             if inherited_isolated && !graph_patch_enabled() {
                 // Only when explicitly disabled (SMOLVM_CUDA_FORK_GRAPH_PATCH=0):
                 // fail loud rather than launch an inherited graph verbatim.
@@ -6075,7 +7244,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                                 }
                             })?;
                         sess.clone_graph_execs.insert(real, patched);
-                        sess.owned_graph_reals.insert(patched);
+                        sess.owned_graph_reals.insert(patched, GraphKind::Exec);
                         patched
                     }
                 }
@@ -6086,8 +7255,8 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             b.graph_launch(launch, raw).map(|_| Response::Ok)
         }
         Request::GraphExecUpdate { graph_exec, graph } => {
-            let real_exec = raw_graph(sess, graph_exec);
-            let real_graph = raw_graph(sess, graph);
+            let real_exec = raw_graph(sess, graph_exec, GraphKind::Exec);
+            let real_graph = raw_graph(sess, graph, GraphKind::Graph);
             if real_exec == 0 || real_graph == 0 {
                 return Err(CUDA_ERROR_INVALID_HANDLE);
             }
@@ -6098,21 +7267,28 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             execute_auto_graph_segment(sess, b, ops).map(|_| Response::Ok)
         }
         Request::GraphExecDestroy { graph_exec } => {
-            let real = raw_graph(sess, graph_exec);
-            sess.graph_vhandles.lock().unwrap().remove(&graph_exec);
+            let (real, names) = retire_graph(sess, graph_exec, GraphKind::Exec);
             // Only free if we created it; an inherited exec belongs to the
             // still-live parent (or a sibling clone) and must not be freed here,
             // and one we handed off is still launchable by the session we gave it to.
-            if sess.owned_graph_reals.remove(&real) && !graph_handed_off(real) {
+            if sess.owned_graph_reals.remove(&real).is_some() && !graph_handed_off(real) {
+                forget_destroyed_exec(sess, &names);
                 b.graph_exec_destroy(real).map(|_| Response::Ok)
             } else {
                 Ok(Response::Ok)
             }
         }
         Request::GraphDestroy { graph } => {
-            let real = raw_graph(sess, graph);
-            sess.graph_vhandles.lock().unwrap().remove(&graph);
-            let owned = sess.owned_graph_reals.remove(&real) && !graph_handed_off(real);
+            let (real, names) = retire_graph(sess, graph, GraphKind::Graph);
+            let owned = sess.owned_graph_reals.remove(&real).is_some() && !graph_handed_off(real);
+            if owned {
+                // No GraphInstantiate can name it any more, so an op-log
+                // StreamEndCapture parked for its first exec has no taker.
+                let mut layout = sess.golden_layout.lock().unwrap();
+                for name in &names {
+                    layout.pending_oplogs.remove(name);
+                }
+            }
             if template_graph_is(real) {
                 // Keep the template alive so isolating clones can still
                 // re-instantiate + patch it (Path 2). Leaks the cuGraph.
@@ -6124,7 +7300,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             }
         }
         Request::GraphGetNodes { graph } => {
-            let real = raw_graph(sess, graph);
+            let real = raw_graph(sess, graph, GraphKind::Graph);
             if real == 0 {
                 return Err(CUDA_ERROR_INVALID_HANDLE);
             }
@@ -6184,22 +7360,32 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
         // Events are raw host pointers on the wire, same as streams (see
         // StreamCreate): context-scoped, and one guest process talks over
         // several connections that must all understand the same handle.
-        Request::EventCreate { flags } => b.event_create(flags).map(|e| {
-            sess.owned_events.insert(e);
-            worker_handle_register(&WORKER_EVENTS, e);
-            if path3_enabled() {
-                let mut layout = sess.golden_layout.lock().unwrap();
-                layout.events.insert(e, flags);
-                layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
+        Request::EventCreate { flags } => {
+            if sess.owned_events.len() >= MAX_SESSION_EVENTS {
+                return Err(2); // CUDA_ERROR_OUT_OF_MEMORY
             }
-            Response::Handle(e)
-        }),
+            b.event_create(flags).map(|e| {
+                sess.owned_events.insert(e);
+                worker_handle_register(&WORKER_EVENTS, e, b.ctx_get_current());
+                if path3_enabled() {
+                    let mut layout = sess.golden_layout.lock().unwrap();
+                    layout.events.insert(e, flags);
+                    layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
+                }
+                Response::Handle(e)
+            })
+        }
         Request::EventCreateBatch { flags, count } => {
             // Bound one request even though the wire frame is already bounded:
             // this is control-plane amortization, not an unbounded allocation
             // API. A partial driver failure must leave no hidden live events.
             if count == 0 || count > 256 {
                 return Err(CUDA_ERROR_INVALID_VALUE);
+            }
+            // The request bound alone lets a guest repeat the request: the
+            // session's live events are bounded too, before any is created.
+            if sess.owned_events.len() + count as usize > MAX_SESSION_EVENTS {
+                return Err(2); // CUDA_ERROR_OUT_OF_MEMORY
             }
             let mut events = Vec::with_capacity(count as usize);
             for _ in 0..count {
@@ -6214,9 +7400,10 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 }
             }
 
+            let ctx = b.ctx_get_current();
             for &event in &events {
                 sess.owned_events.insert(event);
-                worker_handle_register(&WORKER_EVENTS, event);
+                worker_handle_register(&WORKER_EVENTS, event, ctx);
             }
             if path3_enabled() {
                 let mut layout = sess.golden_layout.lock().unwrap();
@@ -6238,7 +7425,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                     .events
                     .remove(&event)
                     .ok_or(CUDA_ERROR_INVALID_HANDLE)?;
-                if needs_destroy {
+                if needs_destroy && worker_handle_take(&WORKER_EVENTS, raw) {
                     b.event_destroy(raw)?;
                 }
                 return Ok(Response::Ok);
@@ -6248,6 +7435,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 b.event_destroy(raw)?;
             }
             sess.owned_events.remove(&raw);
+            withdraw_ipc_handle(&mut sess.ipc_exported_events, raw);
             sess.events.remove(&event);
             Ok(Response::Ok)
         }
@@ -6377,7 +7565,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 };
                 if let Some(image) = module_cache_get(&key) {
                     let raw = b.module_load_data(&image)?;
-                    worker_module_register(raw);
+                    worker_module_register(raw, b.ctx_get_current());
                     sess.owned_modules.insert(raw);
                     if path3_enabled() {
                         let mut layout = sess.golden_layout.lock().unwrap();
@@ -6430,32 +7618,13 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
                 return Ok(Response::LibResult(0, vec![if dev { 2 } else { 0 }]));
             }
             let r = b.lib_call(lib, func, &args, &sess.streams);
-            // Path 3: record top-level library-context creates so a clone
-            // worker can replay them in ITS process (library handles are
-            // process-local; see GoldenLayout::lib_handles). The guest value
-            // is the minted vhandle id (cuBLAS/cuDNN pass it in args) or the
-            // returned raw pointer (cuBLASLt returns it in the output).
+            // Path 3: record top-level library-context creates, and forget
+            // them at their destroy, so a clone worker can replay the live
+            // ones in ITS process (library handles are process-local; see
+            // GoldenLayout::lib_handles).
             if path3_enabled() {
                 if let Ok((0, ref out)) = r {
-                    let recorded = match (lib, func) {
-                        // cublasCreate_v2 / cudnnCreate: guest-minted id leads args.
-                        (1, 0) | (2, 0) if args.len() >= 8 => {
-                            Some(u64::from_le_bytes(args[..8].try_into().unwrap()))
-                        }
-                        // cublasLtCreate: raw host pointer returned to the guest.
-                        (4, 11) if out.len() >= 8 => {
-                            Some(u64::from_le_bytes(out[..8].try_into().unwrap()))
-                        }
-                        _ => None,
-                    };
-                    if let Some(h) = recorded {
-                        if std::env::var_os("SMOLVM_CUDA_LIB_SEED_DEBUG").is_some() {
-                            eprintln!("[lib-rec] lib={lib} func={func} h={h:#x}");
-                        }
-                        let mut layout = sess.golden_layout.lock().unwrap();
-                        layout.lib_handles.push((lib, func, h, args.clone()));
-                        layout.handoff_revision = layout.handoff_revision.wrapping_add(1);
-                    }
+                    record_lib_handle(&sess.golden_layout, lib, func, &args, out);
                 }
             }
             r.map(|(status, out)| Response::LibResult(status, out))
@@ -6514,6 +7683,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
         Request::RingSetup { .. } | Request::RingSetupFile { .. } => Err(CUDA_ERROR_NOT_SUPPORTED),
         Request::MemAddressReserve { size, align } => {
             b.mem_address_reserve(size, align).map(|va| {
+                device_range_register(RangeKind::Reservation, va);
                 sess.owned_vmm_reservations.insert(va, size);
                 sess.golden_layout
                     .lock()
@@ -6540,7 +7710,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             };
             created.map(|h| {
                 sess.owned_vmm_handles.insert(h, size);
-                worker_handle_register(&WORKER_VMM_HANDLES, h);
+                worker_handle_register(&WORKER_VMM_HANDLES, h, 0);
                 Response::Handle(h)
             })
         }
@@ -6563,7 +7733,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             };
             created.map(|h| {
                 sess.owned_vmm_handles.insert(h, size);
-                worker_handle_register(&WORKER_VMM_HANDLES, h);
+                worker_handle_register(&WORKER_VMM_HANDLES, h, 0);
                 sess.vmm_vhandles.insert(handle_vh, h);
                 Response::Ok
             })
@@ -6585,18 +7755,20 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             // MemCreateVh returned OOM), and a raw one must be a handle this
             // process created (WORKER_VMM_HANDLES); never pass either into
             // libcuda, which dereferences allocation handles.
-            let handle = if let Some(real) = sess.vmm_vhandles.get(&handle).copied() {
-                real
-            } else if let Some(real) =
-                VMM_TRANS.with(|m| m.borrow().as_ref().and_then(|t| t.get(&handle).copied()))
-            {
-                real
-            } else if worker_handle_live(&WORKER_VMM_HANDLES, handle) {
-                handle
-            } else {
+            // The names in both tables can outlast the allocation, so whichever
+            // one it came from, it must still be live.
+            let inherited = || VMM_TRANS.lock().unwrap().as_ref()?.get(&handle).copied();
+            let handle = sess
+                .vmm_vhandles
+                .get(&handle)
+                .copied()
+                .or_else(inherited)
+                .unwrap_or(handle);
+            if !worker_handle_use(&WORKER_VMM_HANDLES, handle) {
                 return Err(CUDA_ERROR_INVALID_HANDLE);
-            };
+            }
             b.mem_map(va, size, offset, handle).map(|_| {
+                device_range_register(RangeKind::Mapping, va);
                 sess.owned_vmm_maps.insert(va, size);
                 sess.vmm_ranges.lock().unwrap().insert(va, size);
                 // Path 3 (M2): record va→(size, physical handle) so the daemon can
@@ -6628,6 +7800,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
         }
         Request::MemUnmap { va, size } => {
             sess.owned_vmm_maps.remove(&va);
+            device_range_forget(RangeKind::Mapping, va);
             sess.vmm_ranges.lock().unwrap().remove(&va);
             sess.golden_layout.lock().unwrap().maps.remove(&va);
             b.mem_unmap(va, size).map(|_| {
@@ -6639,23 +7812,27 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
             // Burst create: resolve (and retire) the session's virtual handle.
             let session_handle = sess.vmm_vhandles.remove(&handle);
             let handle = session_handle.unwrap_or(handle);
+            sess.vmm_vhandles.retain(|_, real| *real != handle);
             let created_here = sess.owned_vmm_handles.remove(&handle).is_some();
             // Path 3 worker: translate an inherited golden handle to the worker
-            // handle backing that chunk (consumed: releasing twice is a no-op).
+            // handle backing that chunk (consumed process-wide: releasing twice,
+            // on this or any other channel, is a no-op).
             // A handle neither translated nor created in this process is a stale
             // golden value we can't resolve — dropped, NOT passed to the driver
             // (cuMemRelease on a foreign-context handle segfaults, not errors).
-            let resolved = VMM_TRANS.with(|m| match m.borrow_mut().as_mut() {
+            let resolved = match VMM_TRANS.lock().unwrap().as_mut() {
                 Some(t) => match t.remove(&handle) {
                     Some(w) => Some(Some(w)),
                     None if created_here => Some(Some(handle)),
                     None => Some(None),
                 },
                 None => None,
-            });
+            };
             match resolved {
                 Some(Some(h)) => {
-                    worker_handle_take(&WORKER_VMM_HANDLES, h);
+                    if !worker_handle_take(&WORKER_VMM_HANDLES, h) {
+                        return Err(CUDA_ERROR_INVALID_HANDLE);
+                    }
                     b.mem_release(h).map(|_| Response::Ok)
                 }
                 Some(None) => {
@@ -6682,6 +7859,7 @@ fn dispatch(sess: &mut Session, b: &mut dyn Backend, req: Request) -> (i32, Resp
         }
         Request::MemAddressFree { va, size } => {
             sess.owned_vmm_reservations.remove(&va);
+            device_range_forget(RangeKind::Reservation, va);
             sess.golden_layout.lock().unwrap().reservations.remove(&va);
             b.mem_address_free(va, size).map(|_| Response::Ok)
         }
@@ -6726,19 +7904,46 @@ pub struct CpuBackend {
     mem: HashMap<u64, Vec<u8>>,
     fn_names: HashMap<u64, String>,
     next_handle: u64,
+    /// The current context and, per device, the primary context with the
+    /// references held on it: contexts come and go as the driver's do.
+    current_ctx: u64,
+    primary_ctxs: HashMap<i32, (u64, u32)>,
+    /// The pool `device_set_mem_pool` made current, until it is destroyed:
+    /// like the driver's, one slot every connection reads.
+    current_mem_pool: Option<u64>,
     /// Guest-RAM mappings, same shape as the GPU backend's — lets the ring
     /// transport (and its tests) run without a GPU.
     guest_ram: Vec<(u64, u64, u64)>,
+    /// Graphs and execs a destroy call named. The emulation has none to free;
+    /// this lets a test see which ones `reclaim_session` asks for.
+    #[cfg(test)]
+    graph_destroys: Vec<u64>,
+    /// Contexts `ctx_create` made that `ctx_destroy` has not destroyed yet.
+    live_contexts: std::collections::HashSet<u64>,
 }
 
 impl Default for CpuBackend {
     fn default() -> Self {
+        // As with a driver, no two live objects of a process share a handle or
+        // an address, whichever backend made them: ownership is recorded per
+        // process (`DEVICE_RANGES`, `WorkerHandles`).
+        static BACKENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let backend = BACKENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         CpuBackend {
-            next_dptr: 0x1_0000_0000, // distinct from small handle ids
+            // Distinct from handle ids, and 64 GiB apart.
+            next_dptr: (backend + 1) << 36,
             mem: HashMap::new(),
             fn_names: HashMap::new(),
-            next_handle: 1,
+            // Past the small constants that stand for a default: the default
+            // memory pool (1) and the legacy and per-thread streams (1, 2).
+            next_handle: (backend << 20) + 0x100,
+            current_ctx: 0,
+            primary_ctxs: HashMap::new(),
+            current_mem_pool: None,
             guest_ram: Vec::new(),
+            #[cfg(test)]
+            graph_destroys: Vec::new(),
+            live_contexts: std::collections::HashSet::new(),
         }
     }
 }
@@ -6808,22 +8013,53 @@ impl Backend for CpuBackend {
         (pci_bus_id == "0000:00:00.0").then_some(0).ok_or(101)
     }
     fn ctx_create(&mut self, _device: i32) -> CuResult<u64> {
-        Ok(self.handle())
+        self.current_ctx = self.handle();
+        self.live_contexts.insert(self.current_ctx);
+        Ok(self.current_ctx)
     }
-    fn ctx_destroy(&mut self, _ctx: u64) -> CuResult<()> {
+    fn ctx_destroy(&mut self, ctx: u64) -> CuResult<()> {
+        self.live_contexts.remove(&ctx);
+        if self.current_ctx == ctx {
+            self.current_ctx = 0;
+        }
         Ok(())
     }
-    fn ctx_set_current(&mut self, _ctx: u64) -> CuResult<()> {
+    fn ctx_set_current(&mut self, ctx: u64) -> CuResult<()> {
+        self.current_ctx = ctx;
         Ok(())
+    }
+    fn ctx_get_current(&mut self) -> u64 {
+        self.current_ctx
     }
     fn ctx_get_stream_priority_range(&mut self) -> CuResult<(i32, i32)> {
         Ok((0, 0))
     }
-    fn primary_ctx_retain(&mut self, _device: i32) -> CuResult<u64> {
-        Ok(self.handle())
+    fn primary_ctx_retain(&mut self, device: i32) -> CuResult<u64> {
+        let ctx = match self.primary_ctxs.get_mut(&device) {
+            Some((ctx, refs)) => {
+                *refs = refs.saturating_add(1);
+                *ctx
+            }
+            None => {
+                let ctx = self.handle();
+                self.primary_ctxs.insert(device, (ctx, 1));
+                ctx
+            }
+        };
+        self.current_ctx = ctx;
+        Ok(ctx)
     }
-    fn primary_ctx_release(&mut self, _device: i32) -> CuResult<()> {
+    fn primary_ctx_release(&mut self, device: i32) -> CuResult<()> {
+        if let Some((_, refs)) = self.primary_ctxs.get_mut(&device) {
+            *refs -= 1;
+            if *refs == 0 {
+                self.primary_ctxs.remove(&device);
+            }
+        }
         Ok(())
+    }
+    fn primary_ctx_active(&mut self, device: i32) -> bool {
+        self.primary_ctxs.contains_key(&device)
     }
     fn module_load_data(&mut self, _image: &[u8]) -> CuResult<u64> {
         Ok(self.handle())
@@ -6852,6 +8088,13 @@ impl Backend for CpuBackend {
         Ok(())
     }
     fn mem_alloc(&mut self, bytes: u64) -> CuResult<u64> {
+        // Emulated device memory is host heap: hold the guest to the device
+        // size this backend reports, as a real driver would, instead of
+        // letting the allocator abort the process on a count it cannot meet.
+        let used: u64 = self.mem.values().map(|buf| buf.len() as u64).sum();
+        if bytes > self.device_total_mem(0)?.saturating_sub(used) {
+            return Err(2); // CUDA_ERROR_OUT_OF_MEMORY
+        }
         let dptr = self.next_dptr;
         self.next_dptr += bytes.max(1);
         self.mem.insert(dptr, vec![0u8; bytes as usize]);
@@ -6874,7 +8117,10 @@ impl Backend for CpuBackend {
     ) -> CuResult<u64> {
         Ok(self.handle())
     }
-    fn mem_pool_destroy(&mut self, _pool: u64) -> CuResult<()> {
+    fn mem_pool_destroy(&mut self, pool: u64) -> CuResult<()> {
+        if self.current_mem_pool == Some(pool) {
+            self.current_mem_pool = None;
+        }
         Ok(())
     }
     fn mem_pool_set_attribute(&mut self, _pool: u64, _attr: i32, _value: u64) -> CuResult<()> {
@@ -6914,9 +8160,10 @@ impl Backend for CpuBackend {
         Ok(1)
     }
     fn device_get_mem_pool(&mut self, _device: i32) -> CuResult<u64> {
-        Ok(1)
+        Ok(self.current_mem_pool.unwrap_or(1))
     }
-    fn device_set_mem_pool(&mut self, _device: i32, _pool: u64) -> CuResult<()> {
+    fn device_set_mem_pool(&mut self, _device: i32, pool: u64) -> CuResult<()> {
+        self.current_mem_pool = Some(pool);
         Ok(())
     }
     fn memcpy_htod(&mut self, dptr: u64, data: &[u8], _stream: u64) -> CuResult<()> {
@@ -7040,9 +8287,13 @@ impl Backend for CpuBackend {
         Err(CUDA_ERROR_NOT_SUPPORTED)
     }
     fn graph_exec_destroy(&mut self, _graph_exec: u64) -> CuResult<()> {
+        #[cfg(test)]
+        self.graph_destroys.push(_graph_exec);
         Err(CUDA_ERROR_NOT_SUPPORTED)
     }
     fn graph_destroy(&mut self, _graph: u64) -> CuResult<()> {
+        #[cfg(test)]
+        self.graph_destroys.push(_graph);
         Err(CUDA_ERROR_NOT_SUPPORTED)
     }
     fn graph_get_node_count(&mut self, _graph: u64) -> CuResult<u64> {
@@ -7203,7 +8454,7 @@ mod tests {
                 .filter_map(|line| line.split_whitespace().last())
                 .any(|mapped| mapped == canonical.to_string_lossy())
         };
-        assert!(rings._file_mapping.is_some());
+        assert!(rings.file_mapping.is_some());
         assert!(mapping_is_listed());
         drop(rings);
         // Do not query the stale address with mincore: another parallel test
@@ -7236,6 +8487,32 @@ mod tests {
         drop(file);
         assert_eq!(range.as_slice(), b"3456");
         assert!(range.slice(4, 1).is_none());
+    }
+
+    #[test]
+    fn repeated_func_attribute_sets_hand_a_clone_one_value_per_attribute() {
+        let layout: Arc<LayoutCell> = Arc::new(Mutex::new(GoldenLayout::default()));
+        {
+            let mut golden = layout.lock().unwrap();
+            golden.functions.insert(0x10, (0x1, "attention".into()));
+            golden.functions.insert(0x20, (0x1, "decode".into()));
+            for value in 0..1000 {
+                record_func_attr(&mut golden, 0x10, 8, value);
+            }
+            record_func_attr(&mut golden, 0x10, 9, 50);
+            record_func_attr(&mut golden, 0x10, 8, 65536);
+            record_func_attr(&mut golden, 0x20, 8, 7);
+        }
+        let token = 0xA7A7_0000_0000_0001;
+        layout_handoff_register(&layout, token);
+
+        let (_, functions, ..) = module_handoff_snapshot(token).unwrap();
+        let replayed: HashMap<u64, Vec<(i32, i32)>> = functions
+            .into_iter()
+            .map(|(function, _, _, attrs)| (function, attrs))
+            .collect();
+        assert_eq!(replayed[&0x10], [(8, 65536), (9, 50)]);
+        assert_eq!(replayed[&0x20], [(8, 7)]);
     }
 
     #[cfg(target_os = "linux")]
@@ -7452,6 +8729,85 @@ mod tests {
         set_worker_graph_oplogs(vec![(7, exec, vec![vec![1, 2, 3]])]);
         assert_eq!(worker_graph_oplog(exec), Some(vec![vec![1, 2, 3]]));
         assert_eq!(worker_graph_oplogs_len(), 1);
+    }
+
+    #[test]
+    fn golden_layout_keeps_graph_records_only_for_live_execs() {
+        let ser = |arg: u8| GraphSer {
+            nodes: vec![GraphKernelNode {
+                func: 0x20,
+                grid: [1; 3],
+                block: [1; 3],
+                shared_mem: 0,
+                params: vec![vec![arg; 64]],
+            }],
+            edges: Vec::new(),
+        };
+        let (graph, exec) = (VHANDLE_TAG | 1, VHANDLE_TAG | 2);
+        let mut layout = GoldenLayout::default();
+
+        // Execs of one template share its snapshot instead of copying it.
+        layout.record_graph(graph, exec, ser(7));
+        layout.record_graph(graph, exec + 1, ser(7));
+        assert!(Arc::ptr_eq(&layout.graphs[0].2, &layout.graphs[1].2));
+        // A handle reused for another capture does not inherit the old nodes.
+        layout.record_graph(graph, exec + 2, ser(9));
+        assert!(*layout.graphs[2].2 == ser(9));
+
+        // Destroying an exec releases its record and op-log, and only those.
+        layout.graph_oplogs.push((graph, exec, vec![vec![1, 2, 3]]));
+        assert!(layout.forget_exec(exec));
+        assert!(!layout.forget_exec(exec));
+        assert!(layout.graph_oplogs.is_empty());
+        let left: Vec<u64> = layout.graphs.iter().map(|(_, e, _)| *e).collect();
+        assert_eq!(left, [exec + 1, exec + 2]);
+        assert!(layout.forget_exec(exec + 1) && layout.forget_exec(exec + 2));
+        assert!(layout.graphs.is_empty());
+    }
+
+    #[test]
+    fn destroyed_exec_is_retired_under_either_handle_spelling() {
+        let (graph, exec, other) = (VHANDLE_TAG | 1, VHANDLE_TAG | 2, VHANDLE_TAG | 3);
+        let (real, other_real) = (0x7000_u64, 0x7100_u64);
+        let mut sess = Session::default();
+        let mut backend = CpuBackend::default();
+        let instantiate = |sess: &mut Session, vh: u64, real: u64| {
+            sess.graph_vhandles
+                .lock()
+                .unwrap()
+                .insert(vh, (GraphKind::Exec, real));
+            sess.owned_graph_reals.insert(real, GraphKind::Exec);
+            let mut layout = sess.golden_layout.lock().unwrap();
+            layout.record_graph(graph, vh, GraphSer::default());
+            layout.graph_oplogs.push((graph, vh, vec![vec![1]]));
+        };
+        let recorded = |sess: &Session| -> Vec<u64> {
+            let layout = sess.golden_layout.lock().unwrap();
+            assert_eq!(layout.graphs.len(), layout.graph_oplogs.len());
+            layout.graphs.iter().map(|(_, e, _)| *e).collect()
+        };
+        let revision = |sess: &Session| sess.golden_layout.lock().unwrap().handoff_revision;
+        instantiate(&mut sess, other, other_real);
+
+        // Destroyed by the virtual handle, then by the real one: either way
+        // the virtual handle goes with its record.
+        for (destroys, graph_exec) in [(1, exec), (2, real)] {
+            instantiate(&mut sess, exec, real);
+            dispatch(
+                &mut sess,
+                &mut backend,
+                Request::GraphExecDestroy { graph_exec },
+            );
+            assert_eq!(recorded(&sess), [other]);
+            assert_eq!(
+                revision(&sess),
+                destroys,
+                "a cached clone handoff must be rebuilt"
+            );
+        }
+        let vhandles = sess.graph_vhandles.lock().unwrap();
+        assert_eq!(vhandles.get(&exec), None);
+        assert_eq!(vhandles.get(&other), Some(&(GraphKind::Exec, other_real)));
     }
 
     #[test]
@@ -7723,6 +9079,46 @@ mod tests {
     }
 
     #[test]
+    fn auto_graph_segment_with_library_call_is_never_captured() {
+        let mut sess = Session::default();
+        let mut backend = CpuBackend::default();
+        let dptr = match dispatch(&mut sess, &mut backend, Request::MemAlloc { bytes: 8 }).1 {
+            Response::Dptr(dptr) => dptr,
+            other => panic!("unexpected allocation response: {other:?}"),
+        };
+        // cudnnSetStream(handle, stream 0) beside stream work. Under capture
+        // the handle would be pointed at the private capture stream and keep
+        // it after that stream is destroyed.
+        let segment = Request::AutoGraphSegment {
+            ops: vec![
+                encode_request(&Request::MemsetD8Async {
+                    dptr,
+                    value: 1,
+                    bytes: 8,
+                    stream: 0,
+                }),
+                encode_request(&Request::LibCall {
+                    lib: 2,
+                    func: 2,
+                    args: vec![0; 16],
+                }),
+            ],
+        };
+        let handles_minted = backend.next_handle;
+        for _ in 0..4 {
+            // Run request by request every time: the CPU backend has no
+            // libraries, so the library call itself reports NOT_FOUND.
+            assert_eq!(
+                dispatch(&mut sess, &mut backend, segment.clone()).0,
+                CUDA_ERROR_NOT_FOUND
+            );
+        }
+        // Never counted towards promotion, and no capture stream was created.
+        assert!(sess.auto_graphs.is_empty());
+        assert_eq!(backend.next_handle, handles_minted);
+    }
+
+    #[test]
     fn unknown_handle_rejected() {
         let mut sess = Session::default();
         let mut b = CpuBackend::default();
@@ -7749,13 +9145,9 @@ mod tests {
     // never reached it (the real driver would have dereferenced the value).
     #[test]
     fn forged_and_destroyed_raw_handles_never_reach_the_backend() {
+        let _daemon_rules = VMM_TRANS_RULES.lock().unwrap();
         let mut sess = Session::default();
-        // Keep this test's handles distinct from every other test's: the
-        // live-handle registries are process-wide.
-        let mut b = CpuBackend {
-            next_handle: 0x5100_0000,
-            ..Default::default()
-        };
+        let mut b = CpuBackend::default();
         let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
 
         // Forged handles of every raw kind.
@@ -7877,6 +9269,105 @@ mod tests {
             "an unloaded module is a dangling pointer"
         );
     }
+
+    // The driver frees a context's streams, events and modules with the
+    // context: when it is destroyed, or when the last reference on a primary
+    // context is released, whichever session held it. They are dangling from
+    // then on, like the ones the guest destroyed one by one, while those of a
+    // context that lives on keep working.
+    #[test]
+    fn handles_of_a_destroyed_context_never_reach_the_backend() {
+        // A device distinct from every other test's: the registries are
+        // process-wide.
+        const DEVICE: i32 = 0x52;
+        let mut b = CpuBackend::default();
+        let (mut sess, mut other) = (Session::default(), Session::default());
+        let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
+        let handle = |sess: &mut Session, b: &mut CpuBackend, req| match dispatch(sess, b, req).1 {
+            Response::Handle(h) => h,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        // A stream, an event and a module in the current context.
+        let create = |sess: &mut Session, b: &mut CpuBackend| {
+            (
+                handle(sess, b, Request::StreamCreate { flags: 0 }),
+                handle(sess, b, Request::EventCreate { flags: 0 }),
+                handle(sess, b, Request::ModuleLoadData { image: vec![] }),
+            )
+        };
+        let uses = |(stream, event, module): (u64, u64, u64)| {
+            [
+                Request::StreamQuery { stream },
+                Request::EventQuery { event },
+                Request::EventRecord { event, stream },
+                Request::ModuleGetFunction {
+                    module,
+                    name: "vecadd".into(),
+                },
+            ]
+        };
+        let expect = |sess: &mut Session, b: &mut CpuBackend, handles, expected, why: &str| {
+            for req in uses(handles) {
+                let label = format!("{req:?}");
+                assert_eq!(status(sess, b, req), expected, "{label}: {why}");
+            }
+        };
+
+        handle(&mut sess, &mut b, Request::CtxCreate { device: DEVICE });
+        let kept = create(&mut sess, &mut b);
+        let ctx = handle(&mut sess, &mut b, Request::CtxCreate { device: DEVICE });
+        let gone = create(&mut sess, &mut b);
+        expect(&mut sess, &mut b, gone, 0, "its context is live");
+        assert_eq!(status(&mut sess, &mut b, Request::CtxDestroy { ctx }), 0);
+        expect(
+            &mut sess,
+            &mut b,
+            gone,
+            CUDA_ERROR_INVALID_HANDLE,
+            "its context was destroyed",
+        );
+        expect(&mut sess, &mut b, kept, 0, "another context was destroyed");
+
+        // The primary context goes with the last of the references that the
+        // sessions of the process hold on it, not before.
+        let retain = Request::PrimaryCtxRetain { device: DEVICE };
+        let release = Request::PrimaryCtxRelease { device: DEVICE };
+        handle(&mut sess, &mut b, retain.clone());
+        handle(&mut other, &mut b, retain);
+        let gone = create(&mut sess, &mut b);
+        assert_eq!(status(&mut sess, &mut b, release.clone()), 0);
+        expect(&mut sess, &mut b, gone, 0, "its context is still retained");
+        assert_eq!(status(&mut other, &mut b, release), 0);
+        expect(
+            &mut sess,
+            &mut b,
+            gone,
+            CUDA_ERROR_INVALID_HANDLE,
+            "the last reference on its context was released",
+        );
+        // What is left of a destroyed context is not destroyed a second time.
+        let (stream, event, module) = gone;
+        assert_eq!(
+            status(&mut sess, &mut b, Request::StreamDestroy { stream }),
+            CUDA_ERROR_INVALID_HANDLE
+        );
+        assert!(!worker_handle_take(&WORKER_EVENTS, event));
+        assert!(!worker_module_take(module));
+
+        expect(&mut sess, &mut b, kept, 0, "its context is live");
+        let (stream, event, module) = kept;
+        for req in [
+            Request::StreamDestroy { stream },
+            Request::EventDestroy { event },
+            Request::ModuleUnload { module },
+        ] {
+            assert_eq!(status(&mut sess, &mut b, req), 0);
+        }
+    }
+    // `set_vmm_trans` puts the whole process under a clone worker's rules for
+    // VMM handles. A test that installs the map and a test that relies on the
+    // daemon's rules (no map) hold this so they cannot overlap.
+    static VMM_TRANS_RULES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // Full client↔serve round-trip over an in-process socketpair-like channel.
     #[test]
@@ -8098,15 +9589,114 @@ mod tests {
         drop(cli);
         server.join().unwrap();
     }
-    // A connection may not allocate past SMOLVM_CUDA_VRAM_LIMIT_MB; freeing
-    // returns budget. (Env is process-global; restored at the end so
-    // parallel tests never see the 1 MB cap on their own allocations.)
+    // A chunk record whose chunk is larger than what is left of its declared
+    // frame is refused before anything is copied: the frame cap applies to
+    // what the host buffers, not just to the guest's declaration.
+    #[test]
+    fn ring_chunk_larger_than_declared_frame_is_refused() {
+        use crate::ring::{Ring, LEN_INDIRECT};
+        use std::sync::mpsc::{Receiver, Sender};
+        struct Chan {
+            tx: Sender<u8>,
+            rx: Receiver<u8>,
+        }
+        impl Write for Chan {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                for &x in buf {
+                    self.tx
+                        .send(x)
+                        .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for Chan {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                match self.rx.recv() {
+                    Ok(b) => {
+                        buf[0] = b;
+                        Ok(1)
+                    }
+                    Err(_) => Ok(0), // EOF
+                }
+            }
+        }
+
+        const PAGES: usize = 24;
+        const PAGE: usize = 4096;
+        let layout = std::alloc::Layout::from_size_align(PAGES * PAGE, PAGE).unwrap();
+        // SAFETY: fresh allocation, zeroed, intentionally leaked.
+        let hva = unsafe {
+            let p = std::alloc::alloc_zeroed(layout);
+            assert!(!p.is_null());
+            p as usize
+        };
+
+        let (c2s_tx, c2s_rx) = std::sync::mpsc::channel();
+        let (s2c_tx, s2c_rx) = std::sync::mpsc::channel();
+        let server_side = Chan {
+            tx: s2c_tx,
+            rx: c2s_rx,
+        };
+        let client_side = Chan {
+            tx: c2s_tx,
+            rx: s2c_rx,
+        };
+        let server = std::thread::spawn(move || {
+            let mut b = CpuBackend::default();
+            b.set_guest_ram(vec![(0, 0, u64::MAX / 2)]); // identity: hva == gpa
+            serve(server_side, &mut b)
+        });
+
+        let mut cli = Client::new(client_side);
+        cli.init(0).unwrap();
+        let vas = |r: std::ops::Range<usize>| -> Vec<*mut u8> {
+            r.map(|i| (hva + i * PAGE) as *mut u8).collect()
+        };
+        let gpas = |r: std::ops::Range<usize>| -> Vec<u64> {
+            r.map(|i| (hva + i * PAGE) as u64).collect()
+        };
+        cli.ring_setup(
+            PAGE,
+            (vas(0..8), gpas(0..8)),
+            (vas(8..16), gpas(8..16)),
+            (vas(16..24), gpas(16..24)),
+        )
+        .unwrap();
+        assert_eq!(cli.device_get_count().unwrap(), 1);
+
+        // A hostile guest publishes a record declaring a 16-byte frame but a
+        // chunk the size of the whole bounce area, straight onto the request
+        // ring. The well-formed client only ever sends chunk <= total - off.
+        // SAFETY: the same leaked, page-aligned request pages the client uses.
+        let req = unsafe { Ring::from_pages(vas(0..8), PAGE) };
+        let mut rec = [0u8; 16];
+        rec[..8].copy_from_slice(&16u64.to_le_bytes());
+        rec[8..].copy_from_slice(&((8 * PAGE) as u64).to_le_bytes());
+        assert!(req.try_push(&rec, LEN_INDIRECT));
+        // The next client op doorbells the host if it parked; the host pops
+        // the hostile record first and must drop the connection on it.
+        assert!(cli.device_get_count().is_err());
+        let err = server.join().unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "ring: oversized chunk");
+    }
+    // A connection may not allocate past its limit; freeing returns budget.
+    // The limit is the session's rather than SMOLVM_CUDA_VRAM_LIMIT_MB, which
+    // tests running in parallel would see too.
     #[test]
     fn vram_quota_enforced() {
-        std::env::set_var("SMOLVM_CUDA_VRAM_LIMIT_MB", "1");
-        let mut sess = Session::default();
-        let mut b = CpuBackend::default();
         let mb = 1024 * 1024;
+        let mut sess = Session {
+            vram_limit_bytes: Some(mb),
+            ..Session::default()
+        };
+        let mut b = CpuBackend::default();
         let (st, total) = dispatch(&mut sess, &mut b, Request::DeviceTotalMem { device: 0 });
         assert_eq!(st, 0);
         assert!(matches!(total, Response::Bytes(n) if n == mb));
@@ -8132,8 +9722,91 @@ mod tests {
         assert_eq!(st, 0);
         let (st, _) = dispatch(&mut sess, &mut b, Request::MemAlloc { bytes: mb / 4 });
         assert_eq!(st, 0);
-        std::env::remove_var("SMOLVM_CUDA_VRAM_LIMIT_MB");
     }
+
+    // A guest may ask for the IPC handle of one allocation any number of times.
+    // The daemon-wide table must hold one entry per live exported object, not
+    // one per call, and give the entry up when the object is freed.
+    #[test]
+    fn ipc_export_keeps_one_token_per_live_object() {
+        let mut sess = Session::default();
+        let mut b = CpuBackend::default();
+        let mut dptrs = [0u64; 3];
+        for dptr in &mut dptrs {
+            *dptr = match dispatch(&mut sess, &mut b, Request::MemAlloc { bytes: 4096 }).1 {
+                Response::Dptr(d) => d,
+                other => panic!("unexpected MemAlloc response: {other:?}"),
+            };
+        }
+        let [freed, freed_async, kept] = dptrs;
+        // CpuBackend has no CUDA IPC, so publish the way the IpcGet*Handle arms
+        // do once the driver has returned a handle.
+        let mem = |dptr, bytes| IpcExport::Memory {
+            dptr,
+            handle: [7; 64],
+            bytes,
+            context: 1,
+            device: 0,
+        };
+        let export_mem = |sess: &mut Session, dptr, bytes| {
+            publish_ipc_handle(&mut sess.ipc_exported_mem, dptr, mem(dptr, bytes)).unwrap()
+        };
+        let first = export_mem(&mut sess, freed, 4096);
+        for _ in 0..1000 {
+            assert_eq!(export_mem(&mut sess, freed, 8192), first);
+        }
+        assert_eq!(sess.ipc_exported_mem.len(), 1);
+        // The repeated export refreshed the one entry in place.
+        assert!(matches!(
+            resolve_ipc_handle(&first),
+            Ok(IpcExport::Memory { bytes: 8192, .. })
+        ));
+        let second = export_mem(&mut sess, freed_async, 4096);
+        let third = export_mem(&mut sess, kept, 4096);
+        assert!(first != second && second != third && first != third);
+
+        // An event's raw handle is a separate namespace from device pointers.
+        let event = 0x5200_e000;
+        worker_handle_register(&WORKER_EVENTS, event, 0);
+        sess.owned_events.insert(event);
+        let export_event = |sess: &mut Session| {
+            publish_ipc_handle(
+                &mut sess.ipc_exported_events,
+                event,
+                IpcExport::Event {
+                    event,
+                    handle: [9; 64],
+                    context: 1,
+                },
+            )
+            .unwrap()
+        };
+        let event_token = export_event(&mut sess);
+        assert_eq!(export_event(&mut sess), event_token);
+        assert_eq!(sess.ipc_exported_events.len(), 1);
+
+        // Freeing or destroying an object withdraws its token and no other.
+        let gone = |token| resolve_ipc_handle(token).err() == Some(CUDA_ERROR_INVALID_HANDLE);
+        let (st, _) = dispatch(&mut sess, &mut b, Request::MemFree { dptr: freed });
+        assert_eq!(st, 0);
+        assert!(gone(&first) && !gone(&second) && !gone(&third) && !gone(&event_token));
+        let free_async = Request::MemFreeAsync {
+            dptr: freed_async,
+            stream: 0,
+        };
+        assert_eq!(dispatch(&mut sess, &mut b, free_async).0, 0);
+        assert!(gone(&second) && !gone(&third) && !gone(&event_token));
+        let (st, _) = dispatch(&mut sess, &mut b, Request::EventDestroy { event });
+        assert_eq!(st, 0);
+        assert!(gone(&event_token) && !gone(&third));
+        assert!(sess.ipc_exported_events.is_empty());
+        assert_eq!(sess.ipc_exported_mem.len(), 1);
+
+        // Whatever is still exported when the connection ends goes with it.
+        reclaim_session(&mut sess, &mut b);
+        assert!(gone(&third));
+    }
+
     // Modules and functions are raw host handles on the wire, so a handle minted
     // on one connection resolves on another (both retain the same primary
     // context). This is what lets a forked VM clone reconnect on a fresh session
@@ -8240,7 +9913,10 @@ mod tests {
 
         // Parent captured a graph (vh → real) and registered under its token.
         let parent: Arc<GraphVhMap> = Arc::new(Mutex::new(HashMap::new()));
-        parent.lock().unwrap().insert(vh, real_exec);
+        parent
+            .lock()
+            .unwrap()
+            .insert(vh, (GraphKind::Exec, real_exec));
         graph_handoff_register(&parent, 0, 0xA1A1_0000_0000_0001);
 
         // Clone resumes the parent's token: it must inherit the vh → real entry
@@ -8249,14 +9925,17 @@ mod tests {
         graph_handoff_register(&clone, 0xA1A1_0000_0000_0001, 0xA1A1_0000_0000_0002);
         assert_eq!(
             clone.lock().unwrap().get(&vh).copied(),
-            Some(real_exec),
+            Some((GraphKind::Exec, real_exec)),
             "clone must inherit the parent's captured-graph handle"
         );
         // The parent keeps running, so neither side may free it any more.
         assert!(graph_handed_off(real_exec));
         // A session resuming its own token keeps its map (and does not deadlock).
         graph_handoff_register(&clone, 0xA1A1_0000_0000_0002, 0xA1A1_0000_0000_0004);
-        assert_eq!(clone.lock().unwrap().get(&vh).copied(), Some(real_exec));
+        assert_eq!(
+            clone.lock().unwrap().get(&vh).copied(),
+            Some((GraphKind::Exec, real_exec))
+        );
 
         // Resuming a token whose session is gone yields an empty map, not a fault.
         let orphan: Arc<GraphVhMap> = Arc::new(Mutex::new(HashMap::new()));
@@ -8265,6 +9944,33 @@ mod tests {
             orphan.lock().unwrap().is_empty(),
             "a dead lineage token hands off nothing"
         );
+    }
+
+    /// A re-captured exec sits in the process registry for every session of a
+    /// clone worker to adopt, so no adopter's destroy may reach the driver.
+    #[test]
+    fn replayed_exec_is_not_freed_by_an_adopting_session() {
+        // Distinct from every other test's handles: the registries are
+        // process-wide.
+        let exec_vh = VHANDLE_TAG | 0x0000_0000_00A4_0001;
+        let exec = 0xA4A4_0000_0000_0001_u64;
+        replayed_exec_put(exec_vh, exec);
+        // What `reclaim_session` consults before freeing an owned real.
+        assert!(graph_handed_off(exec));
+
+        // CpuBackend refuses graph_exec_destroy, so a status of 0 means the
+        // destroy never reached the backend.
+        let mut backend = CpuBackend::default();
+        let mut sess = Session::default();
+        adopt_replayed_exec(&mut sess, exec_vh, exec);
+        let destroy = Request::GraphExecDestroy {
+            graph_exec: exec_vh,
+        };
+        let (status, _) = dispatch(&mut sess, &mut backend, destroy);
+        assert_eq!(status, 0, "the destroy reached the backend");
+        assert!(!sess.owned_graph_reals.contains_key(&exec));
+        // The registry still names the exec for the next session to adopt.
+        assert_eq!(replayed_exec_get(exec_vh), Some(exec));
     }
 
     #[test]
@@ -8398,6 +10104,1196 @@ mod tests {
             "mismatched proto hash must be rejected"
         );
     }
+
+    // A graph, a graph exec and an imported event each have two names: the
+    // virtual id the guest chose (or the id IpcOpenEventHandle minted) and
+    // the raw pointer. Destroying the object by one name must retire the
+    // other. The CPU backend has neither graphs nor IPC and answers
+    // NOT_SUPPORTED, so that status shows a call reached it and
+    // INVALID_HANDLE that `dispatch` refused it first.
+    #[test]
+    fn destroying_by_one_name_retires_the_other() {
+        let mut sess = Session::default();
+        let mut b = CpuBackend::default();
+        let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
+
+        // What StreamEndCapture and GraphInstantiate record for a guest that
+        // passed virtual ids: one pair is destroyed by its raw pointers, the
+        // other by its ids.
+        let launch = |graph_exec| Request::GraphLaunch {
+            graph_exec,
+            stream: 0,
+        };
+        let nodes = |graph| Request::GraphGetNodes { graph };
+        for by_pointer in [true, false] {
+            let graph = 0x5200_1000 + u64::from(by_pointer);
+            let exec = 0x5200_2000 + u64::from(by_pointer);
+            let (graph_vh, exec_vh) = (VHANDLE_TAG | graph, VHANDLE_TAG | exec);
+            for (vh, real, kind) in [
+                (graph_vh, graph, GraphKind::Graph),
+                (exec_vh, exec, GraphKind::Exec),
+            ] {
+                sess.graph_vhandles.lock().unwrap().insert(vh, (kind, real));
+                sess.owned_graph_reals.insert(real, kind);
+            }
+            // A clone's patched exec also stands in for an inherited one.
+            sess.clone_graph_execs.insert(0x5200_3000, exec);
+            for req in [launch(exec), launch(exec_vh), nodes(graph), nodes(graph_vh)] {
+                assert_eq!(status(&mut sess, &mut b, req), CUDA_ERROR_NOT_SUPPORTED);
+            }
+
+            let (exec_name, graph_name) = if by_pointer {
+                (exec, graph)
+            } else {
+                (exec_vh, graph_vh)
+            };
+            let destroys = [
+                Request::GraphExecDestroy {
+                    graph_exec: exec_name,
+                },
+                Request::GraphDestroy { graph: graph_name },
+            ];
+            for req in destroys {
+                assert_eq!(
+                    status(&mut sess, &mut b, req),
+                    CUDA_ERROR_NOT_SUPPORTED,
+                    "the destroy reaches the backend"
+                );
+            }
+            let stale = [
+                launch(exec),
+                launch(exec_vh),
+                nodes(graph),
+                nodes(graph_vh),
+                Request::GraphInstantiate {
+                    graph: graph_vh,
+                    exec_vh: 0,
+                },
+                Request::GraphExecUpdate {
+                    graph_exec: exec_vh,
+                    graph: graph_vh,
+                },
+            ];
+            for req in stale {
+                let label = format!("{req:?}");
+                assert_eq!(
+                    status(&mut sess, &mut b, req),
+                    CUDA_ERROR_INVALID_HANDLE,
+                    "{label} names a destroyed object (destroyed by pointer: {by_pointer})"
+                );
+            }
+            assert!(sess.clone_graph_execs.is_empty());
+        }
+
+        // A same-context IpcOpenEventHandle borrows the producer's event
+        // under a new id, on the exporting session and on any other.
+        let event = match dispatch(&mut sess, &mut b, Request::EventCreate { flags: 0 }).1 {
+            Response::Handle(h) => h,
+            other => panic!("unexpected EventCreate response: {other:?}"),
+        };
+        let export = IpcExport::Event {
+            event,
+            handle: [0; 64],
+            context: 0,
+        };
+        let token = publish_ipc_handle(&mut HashMap::new(), event, export).unwrap();
+        let open = || Request::IpcOpenEventHandle {
+            handle: token.to_vec(),
+        };
+        let mut other = Session::default();
+        let mut ids = Vec::new();
+        for sess in [&mut sess, &mut other] {
+            let id = match dispatch(sess, &mut b, open()).1 {
+                Response::Handle(h) => h,
+                other => panic!("unexpected IpcOpenEventHandle response: {other:?}"),
+            };
+            assert_eq!(
+                status(sess, &mut b, Request::EventSynchronize { event: id }),
+                0
+            );
+            ids.push(id);
+        }
+        assert_eq!(
+            status(&mut sess, &mut b, Request::EventDestroy { event }),
+            0
+        );
+        for (sess, &id) in [&mut sess, &mut other].into_iter().zip(&ids) {
+            assert_eq!(
+                status(sess, &mut b, Request::EventSynchronize { event: id }),
+                CUDA_ERROR_INVALID_HANDLE,
+                "the id names a destroyed event"
+            );
+            assert_eq!(
+                status(sess, &mut b, open()),
+                CUDA_ERROR_INVALID_HANDLE,
+                "the token names a destroyed event"
+            );
+            // The id itself can still be given back.
+            assert_eq!(status(sess, &mut b, Request::EventDestroy { event: id }), 0);
+        }
+        remove_ipc_handle(&token);
+    }
+
+    // Under fork isolation a captured graph becomes the template of the exec
+    // instantiated from it, and a resumed session that inherited the exec
+    // re-instantiates that template on launch. The graph has no entry of its
+    // own in the handed-off map when the guest named it by its raw handle, so
+    // the end of its owner's connection must keep it as `GraphDestroy` does.
+    #[test]
+    fn reclaim_keeps_the_template_of_a_handed_off_exec() {
+        // Distinct from every other test's handles and tokens: the template,
+        // handoff and lineage registries are process-wide.
+        let (graph, exec, unrelated) = (0x5201_0001_u64, 0x5201_0002_u64, 0x5201_0003_u64);
+        let exec_vh = VHANDLE_TAG | 0x0000_0000_0000_0009;
+
+        // What `StreamEndCapture { graph_vh: 0 }` and `GraphInstantiate` leave
+        // behind: both reals owned, only the exec under a virtual name.
+        let mut owner = Session::default();
+        owner.owned_graph_reals.extend([
+            (graph, GraphKind::Graph),
+            (exec, GraphKind::Exec),
+            (unrelated, GraphKind::Graph),
+        ]);
+        owner
+            .graph_vhandles
+            .lock()
+            .unwrap()
+            .insert(exec_vh, (GraphKind::Exec, exec));
+        exec_template_register(exec, graph);
+        template_graph_mark(graph);
+        graph_handoff_register(&owner.graph_vhandles, 0, 0xA7A7_0000_0000_0001);
+
+        let resumed = Session::default();
+        graph_handoff_register(
+            &resumed.graph_vhandles,
+            0xA7A7_0000_0000_0001,
+            0xA7A7_0000_0000_0002,
+        );
+        assert_eq!(
+            resumed.graph_vhandles.lock().unwrap().get(&exec_vh),
+            Some(&(GraphKind::Exec, exec))
+        );
+
+        let mut b = CpuBackend::default();
+        reclaim_session(&mut owner, &mut b);
+        assert!(
+            !b.graph_destroys.contains(&exec),
+            "the resumed session can still launch the exec"
+        );
+        assert!(
+            !b.graph_destroys.contains(&graph),
+            "and launching it re-instantiates this template"
+        );
+        assert_eq!(exec_template_lookup(exec), Some(graph));
+        assert!(
+            b.graph_destroys.contains(&unrelated),
+            "a graph nobody else can reach is still freed"
+        );
+    }
+
+    #[test]
+    fn clone_does_not_resolve_functions_of_an_unloaded_module() {
+        let golden_module = 0x6f00_0000_0000_0011;
+        let used_function = 0x6f00_0000_0000_0012;
+        let unused_function = 0x6f00_0000_0000_0013;
+        // This thread's lazy sources only: the process-global ones belong to
+        // whichever test installed them.
+        MOD_IMAGES.with(|images| {
+            images.borrow_mut().insert(
+                golden_module,
+                ModuleHandoffBytes::from_owned(vec![1, 2, 3, 4]),
+            );
+        });
+        FUNC_META.with(|functions| {
+            let mut functions = functions.borrow_mut();
+            for function in [used_function, unused_function] {
+                functions.insert(function, (golden_module, "vecadd".into(), Vec::new()));
+            }
+        });
+        // Worker handles no other test mints: the live-module registry is
+        // shared by every backend in the process.
+        let mut backend = CpuBackend {
+            next_handle: 0x6f00_0000_0000_0020,
+            ..CpuBackend::default()
+        };
+        let mut sess = Session::default();
+        assert_ne!(xlat_func(&mut backend, used_function), 0);
+
+        let (st, _) = dispatch(
+            &mut sess,
+            &mut backend,
+            Request::ModuleUnload {
+                module: golden_module,
+            },
+        );
+        assert_eq!(st, 0);
+        let (st, _) = dispatch(
+            &mut sess,
+            &mut backend,
+            Request::ModuleGetFunction {
+                module: golden_module,
+                name: "vecadd".into(),
+            },
+        );
+        assert_eq!(st, CUDA_ERROR_INVALID_HANDLE);
+        // The inherited function this thread never resolved names the same
+        // module: it must not be looked up in the unloaded one either.
+        assert_eq!(xlat_func(&mut backend, unused_function), 0);
+        let (st, _) = dispatch(
+            &mut sess,
+            &mut backend,
+            Request::FuncGetParamInfo {
+                function: unused_function,
+            },
+        );
+        assert_eq!(
+            st, CUDA_ERROR_INVALID_HANDLE,
+            "a function of an unloaded module must fail, not resolve"
+        );
+    }
+
+    // The driver keeps one primary-context reference count per process, and a
+    // shared daemon serves every machine's session from that process. A
+    // session may give back only the retains it took: the CPU backend accepts
+    // any release, so INVALID_CONTEXT here proves the call never reached it
+    // (the real driver would have dropped another session's reference and,
+    // at zero, reset the context that session is still working in).
+    #[test]
+    fn primary_ctx_release_without_a_retain_never_reaches_the_backend() {
+        let mut holder = Session::default();
+        let mut other = Session::default();
+        let mut b = CpuBackend::default();
+        let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
+        let retain = || Request::PrimaryCtxRetain { device: 0 };
+        let release = || Request::PrimaryCtxRelease { device: 0 };
+
+        assert_eq!(status(&mut holder, &mut b, retain()), 0);
+        assert_eq!(
+            status(&mut other, &mut b, release()),
+            CUDA_ERROR_INVALID_CONTEXT,
+            "a session that retained nothing has nothing to release"
+        );
+
+        // A session's own retains are released once each, and no further.
+        assert_eq!(status(&mut other, &mut b, retain()), 0);
+        assert_eq!(status(&mut other, &mut b, retain()), 0);
+        assert_eq!(status(&mut other, &mut b, release()), 0);
+        assert_eq!(status(&mut other, &mut b, release()), 0);
+        assert_eq!(
+            status(&mut other, &mut b, release()),
+            CUDA_ERROR_INVALID_CONTEXT,
+            "a third release has no retain of this session to pair with"
+        );
+
+        // None of that touched the first session's reference.
+        assert_eq!(holder.primary_retains.get(&0), Some(&1));
+        assert_eq!(status(&mut holder, &mut b, release()), 0);
+        assert_eq!(
+            status(&mut holder, &mut b, release()),
+            CUDA_ERROR_INVALID_CONTEXT
+        );
+    }
+
+    /// The golden's library-handle record is guest-driven: it must hold what a
+    /// clone worker has to replay — one entry per LIVE context, carrying the
+    /// 8-byte id the create reads — and not the argument blobs of every create
+    /// the guest ever sent.
+    #[test]
+    fn lib_handle_record_keeps_only_live_contexts() {
+        let layout: LayoutCell = std::sync::Mutex::new(GoldenLayout::default());
+        let handles = || layout.lock().unwrap().lib_handles.clone();
+        let revision = || layout.lock().unwrap().handoff_revision;
+        let id = VHANDLE_TAG | 7;
+        let real = 0x7f00_1234_5000_u64.to_le_bytes();
+
+        // cudnnCreate whose args carry a megabyte the create never reads.
+        let mut padded = id.to_le_bytes().to_vec();
+        padded.resize(8 + (1 << 20), 0xAA);
+        record_lib_handle(&layout, 2, 0, &padded, &real);
+        assert_eq!(handles(), vec![(2, 0, id, id.to_le_bytes().to_vec())]);
+        assert_eq!(revision(), 1);
+
+        // A re-create under the same id replaces the entry; the same id in
+        // another library is a context of its own.
+        record_lib_handle(&layout, 2, 0, &padded, &real);
+        record_lib_handle(&layout, 1, 0, &id.to_le_bytes(), &real);
+        assert_eq!(
+            handles(),
+            vec![
+                (2, 0, id, id.to_le_bytes().to_vec()),
+                (1, 0, id, id.to_le_bytes().to_vec()),
+            ]
+        );
+
+        // Descriptor calls are not context-level, and a destroy of a value
+        // that was never recorded changes nothing a clone has to pick up.
+        let before = revision();
+        record_lib_handle(&layout, 2, 3, &padded, &real);
+        record_lib_handle(&layout, 2, 5, &id.to_le_bytes(), &[]);
+        record_lib_handle(&layout, 2, 1, &(id + 1).to_le_bytes(), &[]);
+        record_lib_handle(&layout, 2, 0, &[0; 7], &real);
+        assert_eq!(handles().len(), 2);
+        assert_eq!(revision(), before);
+
+        // cudnnDestroy / cublasDestroy_v2 drop their library's entry.
+        record_lib_handle(&layout, 2, 1, &id.to_le_bytes(), &[]);
+        assert_eq!(handles(), vec![(1, 0, id, id.to_le_bytes().to_vec())]);
+        assert_eq!(revision(), before + 1);
+        record_lib_handle(&layout, 1, 1, &id.to_le_bytes(), &[]);
+        assert!(handles().is_empty());
+
+        // cuBLASLt: the guest value is the pointer the create returned, the
+        // create takes no arguments, and the guest destroys by that pointer.
+        record_lib_handle(&layout, 4, 11, &padded, &real);
+        assert_eq!(
+            handles(),
+            vec![(4, 11, u64::from_le_bytes(real), Vec::new())]
+        );
+        record_lib_handle(&layout, 4, 12, &real, &[]);
+        assert!(handles().is_empty());
+
+        // Contexts that are never destroyed stop being recorded at the cap.
+        for n in 0..MAX_LIB_HANDLES as u64 + 16 {
+            record_lib_handle(&layout, 2, 0, &(VHANDLE_TAG | n).to_le_bytes(), &real);
+        }
+        assert_eq!(handles().len(), MAX_LIB_HANDLES);
+        let kept: usize = handles().iter().map(|(.., args)| args.len()).sum();
+        assert_eq!(kept, MAX_LIB_HANDLES * 8);
+    }
+
+    #[test]
+    fn capture_replay_log_is_dropped_past_its_budget() {
+        let mut sess = Session::default();
+        let mut backend = CpuBackend::default();
+        // What a guest sends to inflate a log: a library call whose
+        // dispatcher reads its leading fields and ignores the rest.
+        let padded_call = |padding: usize| Request::LibCall {
+            lib: 1,
+            func: 37,
+            args: vec![0; 8 + padding],
+        };
+        sess.capture_rec = Some((1, Vec::new()));
+
+        let small = padded_call(0);
+        let cost = replay_op_bytes(&encode_request(&small));
+        dispatch(&mut sess, &mut backend, small);
+        assert_eq!(sess.capture_rec.as_ref().map(|(_, log)| log.len()), Some(1));
+        assert_eq!(sess.capture_rec_bytes, cost);
+
+        dispatch(
+            &mut sess,
+            &mut backend,
+            padded_call(CAPTURE_REPLAY_MAX_BYTES),
+        );
+        assert!(sess.capture_rec.is_none());
+        // Nothing reopens the log until the next StreamBeginCapture.
+        dispatch(&mut sess, &mut backend, padded_call(0));
+        assert!(sess.capture_rec.is_none());
+    }
+
+    #[test]
+    fn layout_retains_replay_logs_only_within_the_budget() {
+        let mut layout = GoldenLayout::default();
+        let half = || vec![vec![0u8; CAPTURE_REPLAY_MAX_BYTES / 2 - 64]];
+
+        assert!(park_capture_oplog(&mut layout, 1, half()));
+        assert!(park_capture_oplog(&mut layout, 2, half()));
+        assert_eq!(layout.handoff_revision, 2);
+        // Promotion to an exec (GraphInstantiate) keeps a log charged.
+        let promoted = layout.pending_oplogs.remove(&1).unwrap();
+        layout.graph_oplogs.push((1, 11, promoted));
+
+        // Many small captures reach no further than one large one.
+        assert!(!park_capture_oplog(&mut layout, 3, vec![vec![0u8; 128]]));
+        assert!(!layout.pending_oplogs.contains_key(&3));
+        assert_eq!(layout.handoff_revision, 2);
+    }
+
+    // A captured graph (`CUgraph`) and an instantiated one (`CUgraphExec`)
+    // are the same `u64` on the wire and live in the same session tables. A
+    // handle the host issued for one must be refused where the other is
+    // expected, under its real value and under its virtual id. The CPU
+    // backend answers every graph call NOT_SUPPORTED, so that status proves
+    // the call reached it, and INVALID_HANDLE (or, for a destroy, an
+    // untouched session) that it did not.
+    #[test]
+    fn graph_handles_resolve_only_as_the_kind_they_were_created_as() {
+        let mut b = CpuBackend::default();
+        let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
+        // The CPU backend cannot capture, so record by hand what
+        // StreamEndCapture and GraphInstantiate do. Values no other test uses:
+        // the handed-off registry is process-wide.
+        let (graph, graph_vh) = (0x5200_0001_u64, VHANDLE_TAG | 0x5200_0001);
+        let (exec, exec_vh) = (0x5200_0002_u64, VHANDLE_TAG | 0x5200_0002);
+        let mut sess = Session::default();
+        sess.owned_graph_reals.insert(graph, GraphKind::Graph);
+        sess.owned_graph_reals.insert(exec, GraphKind::Exec);
+        {
+            let mut vhandles = sess.graph_vhandles.lock().unwrap();
+            vhandles.insert(graph_vh, (GraphKind::Graph, graph));
+            vhandles.insert(exec_vh, (GraphKind::Exec, exec));
+        }
+        let launch = |graph_exec| Request::GraphLaunch {
+            graph_exec,
+            stream: 0,
+        };
+        let instantiate = |graph| Request::GraphInstantiate { graph, exec_vh: 0 };
+
+        for (g, x) in [(graph, exec), (graph_vh, exec_vh)] {
+            let right_kind = [
+                launch(x),
+                instantiate(g),
+                Request::GraphGetNodes { graph: g },
+                Request::GraphExecUpdate {
+                    graph_exec: x,
+                    graph: g,
+                },
+            ];
+            for req in right_kind {
+                let label = format!("{req:?}");
+                assert_eq!(
+                    status(&mut sess, &mut b, req),
+                    CUDA_ERROR_NOT_SUPPORTED,
+                    "{label} must reach the backend"
+                );
+            }
+            let wrong_kind = [
+                launch(g),
+                instantiate(x),
+                Request::GraphGetNodes { graph: x },
+                Request::GraphExecUpdate {
+                    graph_exec: g,
+                    graph: x,
+                },
+                Request::GraphExecUpdate {
+                    graph_exec: x,
+                    graph: x,
+                },
+                Request::GraphExecUpdate {
+                    graph_exec: g,
+                    graph: g,
+                },
+            ];
+            for req in wrong_kind {
+                let label = format!("{req:?}");
+                assert_eq!(
+                    status(&mut sess, &mut b, req),
+                    CUDA_ERROR_INVALID_HANDLE,
+                    "{label} must be refused"
+                );
+            }
+            // A destroy of the other kind frees nothing and forgets nothing,
+            // like one of a handle the session never had.
+            assert_eq!(
+                status(
+                    &mut sess,
+                    &mut b,
+                    Request::GraphExecDestroy { graph_exec: g }
+                ),
+                0
+            );
+            assert_eq!(
+                status(&mut sess, &mut b, Request::GraphDestroy { graph: x }),
+                0
+            );
+            assert_eq!(sess.owned_graph_reals.len(), 2);
+            assert_eq!(sess.graph_vhandles.lock().unwrap().len(), 2);
+        }
+
+        // The matching destroy reaches the backend and retires every name of
+        // the object: destroyed by real value, its virtual id must not go on
+        // naming the freed address, and the other way round.
+        assert_eq!(
+            status(
+                &mut sess,
+                &mut b,
+                Request::GraphExecDestroy { graph_exec: exec }
+            ),
+            CUDA_ERROR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            status(&mut sess, &mut b, Request::GraphDestroy { graph: graph_vh }),
+            CUDA_ERROR_NOT_SUPPORTED
+        );
+        for gone in [launch(exec), launch(exec_vh)] {
+            assert_eq!(
+                status(&mut sess, &mut b, gone),
+                CUDA_ERROR_INVALID_HANDLE,
+                "a destroyed exec is a dangling pointer"
+            );
+        }
+        for gone in [graph, graph_vh] {
+            assert_eq!(
+                status(&mut sess, &mut b, Request::GraphGetNodes { graph: gone }),
+                CUDA_ERROR_INVALID_HANDLE,
+                "a destroyed graph is a dangling pointer"
+            );
+        }
+    }
+
+    // Connections are served on their own threads and raw handles are valid
+    // on all of them, so a destroy can arrive while a request on another
+    // connection is between resolving the handle and returning from the
+    // driver call it makes with it. The destroy must hide the handle from new
+    // requests at once and reach the backend only after that request is done.
+    #[test]
+    fn destroy_waits_for_a_request_still_using_the_handle() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let mut sess = Session::default();
+        let mut b = CpuBackend::default();
+        let stream = match dispatch(&mut sess, &mut b, Request::StreamCreate { flags: 0 }).1 {
+            Response::Handle(h) => h,
+            other => panic!("unexpected StreamCreate response: {other:?}"),
+        };
+
+        // A request on another connection: it has resolved the stream and
+        // stays inside its driver call until told to return. A request
+        // dispatched inside it (as a graph segment's are) ends its own use of
+        // the stream, not its parent's.
+        let (resolved_tx, resolved_rx) = channel();
+        let (return_tx, return_rx) = channel::<()>();
+        let user = std::thread::spawn(move || {
+            let _request = HandleUses::begin();
+            let resolved = live_stream(stream);
+            let nested = dispatch(
+                &mut Session::default(),
+                &mut CpuBackend::default(),
+                Request::StreamQuery { stream },
+            );
+            resolved_tx.send((resolved, nested.0)).unwrap();
+            return_rx.recv().unwrap();
+        });
+        assert_eq!(resolved_rx.recv().unwrap(), (Ok(stream), 0));
+
+        let (destroyed_tx, destroyed_rx) = channel();
+        let destroyer = std::thread::spawn(move || {
+            let status = dispatch(&mut sess, &mut b, Request::StreamDestroy { stream }).0;
+            destroyed_tx.send(status).unwrap();
+        });
+        // The destroy has claimed the stream once new requests are refused…
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while live_stream(stream).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "destroy never started"
+            );
+            std::thread::yield_now();
+        }
+        // …and does not go on to the backend while the other request uses it.
+        assert_eq!(
+            destroyed_rx.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        return_tx.send(()).unwrap();
+        assert_eq!(destroyed_rx.recv().unwrap(), 0);
+        user.join().unwrap();
+        destroyer.join().unwrap();
+        assert_eq!(live_stream(stream), Err(CUDA_ERROR_INVALID_HANDLE));
+    }
+
+    // A process's channels share one fork layout, which lives as long as any
+    // of them. What a channel still has mapped and reserved when it ends is
+    // freed by the host, so it must leave the layout too: a clone spawn
+    // exports the handle of every chunk the layout lists.
+    #[test]
+    fn ended_channel_takes_its_vmm_ranges_out_of_the_shared_layout() {
+        let mut first = Session::default();
+        let mut second = Session {
+            golden_layout: first.golden_layout.clone(),
+            ..Session::default()
+        };
+        let chunk = |handle| ChunkCover {
+            size: 0x20_0000,
+            handle,
+            ghandle: handle,
+            ..ChunkCover::default()
+        };
+        {
+            let mut layout = first.golden_layout.lock().unwrap();
+            layout.reservations.insert(0x1000_0000, 0x20_0000);
+            layout.maps.insert(0x1000_0000, chunk(0x5300_0001));
+            layout.reservations.insert(0x2000_0000, 0x20_0000);
+            layout.maps.insert(0x2000_0000, chunk(0x5300_0002));
+        }
+        first.owned_vmm_reservations.insert(0x1000_0000, 0x20_0000);
+        device_range_register(RangeKind::Reservation, 0x1000_0000);
+        first.owned_vmm_maps.insert(0x1000_0000, 0x20_0000);
+        device_range_register(RangeKind::Mapping, 0x1000_0000);
+        second.owned_vmm_reservations.insert(0x2000_0000, 0x20_0000);
+        device_range_register(RangeKind::Reservation, 0x2000_0000);
+        second.owned_vmm_maps.insert(0x2000_0000, 0x20_0000);
+        device_range_register(RangeKind::Mapping, 0x2000_0000);
+
+        reclaim_session(&mut second, &mut CpuBackend::default());
+
+        let layout = first.golden_layout.lock().unwrap();
+        assert_eq!(
+            layout.maps.keys().copied().collect::<Vec<_>>(),
+            [0x1000_0000],
+            "the live channel's chunk stays, the ended channel's is gone"
+        );
+        assert_eq!(
+            layout.reservations.keys().copied().collect::<Vec<_>>(),
+            [0x1000_0000]
+        );
+    }
+
+    // The fork export hands a layout's handle to the driver on behalf of no
+    // request, so it gets the request paths' check: only an allocation this
+    // process created and has not released. The CPU backend has no export, so
+    // NOT_SUPPORTED shows the call reached it and INVALID_HANDLE that it did
+    // not.
+    #[test]
+    fn fork_export_refuses_a_released_vmm_handle() {
+        let mut b = CpuBackend::default();
+        // Distinct from every other test's (process-wide registries).
+        let handle = 0x5300_0010;
+        assert_eq!(
+            export_live_vmm_handle(&mut b, handle),
+            Err(CUDA_ERROR_INVALID_HANDLE),
+            "never created"
+        );
+        worker_handle_register(&WORKER_VMM_HANDLES, handle, 0);
+        assert_eq!(
+            export_live_vmm_handle(&mut b, handle),
+            Err(CUDA_ERROR_NOT_SUPPORTED)
+        );
+        assert!(worker_handle_take(&WORKER_VMM_HANDLES, handle));
+        assert_eq!(
+            export_live_vmm_handle(&mut b, handle),
+            Err(CUDA_ERROR_INVALID_HANDLE),
+            "released: a dangling pointer"
+        );
+    }
+
+    // A clone worker holds each inherited VMM allocation once, whichever of
+    // the clone's channels names it: every channel serves on its own thread
+    // and resolves the golden handle through the one map the worker installed,
+    // so a release on one channel retires the handle on all of them. The CPU
+    // backend has no VMM entry points, so NOT_SUPPORTED proves a call reached
+    // the backend and any other status that `dispatch` answered on its own.
+    #[test]
+    fn inherited_vmm_handle_is_released_once_across_clone_channels() {
+        let _worker_rules = VMM_TRANS_RULES.lock().unwrap();
+        let golden = 0x5200_0000_0000_0001;
+        let worker = 0x5200_0000_0000_0002;
+        // Installed once, before any channel is served (`run_clone_worker`).
+        set_vmm_trans(HashMap::from([(golden, worker)]));
+        // One guest channel: its own thread, session and backend handle.
+        let channel = |requests: Vec<Request>| {
+            std::thread::spawn(move || {
+                let mut sess = Session::default();
+                let mut b = CpuBackend::default();
+                requests
+                    .into_iter()
+                    .map(|req| dispatch(&mut sess, &mut b, req).0)
+                    .collect::<Vec<i32>>()
+            })
+            .join()
+            .unwrap()
+        };
+        let map = Request::MemMap {
+            va: 0x7200_0000,
+            size: 4096,
+            offset: 0,
+            handle: golden,
+        };
+        let release = Request::MemRelease { handle: golden };
+
+        let first = channel(vec![map.clone(), release.clone(), release.clone()]);
+        let second = channel(vec![release, map]);
+        *VMM_TRANS.lock().unwrap() = None;
+
+        assert_eq!(
+            first,
+            [CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_NOT_SUPPORTED, 0],
+            "the inherited handle maps and is released once; a repeat is a no-op"
+        );
+        assert_eq!(
+            second,
+            [0, CUDA_ERROR_INVALID_HANDLE],
+            "another channel must not release or map the handle again"
+        );
+    }
+
+    // A memory pool travels as a per-session id, and the id table is all that
+    // keeps a destroyed pool from the driver. `DeviceGetMemPool` hands out a
+    // second id for the current pool, also on another connection: each must die
+    // with the pool, which only its creator may destroy.
+    #[test]
+    fn mem_pool_ids_die_with_the_pool_on_every_connection() {
+        fn handle(reply: (i32, Response)) -> u64 {
+            match reply {
+                (0, Response::Handle(id)) => id,
+                other => panic!("expected a handle, got {other:?}"),
+            }
+        }
+        let mut b = CpuBackend::default();
+        let mut owner = Session::default();
+        let mut other = Session::default();
+        let create = || Request::MemPoolCreate {
+            alloc_type: 1,
+            handle_types: 0,
+            location_type: 1,
+            location_id: 0,
+            max_size: 0,
+            usage: 0,
+        };
+        let trim = |pool| Request::MemPoolTrimTo { pool, min_bytes: 0 };
+        let destroy = |pool| Request::MemPoolDestroy { pool };
+
+        let created = handle(dispatch(&mut owner, &mut b, create()));
+        let (st, _) = dispatch(
+            &mut owner,
+            &mut b,
+            Request::DeviceSetMemPool {
+                device: 0,
+                pool: created,
+            },
+        );
+        assert_eq!(st, 0);
+        let queried = handle(dispatch(
+            &mut owner,
+            &mut b,
+            Request::DeviceGetMemPool { device: 0 },
+        ));
+        assert_eq!(dispatch(&mut owner, &mut b, trim(queried)).0, 0);
+
+        // The other connection sees the owner's pool as current and may use it,
+        // but not destroy it.
+        let borrowed = handle(dispatch(
+            &mut other,
+            &mut b,
+            Request::DeviceGetMemPool { device: 0 },
+        ));
+        assert_eq!(dispatch(&mut other, &mut b, trim(borrowed)).0, 0);
+        assert_eq!(
+            dispatch(&mut other, &mut b, destroy(borrowed)).0,
+            CUDA_ERROR_INVALID_HANDLE
+        );
+
+        // Destroying it by one id retires them all.
+        assert_eq!(dispatch(&mut owner, &mut b, destroy(created)).0, 0);
+        for (owned, stale) in [(true, created), (true, queried), (false, borrowed)] {
+            let sess = if owned { &mut owner } else { &mut other };
+            for req in [trim(stale), destroy(stale)] {
+                assert_eq!(dispatch(sess, &mut b, req).0, CUDA_ERROR_INVALID_HANDLE);
+            }
+        }
+        assert!(owner.owned_mem_pools.is_empty());
+
+        // The default pool is current again: usable from any connection, and
+        // never handed to the driver's destroy.
+        let default = handle(dispatch(
+            &mut other,
+            &mut b,
+            Request::DeviceGetMemPool { device: 0 },
+        ));
+        assert_eq!(dispatch(&mut other, &mut b, trim(default)).0, 0);
+        assert_eq!(
+            dispatch(&mut other, &mut b, destroy(default)).0,
+            CUDA_ERROR_INVALID_HANDLE
+        );
+        assert_eq!(dispatch(&mut other, &mut b, trim(default)).0, 0);
+    }
+
+    // The driver hands a freed address out again. A connection whose record of
+    // one is stale, because another connection freed what was there, must not
+    // free what a third one has there now.
+    #[test]
+    fn reclaim_leaves_what_another_connection_has_at_a_reused_address() {
+        // Distinct from every other test's (process-wide registries).
+        let (event, reserved) = (0x5400_e000, 0x5400_0000_0000);
+        let mut b = CpuBackend::default();
+        let alloc = |sess: &mut Session, b: &mut CpuBackend| match dispatch(
+            sess,
+            b,
+            Request::MemAlloc { bytes: 64 },
+        ) {
+            (0, Response::Dptr(d)) => d,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let connection = || {
+            begin_connection();
+            (CONNECTION.with(|c| c.get()), Session::default())
+        };
+
+        let (stale_id, mut stale) = connection();
+        let dptr = alloc(&mut stale, &mut b);
+        let kept = alloc(&mut stale, &mut b);
+        worker_handle_register(&WORKER_EVENTS, event, 0);
+        stale.owned_events.insert(event);
+        device_range_register(RangeKind::Reservation, reserved);
+        stale.owned_vmm_reservations.insert(reserved, 4096);
+
+        // Another connection frees all but `kept` and gets the addresses back.
+        let (_, mut current) = connection();
+        assert!(worker_handle_take(&WORKER_EVENTS, event));
+        worker_handle_register(&WORKER_EVENTS, event, 0);
+        device_range_register(RangeKind::Allocation, dptr);
+        device_range_register(RangeKind::Reservation, reserved);
+        current.owned_dptrs.insert(dptr, 64);
+
+        CONNECTION.with(|c| c.set(stale_id));
+        reclaim_session(&mut stale, &mut b);
+        assert!(worker_handle_use(&WORKER_EVENTS, event));
+        assert!(
+            b.mem_free(kept).is_err(),
+            "its own allocation was not freed"
+        );
+        assert_eq!(b.mem_free(dptr), Ok(()));
+    }
+
+    // Every session of the process shares the primary context. Destroying it is
+    // refused outright: an attempt would take all their handles out of use.
+    #[test]
+    fn the_shared_primary_context_cannot_be_destroyed() {
+        let mut sess = Session::default();
+        let mut b = CpuBackend::default();
+        let ctx = match dispatch(&mut sess, &mut b, Request::PrimaryCtxRetain { device: 0 }) {
+            (0, Response::Handle(h)) => h,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        assert_eq!(
+            dispatch(&mut sess, &mut b, Request::CtxDestroy { ctx }).0,
+            CUDA_ERROR_INVALID_CONTEXT
+        );
+        assert!(sess.contexts.contains_key(&ctx));
+    }
+
+    // A guest that exits or is killed sends no CtxDestroy. The contexts its
+    // connection created must still die with it: once the session is gone no
+    // one can name them, and each holds host and device memory for as long as
+    // the serving process lives. Primary contexts are shared and only released.
+    #[test]
+    fn reclaim_destroys_contexts_the_session_created() {
+        let mut sess = Session::default();
+        let mut b = CpuBackend::default();
+        let handle = |sess: &mut Session, b: &mut CpuBackend, req| match dispatch(sess, b, req) {
+            (0, Response::Handle(h)) => h,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let abandoned = handle(&mut sess, &mut b, Request::CtxCreate { device: 0 });
+        let destroyed = handle(&mut sess, &mut b, Request::CtxCreate { device: 0 });
+        let primary = handle(&mut sess, &mut b, Request::PrimaryCtxRetain { device: 0 });
+        assert_eq!(b.live_contexts.len(), 2);
+        let ctx_destroy = Request::CtxDestroy { ctx: destroyed };
+        assert_eq!(dispatch(&mut sess, &mut b, ctx_destroy).0, 0);
+        let primary_release = Request::PrimaryCtxRelease { device: 0 };
+        assert_eq!(dispatch(&mut sess, &mut b, primary_release).0, 0);
+
+        // Only the context nothing destroyed is left to reclaim: not the one
+        // the guest destroyed itself, and not the primary context, whose id
+        // stays in `contexts` after its release.
+        let abandoned = sess.contexts[&abandoned];
+        assert!(sess.contexts.contains_key(&primary));
+        assert_eq!(
+            sess.owned_contexts,
+            std::collections::HashSet::from([abandoned])
+        );
+        assert_eq!(b.live_contexts, sess.owned_contexts);
+
+        reclaim_session(&mut sess, &mut b);
+        assert!(sess.owned_contexts.is_empty());
+        assert!(
+            b.live_contexts.is_empty(),
+            "a created context outlived its connection"
+        );
+    }
+
+    // A connection may not hold more than MAX_SESSION_EVENTS live events,
+    // however it asks for them, nor more than MAX_SESSION_STREAMS live
+    // streams; destroying one returns budget.
+    #[test]
+    fn session_event_and_stream_caps_enforced() {
+        let mut sess = Session::default();
+        let mut b = CpuBackend::default();
+        let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
+        let batch = Request::EventCreateBatch {
+            flags: 0,
+            count: 256,
+        };
+        for _ in 0..MAX_SESSION_EVENTS / 256 - 1 {
+            assert_eq!(status(&mut sess, &mut b, batch.clone()), 0);
+        }
+        let event = match dispatch(&mut sess, &mut b, Request::EventCreate { flags: 0 }).1 {
+            Response::Handle(h) => h,
+            other => panic!("unexpected EventCreate response: {other:?}"),
+        };
+        // 255 slots left: a whole batch no longer fits and creates nothing.
+        assert_eq!(status(&mut sess, &mut b, batch.clone()), 2);
+        assert_eq!(sess.owned_events.len(), MAX_SESSION_EVENTS - 255);
+        let fill = Request::EventCreateBatch {
+            flags: 0,
+            count: 255,
+        };
+        assert_eq!(status(&mut sess, &mut b, fill), 0);
+        assert_eq!(sess.owned_events.len(), MAX_SESSION_EVENTS);
+        assert_eq!(
+            status(&mut sess, &mut b, Request::EventCreate { flags: 0 }),
+            2,
+            "an event past the session cap must report OUT_OF_MEMORY"
+        );
+        assert_eq!(
+            status(&mut sess, &mut b, Request::EventDestroy { event }),
+            0
+        );
+        assert_eq!(
+            status(&mut sess, &mut b, Request::EventCreate { flags: 0 }),
+            0
+        );
+
+        let stream = match dispatch(&mut sess, &mut b, Request::StreamCreate { flags: 0 }).1 {
+            Response::Handle(h) => h,
+            other => panic!("unexpected StreamCreate response: {other:?}"),
+        };
+        for _ in 1..MAX_SESSION_STREAMS {
+            assert_eq!(
+                status(&mut sess, &mut b, Request::StreamCreate { flags: 0 }),
+                0
+            );
+        }
+        assert_eq!(
+            status(&mut sess, &mut b, Request::StreamCreate { flags: 0 }),
+            2,
+            "a stream past the session cap must report OUT_OF_MEMORY"
+        );
+        assert_eq!(
+            status(&mut sess, &mut b, Request::StreamDestroy { stream }),
+            0
+        );
+        assert_eq!(
+            status(&mut sess, &mut b, Request::StreamCreate { flags: 0 }),
+            0
+        );
+
+        // Another connection has its own budget.
+        let mut other = Session::default();
+        assert_eq!(status(&mut other, &mut b, batch), 0);
+        assert_eq!(
+            status(&mut other, &mut b, Request::StreamCreate { flags: 0 }),
+            0
+        );
+        reclaim_session(&mut other, &mut b);
+        reclaim_session(&mut sess, &mut b);
+    }
+
+    // A panic while a connection is served must not skip the reclaim: what the
+    // connection allocated would stay with the serving process.
+    #[test]
+    fn session_is_reclaimed_when_serving_panics() {
+        // Delivers its requests, then panics where the next one would be read,
+        // standing in for a request handler that panics.
+        struct PanicsWhenDrained(std::io::Cursor<Vec<u8>>);
+        impl Read for PanicsWhenDrained {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.read(buf)? {
+                    0 => panic!("serving panicked (as this test intends)"),
+                    n => Ok(n),
+                }
+            }
+        }
+        impl Write for PanicsWhenDrained {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let alloc = encode_request(&Request::MemAlloc { bytes: 4096 });
+            write_msg(&mut requests, &alloc).unwrap();
+        }
+        let stream = PanicsWhenDrained(std::io::Cursor::new(requests));
+        let mut b = CpuBackend::default();
+        let first = b.next_dptr;
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            serve_with_options(stream, &mut b, ServeOptions::default())
+        }));
+        assert!(served.is_err(), "the panic still reaches the caller");
+        assert_eq!(b.next_dptr, first + 2 * 4096, "both were served");
+        assert!(b.mem.is_empty(), "and freed before the panic went on");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn module_image_store_reuses_images_and_forgets_unloaded_modules() {
+        let layout: Arc<LayoutCell> = Arc::new(Mutex::new(GoldenLayout::default()));
+        let image: Arc<[u8]> = b"repeated-module-image".as_slice().into();
+        let mut golden = layout.lock().unwrap();
+        for handle in [0x10, 0x20] {
+            retain_module_image(&mut golden, handle, &image);
+            golden.modules.insert(handle, image.clone());
+        }
+        golden.functions.insert(0x11, (0x10, "kernel".into()));
+        golden.func_attrs.insert(0x11, vec![(8, 1)]);
+        let store = golden.module_image_store.as_ref().unwrap();
+        assert_eq!(store.bytes, image.len() as u64);
+        assert_eq!(store.ranges.get(&0x20), store.ranges.get(&0x10));
+
+        let revision = golden.handoff_revision;
+        forget_module(&mut golden, 0x10);
+        assert!(!golden.modules.contains_key(&0x10));
+        assert!(golden.functions.is_empty() && golden.func_attrs.is_empty());
+        assert_ne!(golden.handoff_revision, revision);
+        forget_module(&mut golden, 0x20);
+        assert!(golden
+            .module_image_store
+            .as_ref()
+            .unwrap()
+            .ranges
+            .is_empty());
+
+        // Loading the unloaded bytes again reuses them; other bytes append.
+        retain_module_image(&mut golden, 0x30, &image);
+        retain_module_image(&mut golden, 0x40, b"other-module-image");
+        let store = golden.module_image_store.as_ref().unwrap();
+        assert_eq!(store.ranges.get(&0x30), Some(&(0, image.len() as u64)));
+        assert_eq!(
+            store.bytes,
+            (image.len() + b"other-module-image".len()) as u64
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn module_image_store_stops_at_its_budget() {
+        let mut golden = GoldenLayout::default();
+        let image = b"module-image-within-budget";
+        retain_module_image(&mut golden, 0x10, image);
+        let store = golden.module_image_store.as_mut().unwrap();
+        assert_eq!(store.budget, module_cache_budget());
+        store.budget = image.len() as u64 + 1;
+
+        // Reusing held bytes costs nothing; one more distinct byte past the
+        // budget disables the store for good and keeps the in-memory fallback.
+        retain_module_image(&mut golden, 0x20, image);
+        assert_eq!(
+            golden.module_image_store.as_ref().unwrap().bytes,
+            image.len() as u64
+        );
+        retain_module_image(&mut golden, 0x30, b"xy");
+        assert!(golden.module_image_store.is_none());
+        assert!(golden.module_image_store_failed);
+        retain_module_image(&mut golden, 0x40, b"z");
+        assert!(golden.module_image_store.is_none());
+    }
+
+    /// A guest frame declares the byte count the host sizes a buffer from.
+    /// A count the allocator cannot satisfy must come back as a CUDA error,
+    /// not abort the serving process (the VMM or the shared daemon).
+    #[test]
+    fn oversized_guest_byte_counts_are_refused() {
+        let mut sess = Session::default();
+        let mut backend = CpuBackend::default();
+        let total = backend.device_total_mem(0).unwrap();
+
+        // No session quota is configured, so the emulated device itself
+        // must hold the line at the size it reports.
+        let (status, _) = dispatch(
+            &mut sess,
+            &mut backend,
+            Request::MemAlloc { bytes: 1 << 60 },
+        );
+        assert_eq!(status, 2, "an allocation above the device size must fail");
+        let (status, _) = dispatch(
+            &mut sess,
+            &mut backend,
+            Request::MemAlloc { bytes: total / 2 },
+        );
+        assert_eq!(status, 0);
+        let (status, _) = dispatch(
+            &mut sess,
+            &mut backend,
+            Request::MemAlloc {
+                bytes: total / 2 + 1,
+            },
+        );
+        assert_eq!(status, 2, "the budget covers the sum of live allocations");
+
+        // A D2H reply can never exceed one frame: refuse the count before any
+        // backend allocates for it.
+        let (status, _) = dispatch(
+            &mut sess,
+            &mut backend,
+            Request::MemcpyDtoH {
+                dptr: 0,
+                bytes: 1 << 60,
+                stream: 0,
+            },
+        );
+        assert_eq!(status, CUDA_ERROR_INVALID_VALUE);
+        let (status, _) = dispatch(
+            &mut sess,
+            &mut backend,
+            Request::MemcpyDtoH {
+                dptr: 0,
+                bytes: crate::proto::MAX_MSG as u64 + 1,
+                stream: 0,
+            },
+        );
+        assert_eq!(status, CUDA_ERROR_INVALID_VALUE);
+    }
+
+    /// The guest owns the ring file and can shrink it after the host mapped
+    /// it. The host's next touch of the mapping is then a SIGBUS, which must
+    /// end that connection with an error rather than the serving process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guest_shrinking_its_ring_file_ends_only_its_connection() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const PAGE: usize = 4096;
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "smolvm-ring-shrink-test-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join("ring.bin"))
+            .unwrap();
+        file.set_len((2 * PAGE) as u64).unwrap();
+
+        let (host_end, mut guest_end) = UnixStream::pair().unwrap();
+        let ring_dir = dir.to_string_lossy().into_owned();
+        let server = std::thread::spawn(move || {
+            ring_dir_set(Some(ring_dir));
+            let mut backend = CpuBackend::default();
+            let result = serve(host_end, &mut backend);
+            ring_dir_set(None);
+            result
+        });
+        let setup = Request::RingSetupFile {
+            page_size: PAGE as u32,
+            req_n: 1,
+            resp_n: 1,
+            bounce_n: 0,
+            fname: b"ring.bin".to_vec(),
+        };
+        write_msg(&mut guest_end, &encode_request(&setup)).unwrap();
+        let reply = read_msg(&mut guest_end).unwrap().expect("setup reply");
+        assert_eq!(&reply[..4], &0i32.to_le_bytes(), "file rings accepted");
+
+        // The host is parked on (or spinning towards) the ring header. Shrink
+        // the file under it and ring the doorbell so it touches the header.
+        file.set_len(0).unwrap();
+        guest_end.write_all(&[1u8]).unwrap();
+        let err = server
+            .join()
+            .unwrap()
+            .expect_err("serve must report the lost rings");
+        assert!(err.to_string().contains("shrank"), "{err}");
+        drop(guest_end);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -8451,7 +11347,7 @@ mod ring_wait_tests {
         // publishing the slot, then goes away.
         unsafe { (backing[0].as_mut_ptr() as *mut u32).write_volatile(5) };
         let mut gone = std::io::Cursor::new(Vec::<u8>::new());
-        assert!(next_request(&ring, &mut gone).unwrap().is_none());
+        assert!(next_request(&ring, || false, &mut gone).unwrap().is_none());
     }
 
     #[test]
@@ -8460,9 +11356,15 @@ mod ring_wait_tests {
         let ring = ring(&mut backing);
         assert!(ring.try_push(b"req", 0));
         let mut quiet = std::io::Cursor::new(Vec::<u8>::new());
-        assert_eq!(next_request(&ring, &mut quiet).unwrap().unwrap().0, b"req");
+        assert_eq!(
+            next_request(&ring, || false, &mut quiet)
+                .unwrap()
+                .unwrap()
+                .0,
+            b"req"
+        );
         // Empty ring, guest gone: the wait ends instead of spinning.
-        assert!(next_request(&ring, &mut quiet).unwrap().is_none());
+        assert!(next_request(&ring, || false, &mut quiet).unwrap().is_none());
     }
 
     #[test]
@@ -8470,7 +11372,7 @@ mod ring_wait_tests {
         let mut backing = vec![vec![0u8; 4096]; 2];
         let ring = ring(&mut backing);
         assert!(ring.try_push(&[0xFF; 16], crate::ring::LEN_INDIRECT));
-        let (payload, flags) = await_continue(&ring).unwrap();
+        let (payload, flags) = wait_on_guest(|| Ok(ring.try_pop())).unwrap();
         assert_eq!(payload, vec![0xFF; 16]);
         assert_ne!(flags & crate::ring::LEN_INDIRECT, 0);
     }

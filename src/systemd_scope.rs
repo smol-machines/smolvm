@@ -801,7 +801,7 @@ pub fn scope_process_count(machine_id: &str) -> Option<usize> {
         // An exited process its parent has not reaped yet is still listed;
         // it holds nothing and needs no kill.
         let live = |pid: &str| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            crate::process::read_proc_text(format!("/proc/{pid}/stat"))
                 .ok()
                 .and_then(|stat| {
                     let state = stat

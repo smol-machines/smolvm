@@ -851,6 +851,16 @@ fn grow_disks_locked(
             "specify storage or overlay capacity",
         ));
     }
+    // A volume takes a larger size when it is next attached.
+    #[cfg(unix)]
+    if storage_gb.is_some()
+        && crate::mighty_volume::storage_disk_on_volume(&crate::agent::vm_data_dir(name))
+    {
+        return Err(Error::agent_conflict(
+            "live resize",
+            "this machine's disk is a volume, which grows only while the machine is stopped; stop the machine and resize it again",
+        ));
+    }
     if !db.dependent_clones(name)?.is_empty() {
         return Err(Error::agent_conflict(
             "live resize",

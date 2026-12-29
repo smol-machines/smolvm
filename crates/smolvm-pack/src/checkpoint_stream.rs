@@ -143,7 +143,7 @@ impl<'a> CheckpointStream<'a> {
             }
         }
         file.set_len(self.logical)?;
-        self.read_completion_reply()?;
+        read_completion_reply(&mut *self.source, self.logical)?;
         Ok(written)
     }
 
@@ -229,26 +229,19 @@ impl<'a> CheckpointStream<'a> {
             return Err(invalid());
         }
         self.consumed = true;
-        self.read_completion_reply()
+        read_completion_reply(&mut *self.source, self.logical)
     }
 
-    fn read_completion_reply(&mut self) -> io::Result<()> {
-        let mut reply = Vec::new();
-        (&mut *self.source).take(4097).read_to_end(&mut reply)?;
-        if reply.len() > 4096 {
-            return Err(invalid());
+    /// Give up the reader and return the ranges of RAM still to be read from
+    /// its source, for a caller that sends them elsewhere itself and then
+    /// requires [`read_completion_reply`]. `None` once RAM has been read, and
+    /// for a stream that is not a whole image.
+    pub fn into_ranges(mut self) -> Option<Vec<(u64, u64)>> {
+        if self.delta || self.consumed || self.position != 0 {
+            return None;
         }
-        let reply = std::str::from_utf8(&reply).map_err(|_| invalid())?;
-        let prefix = format!("OK saved ({} bytes, ", self.logical);
-        let regions = reply
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(" regions)\n"))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|n| *n > 0);
-        if regions.is_none() {
-            return Err(invalid());
-        }
-        Ok(())
+        self.ranges.pop();
+        Some(self.ranges)
     }
 
     pub(crate) fn append<W: Write>(&mut self, archive: &mut tar::Builder<W>) -> io::Result<()> {
@@ -316,8 +309,32 @@ impl<'a> CheckpointStream<'a> {
         }
         let padding = (512 - stored % 512) % 512;
         archive.get_mut().write_all(&[0; 512][..padding as usize])?;
-        self.read_completion_reply()
+        read_completion_reply(&mut *self.source, self.logical)
     }
+}
+
+/// Require the runtime's success reply after all the RAM of an image of
+/// `logical` bytes has been read from `source`.
+pub fn read_completion_reply(source: &mut dyn Read, logical: u64) -> io::Result<()> {
+    let mut reply = Vec::new();
+    source.take(4097).read_to_end(&mut reply)?;
+    if reply.len() > 4096 {
+        return Err(invalid());
+    }
+    let reply = std::str::from_utf8(&reply).map_err(|_| invalid())?;
+    let prefix = format!("OK saved ({logical} bytes, ");
+    let regions = reply
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(" regions)\n"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| *n > 0);
+    if regions.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the runtime did not save the image: {}", reply.trim_end()),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

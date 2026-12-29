@@ -125,6 +125,18 @@ pub(crate) struct HostConfig {
     pub cpu_quota: i64,
     pub cpu_period: i64,
     pub init: Option<bool>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub log_config: LogConfig,
+}
+
+/// `HostConfig.LogConfig`: the log driver and its options (`--log-opt`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub(crate) struct LogConfig {
+    #[serde(deserialize_with = "null_as_default")]
+    pub r#type: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub config: BTreeMap<String, String>,
 }
 
 /// One host binding of a container port.

@@ -13,9 +13,9 @@ use crate::oci::{generate_container_id, OciSpec};
 use crate::paths::{self, STORAGE_ROOT};
 use crate::process::{WaitResult, TIMEOUT_EXIT_CODE};
 use sha2::{Digest, Sha256};
+use smolvm_oci_layer::decompress_layer_reader;
 #[cfg(test)]
 use smolvm_oci_layer::extract_oci_layer;
-use smolvm_oci_layer::{decompress_layer_reader, extract_oci_layer_with_size};
 use smolvm_protocol::disk_volume::DiskVolume;
 use smolvm_protocol::guest_env;
 use smolvm_protocol::{
@@ -803,7 +803,7 @@ fn starts_blank(device: &Path) -> std::io::Result<bool> {
 /// Give a blank volume its filesystem. Called only for a disk
 /// [`starts_blank`] has passed.
 #[cfg(target_os = "linux")]
-fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
+pub(crate) fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
     let (mkfs, args): (&str, &[&str]) = match fstype {
         "xfs" => ("mkfs.xfs", &["-q", "-f", "-K"]),
         _ => (
@@ -1599,6 +1599,7 @@ pub fn packed_layers_use_userxattr() -> bool {
                 std::fs::read_to_string(dir.join(OPAQUE_XATTR_MARKER))
                     .map(|value| value.trim() == "user")
                     .unwrap_or(false)
+                    && own_unpacked_layers(dir).is_none()
             })
             .unwrap_or(false)
     })
@@ -1620,6 +1621,42 @@ fn staged_layer_tars(packed_dir: &Path) -> Result<Vec<PathBuf>> {
     }
     tars.sort();
     Ok(tars)
+}
+
+/// Where on the storage disk at `storage_root` this VM unpacks the layers of
+/// `packed_dir` for itself.
+fn guest_layers_dir(storage_root: &Path, packed_dir: &Path) -> PathBuf {
+    let key = packed_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("packed");
+    storage_root.join(GUEST_LAYERS_DIR).join(key)
+}
+
+/// This disk's own copy of the layers in `packed_dir`, when an earlier boot
+/// unpacked them here because the host had not.
+///
+/// The host may unpack them later, once, for the machines made from then on. A
+/// machine that has its own copy stays on it: its overlay was mounted over that
+/// copy, and hides deleted directories with `trusted.overlay.opaque`. Over the
+/// host's copy it would be mounted with `userxattr`, which does not read those,
+/// and what the machine deleted would be there again.
+fn own_unpacked_layers(packed_dir: &Path) -> Option<PathBuf> {
+    own_unpacked_layers_at(Path::new(STORAGE_ROOT), packed_dir)
+}
+
+fn own_unpacked_layers_at(storage_root: &Path, packed_dir: &Path) -> Option<PathBuf> {
+    let out = guest_layers_dir(storage_root, packed_dir);
+    let marker = std::fs::read_to_string(out.join(GUEST_LAYERS_MARKER)).ok()?;
+    // Layers are named by digest, so the names alone say it is the same image.
+    // The rest of the signature is of tars the host may have written again.
+    let own: std::collections::BTreeSet<&str> = marker
+        .split(',')
+        .filter_map(|part| part.split(':').next()?.strip_suffix(".tar"))
+        .collect();
+    let there = ordered_packed_layer_names(packed_dir).ok()?;
+    let there: std::collections::BTreeSet<&str> = there.iter().map(String::as_str).collect();
+    (own == there).then_some(out)
 }
 
 /// Unpack host-staged layer tars onto the storage disk and return that
@@ -1649,14 +1686,10 @@ where
 {
     let tars = staged_layer_tars(packed_dir)?;
     if tars.is_empty() {
-        return Ok(None);
+        return Ok(own_unpacked_layers(packed_dir));
     }
 
-    let key = packed_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("packed");
-    let out = Path::new(STORAGE_ROOT).join(GUEST_LAYERS_DIR).join(key);
+    let out = guest_layers_dir(Path::new(STORAGE_ROOT), packed_dir);
     let marker = out.join(GUEST_LAYERS_MARKER);
     let signature = staged_tars_signature(&tars)?;
     if std::fs::read_to_string(&marker).ok().as_deref() == Some(signature.as_str()) {
@@ -3288,6 +3321,7 @@ fn fetch_and_extract_layer_with_retry(
     no_proxy: Option<&str>,
     index: usize,
     total_layers: usize,
+    expected: &str,
 ) -> Result<u64> {
     use crate::retry::{
         is_permanent_error, is_transient_network_error, retry_with_backoff, RetryConfig,
@@ -3307,6 +3341,7 @@ fn fetch_and_extract_layer_with_retry(
                 no_proxy,
                 index,
                 total_layers,
+                expected,
             )
         },
         |e| {
@@ -3328,6 +3363,7 @@ fn fetch_and_extract_layer(
     no_proxy: Option<&str>,
     index: usize,
     total_layers: usize,
+    expected: &str,
 ) -> Result<u64> {
     // Clean up an incomplete or unverified layer directory: empty, or left
     // by an interrupted/unflushed earlier extraction (no completion marker).
@@ -3347,7 +3383,37 @@ fn fetch_and_extract_layer(
     );
 
     std::fs::create_dir_all(layer_dir)?;
+    let result = stream_layer_blob(
+        image,
+        layer_digest,
+        oci_platform,
+        auth,
+        proxy,
+        no_proxy,
+        expected,
+        Some(layer_dir),
+    );
+    if result.is_err() {
+        if let Err(e) = std::fs::remove_dir_all(layer_dir) {
+            warn!(layer = %layer_id, error = %e, "failed to clean up layer directory after extraction failure");
+        }
+    }
+    result
+}
 
+/// Stream one layer blob from the registry through
+/// [`smolvm_oci_layer::verify_layer`], unpacking it into `dest` when given.
+#[allow(clippy::too_many_arguments)]
+fn stream_layer_blob(
+    image: &str,
+    layer_digest: &str,
+    oci_platform: Option<&str>,
+    auth: Option<&RegistryAuth>,
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+    expected: &str,
+    dest: Option<&Path>,
+) -> Result<u64> {
     // Set up auth if provided (temp_dir must stay alive until command completes)
     let temp_dir = setup_docker_auth(image, auth)?;
 
@@ -3361,7 +3427,7 @@ fn fetch_and_extract_layer(
     // Capture crane stderr to a file (not a pipe — a file can't deadlock on a
     // full buffer) so the real fetch failure (DNS, TLS, 4xx, redirect) is
     // surfaced instead of a bare "crane blob failed".
-    let crane_stderr_path = layer_dir.join(".crane-stderr");
+    let crane_stderr_path = dest.unwrap_or(temp_dir.path()).join(".crane-stderr");
     match std::fs::File::create(&crane_stderr_path) {
         Ok(f) => {
             crane_cmd.stderr(Stdio::from(f));
@@ -3388,7 +3454,7 @@ fn fetch_and_extract_layer(
         .take()
         .ok_or_else(|| StorageError::new("failed to capture crane stdout".to_string()))?;
 
-    let extract_result = extract_oci_layer_with_size(crane_stdout, layer_dir);
+    let extract_result = smolvm_oci_layer::verify_layer(crane_stdout, expected, dest);
 
     let crane_status = crane
         .wait()
@@ -3422,9 +3488,6 @@ fn fetch_and_extract_layer(
     };
 
     if let Some(message) = layer_failure {
-        if let Err(e) = std::fs::remove_dir_all(layer_dir) {
-            warn!(layer = %layer_id, error = %e, "failed to clean up layer directory after extraction failure");
-        }
         return Err(StorageError::new(message));
     }
 
@@ -3601,6 +3664,7 @@ fn extract_layer_from_file(
     blob: &Path,
     index: usize,
     total_layers: usize,
+    expected: &str,
 ) -> Result<u64> {
     if layer_dir.exists() {
         warn!(layer = %layer_id, "removing incomplete or unverified layer directory");
@@ -3619,7 +3683,7 @@ fn extract_layer_from_file(
 
     std::fs::create_dir_all(layer_dir)?;
     let reader = std::fs::File::open(blob)?;
-    match extract_oci_layer_with_size(reader, layer_dir) {
+    match smolvm_oci_layer::verify_layer(reader, expected, Some(layer_dir)) {
         Ok(size) => {
             let _ = std::fs::remove_file(blob);
             Ok(size)
@@ -3780,8 +3844,6 @@ where
 
     let mut total_layers = layers.len();
 
-    save_image_manifest(root, cache_image, &manifest)?;
-
     // Extract layers with progress updates.
     //
     // Each layer is fetched from the registry and unpacked into its OWN
@@ -3794,7 +3856,7 @@ where
     //
     // Layers extracted by THIS pull; their completion markers are written only
     // after the writeback barrier below confirms the data reached the disk.
-    let mut newly_extracted: Vec<(PathBuf, u64)> = Vec::new();
+    let mut newly_extracted: Vec<(usize, PathBuf, u64)> = Vec::new();
 
     // Decide what actually needs fetching before spawning anything: duplicate
     // digests within one manifest, and layers a previous pull already
@@ -3880,7 +3942,6 @@ where
                 .filter_map(|l| l["digest"].as_str().map(String::from))
                 .collect();
             total_layers = layers.len();
-            save_image_manifest(root, cache_image, &manifest)?;
             pending.clear();
             seen_dirs.clear();
             for (i, layer_digest) in layers.iter().enumerate() {
@@ -3902,18 +3963,63 @@ where
     // call (the only remaining per-request fetch on the warm path).
     let config = match &layout_guard {
         Some(layout) => std::fs::read_to_string(oci_layout_blob(&layout.0, &config_digest))?,
-        None => crane_config(image, oci_platform, auth, proxy, no_proxy)?,
+        None => run_crane(
+            "blob",
+            &format!("{}@{}", image_repo(image), config_digest),
+            oci_platform,
+            auth,
+            proxy,
+            no_proxy,
+        )?,
     };
     let config_id = config_digest
         .strip_prefix("sha256:")
         .unwrap_or(&config_digest);
     let config_path = root.join(CONFIGS_DIR).join(format!("{}.json", config_id));
-    std::fs::write(&config_path, &config)?;
+    if format!("sha256:{:x}", Sha256::digest(config.as_bytes())) != config_digest {
+        return Err(StorageError::new("config digest mismatch"));
+    }
 
     // Parse config for metadata
     let config_json: serde_json::Value =
         serde_json::from_str(&config).map_err(|e| StorageError::parse_error("config", e))?;
 
+    upgrade_ok_markers(root, &layers, &config_json, |blob, id| {
+        match &layout_guard {
+            Some(layout) => {
+                let reader = std::fs::File::open(oci_layout_blob(&layout.0, blob))?;
+                smolvm_oci_layer::verify_layer(reader, id, None)?;
+            }
+            None => {
+                use crate::retry::{
+                    is_permanent_error, is_transient_network_error, retry_with_backoff, RetryConfig,
+                };
+                retry_with_backoff(
+                    RetryConfig::for_network(),
+                    &format!("verify layer {blob}"),
+                    || {
+                        stream_layer_blob(
+                            image,
+                            blob,
+                            oci_platform,
+                            auth,
+                            proxy,
+                            no_proxy,
+                            id,
+                            None,
+                        )
+                    },
+                    |e| {
+                        let error_msg = e.to_string();
+                        !is_permanent_error(&error_msg) && is_transient_network_error(&error_msg)
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+    let ids = verified_diff_ids(root, &layers, &config_json)?;
+    let ids = &ids;
     if !pending.is_empty() {
         // One crane fetch + decompress per worker; more than a handful of
         // concurrent streams only competes for the same link and page cache.
@@ -3946,6 +4052,7 @@ where
                             &oci_layout_blob(&layout.0, &layer_digest),
                             i,
                             total_layers,
+                            ids[i],
                         ),
                         None => fetch_and_extract_layer_with_retry(
                             image,
@@ -3958,6 +4065,7 @@ where
                             no_proxy,
                             i,
                             total_layers,
+                            ids[i],
                         ),
                     }
                     .map(|size| (i, layer_id, layer_dir, size));
@@ -3975,8 +4083,8 @@ where
             let mut first_error: Option<StorageError> = None;
             for received in rx {
                 match received {
-                    Ok((_, layer_id, layer_dir, size)) => {
-                        newly_extracted.push((layer_dir, size));
+                    Ok((i, layer_id, layer_dir, size)) => {
+                        newly_extracted.push((i, layer_dir, size));
                         done += 1;
                         progress(done, total_layers, &layer_id);
                     }
@@ -4007,7 +4115,7 @@ where
     //    (a host out of disk surfaces exactly this way) — only an error-reporting
     //    sync catches it, and a pull must FAIL then, not report done.
     if let Err(sync_error) = sync_layer_writeback(root) {
-        for (dir, _) in &newly_extracted {
+        for (_, dir, _) in &newly_extracted {
             let _ = std::fs::remove_dir_all(dir);
             let _ = std::fs::remove_file(layer_ok_marker(dir));
             let _ = std::fs::remove_file(layer_size_marker(dir));
@@ -4016,12 +4124,18 @@ where
     }
 
     // Markers last: a layer without one is re-pulled, never trusted.
-    for (dir, logical_bytes) in &newly_extracted {
-        std::fs::write(layer_ok_marker(dir), "ok")
+    for (i, dir, logical_bytes) in &newly_extracted {
+        std::fs::write(layer_ok_marker(dir), ids[*i])
             .map_err(|e| StorageError::new(format!("write layer completion marker: {}", e)))?;
         std::fs::write(layer_size_marker(dir), logical_bytes.to_string())
             .map_err(|e| StorageError::new(format!("write layer size marker: {}", e)))?;
     }
+
+    std::fs::write(&config_path, &config)?;
+    save_image_manifest(root, cache_image, &manifest)?;
+    // The image counts as cached from here on, so what says so must outlive a
+    // machine that is killed right after the pull.
+    sync_layer_writeback(root)?;
 
     // Directory traversal is expensive for multi-gigabyte images and image
     // metadata is consulted on every persistent exec. Compute the physical
@@ -4132,10 +4246,21 @@ fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
         return Ok(None);
     }
 
-    // Read and parse manifest
-    let manifest = std::fs::read_to_string(&manifest_path)?;
-    let manifest_json: serde_json::Value =
-        serde_json::from_str(&manifest).map_err(|e| StorageError::parse_error("manifest", e))?;
+    // A machine killed while its files were being written back can leave them
+    // empty. Such an image is not cached: pull it again.
+    let forget = |what: &str, error: std::io::Error| {
+        use std::io::ErrorKind::{InvalidData, NotFound, UnexpectedEof};
+        if !matches!(error.kind(), InvalidData | NotFound | UnexpectedEof) {
+            return Err(StorageError::from(error));
+        }
+        warn!(image = %image, %error, "cached image has an unreadable {what}, cleaning up and will re-pull");
+        forget_cached_image(root, image, &manifest_path);
+        Ok(None)
+    };
+    let manifest_json = match read_json(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(error) => return forget("manifest", error),
+    };
 
     let config_digest =
         manifest_json["config"]["digest"]
@@ -4160,9 +4285,10 @@ fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
         .strip_prefix("sha256:")
         .unwrap_or(config_digest);
     let config_path = root.join(CONFIGS_DIR).join(format!("{}.json", config_id));
-    let config = std::fs::read_to_string(&config_path)?;
-    let config_json: serde_json::Value =
-        serde_json::from_str(&config).map_err(|e| StorageError::parse_error("config", e))?;
+    let config_json = match read_json(&config_path) {
+        Ok(config) => config,
+        Err(error) => return forget("config", error),
+    };
 
     let architecture = config_json["architecture"]
         .as_str()
@@ -4182,9 +4308,7 @@ fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
         if !is_layer_cached(&layer_dir) {
             // Clean up corrupt manifest to avoid repeated failures
             warn!(layer = %layer_id, image = %image, "cached image has a missing or unverified layer, cleaning up and will re-pull");
-            let _ = std::fs::remove_file(&manifest_path);
-            let _ = std::fs::remove_file(image_size_cache_path(root, image));
-            let _ = std::fs::remove_file(image_ref_path(root, image));
+            forget_cached_image(root, image, &manifest_path);
             return Ok(None);
         }
     }
@@ -4226,6 +4350,17 @@ fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
         workdir,
         user,
     }))
+}
+
+/// Drop the record that `image` is cached, so that it is pulled again.
+fn forget_cached_image(root: &Path, image: &str, manifest_path: &Path) {
+    let _ = std::fs::remove_file(manifest_path);
+    let _ = std::fs::remove_file(image_size_cache_path(root, image));
+    let _ = std::fs::remove_file(image_ref_path(root, image));
+}
+
+fn read_json(path: &Path) -> std::io::Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
 /// List all cached images.
@@ -5057,6 +5192,17 @@ fn write_overlay_resolver(root: &Path) -> std::io::Result<bool> {
             libc::AT_SYMLINK_NOFOLLOW,
         )
     } == 0;
+    let contents = overlay_resolv_conf_contents();
+    // Every exec refreshes the resolver, and it is almost always already what
+    // it should be: rewriting it then only truncated the file a workload reads
+    // on each lookup (musl does), which could catch it empty mid-write.
+    if found
+        && st.st_mode & libc::S_IFMT == libc::S_IFREG
+        && st.st_size as usize == contents.len()
+        && resolver_holds(&etc, contents.as_bytes())
+    {
+        return Ok(true);
+    }
     if found && st.st_mode & libc::S_IFMT == libc::S_IFLNK {
         if link_resolves_in_root(&root_dir, c"etc/resolv.conf") {
             return Ok(false);
@@ -5085,8 +5231,32 @@ fn write_overlay_resolver(root: &Path) -> std::io::Result<bool> {
     }
     // SAFETY: `fd` was just opened here and is owned from now on.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    file.write_all(overlay_resolv_conf_contents().as_bytes())?;
+    file.write_all(contents.as_bytes())?;
     Ok(true)
+}
+
+/// Whether `etc/resolv.conf` is a file holding exactly `contents`, read
+/// without following a link.
+fn resolver_holds(etc: &std::fs::File, contents: &[u8]) -> bool {
+    use std::io::Read;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    // SAFETY: `etc` is open and the name is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            etc.as_raw_fd(),
+            c"resolv.conf".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd` was just opened here and is owned from now on.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut held = Vec::with_capacity(contents.len() + 1);
+    file.take(contents.len() as u64 + 1)
+        .read_to_end(&mut held)
+        .is_ok_and(|_| held == contents)
 }
 
 /// Whether `path` names an existing file when its links are resolved with
@@ -6256,7 +6426,7 @@ fn mounted_overlay_is_healthy(merged: &Path) -> bool {
 /// immediately while any restored process still holding it keeps its
 /// references until it exits. Best-effort — a failure here just means the
 /// subsequent fresh mount shadows the stale one.
-fn detach_mount(path: &Path) {
+pub(crate) fn detach_mount(path: &Path) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -7360,15 +7530,75 @@ fn crane_manifest(
     run_crane("manifest", image, oci_platform, auth, proxy, no_proxy)
 }
 
-/// Run crane config command.
-fn crane_config(
-    image: &str,
-    oci_platform: Option<&str>,
-    auth: Option<&RegistryAuth>,
-    proxy: Option<&str>,
-    no_proxy: Option<&str>,
-) -> Result<String> {
-    run_crane("config", image, oci_platform, auth, proxy, no_proxy)
+// Older stores mark a cached layer `ok`, not its DiffID, and a marker whose
+// bytes were not flushed before the VM died is empty. Either was created only
+// after the layer reached the disk, so verify its blob once, leaving the
+// extracted tree alone, and record the DiffID.
+fn upgrade_ok_markers(
+    root: &Path,
+    layers: &[String],
+    config: &serde_json::Value,
+    verify_blob: impl Fn(&str, &str) -> Result<()>,
+) -> Result<()> {
+    let Some(ids) = config["rootfs"]["diff_ids"].as_array() else {
+        return Ok(());
+    };
+    for (blob, id) in layers.iter().zip(ids) {
+        let Some(id) = id.as_str() else { continue };
+        let dir = root
+            .join(LAYERS_DIR)
+            .join(blob.trim_start_matches("sha256:"));
+        if !is_layer_cached(&dir) {
+            continue;
+        }
+        let marker = std::fs::read_to_string(layer_ok_marker(&dir))?;
+        if marker == "ok" || marker.is_empty() {
+            verify_blob(blob, id)?;
+            std::fs::write(layer_ok_marker(&dir), id)
+                .map_err(|e| StorageError::new(format!("write layer completion marker: {}", e)))?;
+        }
+    }
+    Ok(())
+}
+
+// A compressed blob may occur repeatedly or already be on disk. Every
+// occurrence must name the same verified uncompressed stream.
+fn verified_diff_ids<'a>(
+    root: &Path,
+    layers: &[String],
+    config: &'a serde_json::Value,
+) -> Result<Vec<&'a str>> {
+    let invalid = || StorageError::new("invalid image layer DiffIDs");
+    let ids = config["rootfs"]["diff_ids"]
+        .as_array()
+        .filter(|ids| ids.len() == layers.len())
+        .ok_or_else(invalid)?;
+    let mut seen = std::collections::HashMap::new();
+    layers
+        .iter()
+        .zip(ids)
+        .map(|(blob, id)| {
+            let id = id
+                .as_str()
+                .filter(|d| {
+                    d.strip_prefix("sha256:")
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+                .ok_or_else(invalid)?;
+            if seen.insert(blob, id).is_some_and(|old| old != id) {
+                return Err(invalid());
+            }
+            let dir = root
+                .join(LAYERS_DIR)
+                .join(blob.trim_start_matches("sha256:"));
+            if is_layer_cached(&dir) && std::fs::read_to_string(layer_ok_marker(&dir))? != id {
+                return Err(StorageError::new(
+                    "cached layer DiffID mismatch or missing verification. Rebuild the image cache",
+                ));
+            }
+            Ok(id)
+        })
+        .collect()
 }
 
 /// Sanitize image name for use as filename.
@@ -7514,22 +7744,24 @@ fn oci_platform_to_arch(oci_platform: &str) -> String {
     }
 }
 
-/// Calculate directory size recursively.
+/// Total size of the regular files under a directory.
+///
+/// Links are never followed: a layer comes from an image, and a link in it may
+/// point back at its own parent or at anything outside the layer. Directories
+/// wait in a list rather than on the stack, so deep nesting is harmless too.
 fn dir_size(path: &Path) -> Result<u64> {
     let mut size = 0;
+    let mut pending = vec![path.to_path_buf()];
 
-    if path.is_file() {
-        return Ok(std::fs::metadata(path)?.len());
-    }
-
-    for entry in std::fs::read_dir(path)? {
-        let entry: std::fs::DirEntry = entry?;
-        let path = entry.path();
-
-        if path.is_file() {
-            size += std::fs::metadata(&path)?.len();
-        } else if path.is_dir() {
-            size += dir_size(&path)?;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                size += entry.metadata()?.len();
+            }
         }
     }
 
@@ -7538,6 +7770,89 @@ fn dir_size(path: &Path) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dir_size_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let layer = tmp.path().join("layer");
+        let sibling = tmp.path().join("sibling");
+        std::fs::create_dir_all(layer.join("sub")).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(layer.join("file"), [0; 100]).unwrap();
+        std::fs::write(layer.join("sub/file"), [0; 20]).unwrap();
+        std::fs::write(sibling.join("data"), [0; 5000]).unwrap();
+        // One link back to the layer: two would never finish if followed.
+        symlink(".", layer.join("X11")).unwrap();
+        symlink(&sibling, layer.join("other")).unwrap();
+        symlink(sibling.join("data"), layer.join("data")).unwrap();
+        symlink("missing", layer.join("dangling")).unwrap();
+        assert_eq!(super::dir_size(&layer).unwrap(), 120);
+    }
+
+    #[test]
+    fn repeated_and_cached_layers_require_consistent_diff_ids() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let blob = "a".repeat(64);
+        let layers = vec![format!("sha256:{blob}"); 2];
+        let id = format!("sha256:{}", "b".repeat(64));
+        let config = serde_json::json!({"rootfs":{"diff_ids":[id,id]}});
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_ok());
+        assert!(verified_diff_ids(tmp.path(), &layers[..1], &config).is_err());
+        let mixed = serde_json::json!({"rootfs":{"diff_ids":[id,layers[0]]}});
+        assert!(verified_diff_ids(tmp.path(), &layers, &mixed).is_err());
+        let dir = tmp.path().join(LAYERS_DIR).join(&blob);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(layer_ok_marker(&dir), &id).unwrap();
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_ok());
+        std::fs::write(layer_ok_marker(&dir), "ok").unwrap();
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_err());
+    }
+
+    #[test]
+    fn layers_marked_ok_by_older_stores_keep_their_tree_once_the_blob_verifies() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut blob_bytes = Vec::new();
+        tar::Builder::new(&mut blob_bytes).finish().unwrap();
+        let id = format!("sha256:{:x}", Sha256::digest(&blob_bytes));
+        let blob = "a".repeat(64);
+        let layers = vec![format!("sha256:{blob}")];
+        let dir = tmp.path().join(LAYERS_DIR).join(&blob);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "extracted").unwrap();
+        let verify = |_: &str, id: &str| {
+            smolvm_oci_layer::verify_layer(&blob_bytes[..], id, None)?;
+            Ok(())
+        };
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+
+        // A blob that does not match the config fails the pull and keeps `ok`.
+        std::fs::write(layer_ok_marker(&dir), "ok").unwrap();
+        let wrong = format!("sha256:{}", "b".repeat(64));
+        let other = serde_json::json!({"rootfs":{"diff_ids":[&wrong]}});
+        assert!(upgrade_ok_markers(tmp.path(), &layers, &other, verify).is_err());
+        assert_eq!(read(layer_ok_marker(&dir)), "ok");
+        assert!(verified_diff_ids(tmp.path(), &layers, &other).is_err());
+
+        let config = serde_json::json!({"rootfs":{"diff_ids":[id]}});
+        upgrade_ok_markers(tmp.path(), &layers, &config, verify).unwrap();
+        assert_eq!(read(layer_ok_marker(&dir)), id);
+        assert_eq!(read(dir.join("file")), "extracted");
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_ok());
+
+        // A VM that died before its marker's bytes were flushed leaves it empty.
+        std::fs::write(layer_ok_marker(&dir), "").unwrap();
+        upgrade_ok_markers(tmp.path(), &layers, &config, verify).unwrap();
+        assert_eq!(read(layer_ok_marker(&dir)), id);
+
+        // A marker naming another DiffID is not upgraded, and is still refused.
+        std::fs::write(layer_ok_marker(&dir), &wrong).unwrap();
+        upgrade_ok_markers(tmp.path(), &layers, &config, |_, _| panic!("fetched")).unwrap();
+        assert_eq!(read(layer_ok_marker(&dir)), wrong);
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_err());
+    }
+
     #[test]
     fn a_boot_mount_path_is_read_in_one_spelling() {
         for (given, plain) in [
@@ -8256,6 +8571,38 @@ mod tests {
         let err = ordered_packed_layer_names(dir.path())
             .expect_err("a store holding no layer must not resolve");
         assert!(err.to_string().contains("no image layers"), "got: {err}");
+    }
+
+    /// A disk that unpacked its image's layers itself keeps that copy once the
+    /// host has unpacked them too: its overlay is on it. No other disk has one.
+    #[test]
+    fn a_disk_keeps_its_own_unpacked_layers_after_the_host_unpacks_them() {
+        let root = tempfile::tempdir().unwrap();
+        let packed = root.path().join("smolvm_packed");
+        std::fs::create_dir_all(&packed).unwrap();
+        for layer in ["aaaa", "bbbb"] {
+            std::fs::write(packed.join(format!("{layer}.tar")), layer).unwrap();
+        }
+        let disk = root.path().join("disk");
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
+        let own = guest_layers_dir(&disk, &packed);
+        std::fs::create_dir_all(&own).unwrap();
+        // An unpack that was cut short has no marker and is not a copy.
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
+        let signature = staged_tars_signature(&staged_layer_tars(&packed).unwrap()).unwrap();
+        std::fs::write(own.join(GUEST_LAYERS_MARKER), signature).unwrap();
+        for layer in ["aaaa", "bbbb"] {
+            std::fs::create_dir(packed.join(layer)).unwrap();
+        }
+        assert!(staged_layer_tars(&packed).unwrap().is_empty());
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), Some(own));
+        assert_eq!(
+            own_unpacked_layers_at(&root.path().join("new"), &packed),
+            None
+        );
+        // Another image at the same place is not what was unpacked.
+        std::fs::create_dir(packed.join("cccc")).unwrap();
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
     }
 
     /// The fallback still works for a legacy store that has no index at all.
@@ -9072,6 +9419,46 @@ mod tests {
     }
 
     #[test]
+    fn an_image_whose_files_a_crash_left_empty_is_pulled_again() {
+        let image = "docker.io/library/alpine:latest";
+        let (config, layer) = ("c".repeat(64), "d".repeat(64));
+        for (emptied, removed) in [("manifest", false), ("config", false), ("config", true)] {
+            let store = tempfile::tempdir().unwrap();
+            let root = store.path();
+            for dir in [MANIFESTS_DIR, CONFIGS_DIR, LAYERS_DIR] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let config_path = root.join(CONFIGS_DIR).join(format!("{config}.json"));
+            std::fs::write(&config_path, r#"{"os":"linux","config":{}}"#).unwrap();
+            let layer_dir = root.join(LAYERS_DIR).join(&layer);
+            std::fs::create_dir(&layer_dir).unwrap();
+            std::fs::write(layer_ok_marker(&layer_dir), "").unwrap();
+            let manifest = format!(
+                r#"{{"config":{{"digest":"sha256:{config}"}},"layers":[{{"digest":"sha256:{layer}"}}]}}"#
+            );
+            save_image_manifest(root, image, &manifest).unwrap();
+            assert!(query_image_in(root, image).unwrap().is_some());
+
+            let manifest_path = root
+                .join(MANIFESTS_DIR)
+                .join(sanitize_image_name(image) + ".json");
+            let damaged = if emptied == "manifest" {
+                &manifest_path
+            } else {
+                &config_path
+            };
+            if removed {
+                std::fs::remove_file(damaged).unwrap();
+            } else {
+                std::fs::write(damaged, "").unwrap();
+            }
+            assert!(query_image_in(root, image).unwrap().is_none(), "{emptied}");
+            assert!(!manifest_path.exists());
+            assert!(is_layer_cached(&layer_dir), "its layers are still good");
+        }
+    }
+
+    #[test]
     fn test_extract_registry_from_image_normalizes_docker_hub() {
         assert_eq!(
             extract_registry_from_image("alpine:latest"),
@@ -9323,6 +9710,30 @@ mod tests {
             assert!(!root.join("run").exists(), "{name}");
         }
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "agent's own\n");
+    }
+
+    /// Every exec refreshes the resolver: one that already holds what it
+    /// should is not written again, so a workload never reads it truncated.
+    #[test]
+    fn a_resolver_that_already_holds_its_contents_is_not_rewritten() {
+        let _guard = env_lock().lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("etc")).unwrap();
+        let resolver = tmp.path().join("etc/resolv.conf");
+        std::fs::write(&resolver, overlay_resolv_conf_contents()).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&resolver)
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        drop(file);
+        refresh_overlay_resolver(tmp.path()).unwrap();
+        let modified = std::fs::metadata(&resolver).unwrap().modified().unwrap();
+        assert_eq!(modified, std::time::UNIX_EPOCH);
+        assert_eq!(
+            std::fs::read_to_string(&resolver).unwrap(),
+            overlay_resolv_conf_contents()
+        );
     }
 
     #[test]
