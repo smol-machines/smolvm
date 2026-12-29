@@ -520,7 +520,7 @@ current directory. `./NAME:/path` is always a host directory.
   by default, `--volume-fs ext4` to choose. A volume that holds a filesystem
   keeps it and is never formatted again.
 - **Pause and resume.** A paused machine's volume is released at the pause
-  and taken back at the resume, on the same host. If anything has attached
+  and taken back at the resume, on the same host. If anything has written to
   the volume in between, the resume is refused (the saved memory no longer
   matches the disk) and `machine stop` gives the pause up.
 - **Branching.** A machine with volumes is branched with its source frozen
