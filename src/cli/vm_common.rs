@@ -2169,6 +2169,12 @@ fn start_vm_named_locked(
         published_sockets: record.published_sockets.clone(),
         dns_filter_hosts: record.dns_filter_hosts.clone(),
         credentials: smolvm::credentials::CredentialLaunch::for_record(name, &record),
+        // Tell boot admission this CLI start is responsible for the
+        // unfinished `--init` commands, so it records the VM process as the
+        // CLI init owner before the VM comes up. A start killed while the VM
+        // is still booting then leaves the same record as one killed during
+        // init.
+        cli_init: running_with_unfinished_init(&record),
         external_interceptor,
         mediated_egress,
         // A fork clone shares its golden's uid; resolve it explicitly so a

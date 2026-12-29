@@ -720,3 +720,43 @@ fn a_link_planted_at_an_owned_path_is_no_resource_and_fails_no_other_machine() {
         .is_err());
     assert_eq!(fs::read(&other_disk).unwrap(), b"another disk");
 }
+
+#[test]
+fn boot_admission_records_the_vm_process_as_cli_init_owner() {
+    if !crate::test_support::in_own_process!() {
+        return;
+    }
+    let (_root, db, storage, mut record) = fixture();
+    record.init = vec!["touch /root/setup-done".to_string()];
+    let launch = db
+        .reserve_vm_launch_for_cli_init(Some(record), &storage, &[], &[])
+        .unwrap();
+    db.admit_vm_boot(&launch.ticket.token).unwrap();
+    let stored = db.get_vm("web").unwrap().unwrap();
+    assert_eq!(stored.cli_init_owner, stored.pid.zip(stored.pid_start_time));
+    assert!(stored.cli_init_owner.is_some());
+}
+
+#[test]
+fn boot_admission_with_completed_or_absent_init_does_not_claim_cli_init_owner() {
+    if !crate::test_support::in_own_process!() {
+        return;
+    }
+    let (_root, db, storage, mut record) = fixture();
+    record.init = vec!["touch /root/setup-done".to_string()];
+    record.init_completed = true;
+    let launch = db
+        .reserve_vm_launch_for_cli_init(Some(record), &storage, &[], &[])
+        .unwrap();
+    db.admit_vm_boot(&launch.ticket.token).unwrap();
+    assert_eq!(db.get_vm("web").unwrap().unwrap().cli_init_owner, None);
+    drop(launch);
+
+    let (_root, db, storage, mut record) = fixture();
+    record.init = vec!["touch /root/setup-done".to_string()];
+    let launch = db
+        .reserve_vm_launch(Some(record), &storage, &[], &[])
+        .unwrap();
+    db.admit_vm_boot(&launch.ticket.token).unwrap();
+    assert_eq!(db.get_vm("web").unwrap().unwrap().cli_init_owner, None);
+}

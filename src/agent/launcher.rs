@@ -542,6 +542,13 @@ pub struct LaunchFeatures {
     /// for the guest's CA bundle and hands them to the credential interceptor,
     /// so the VM process never reads a file of the caller's choosing.
     pub extra_ca_roots: Option<String>,
+    /// Set only by the CLI `machine start` when it is about to run this
+    /// machine's unfinished `--init` commands. The boot admission then records
+    /// the VM process as the CLI init owner as soon as the boot claims its
+    /// ticket — before the VM comes up — so an interruption during boot still
+    /// leaves a record the next CLI start can recognize. API, `serve` and the
+    /// embedded runtime never set it.
+    pub cli_init: bool,
 }
 
 /// Whether a shared-pack-store `layers/` dir actually holds image layers — i.e.

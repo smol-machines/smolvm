@@ -4683,6 +4683,7 @@ impl AgentManager {
                 .map(|mount| mount.source.clone())
                 .collect::<Vec<_>>(),
             &exclusive_paths,
+            features.cli_init,
         )?;
         *self.launch_review.lock().unwrap_or_else(|e| e.into_inner()) = launch.review()?;
         if let Some(snapshot) = features.snapshot_dir.as_deref() {
