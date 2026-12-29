@@ -3,6 +3,7 @@
 //! Implements push and pull of `.smolmachine` artifacts as single-blob
 //! OCI artifacts, compatible with any OCI Distribution Spec registry.
 
+mod address;
 pub mod cache;
 pub mod client;
 pub mod peer;
@@ -10,6 +11,7 @@ pub mod pull;
 pub mod push;
 mod token_store;
 
+pub use address::is_private_address;
 pub use cache::{BlobCache, CachedArtifact, PulledRef};
 pub use client::{validate_digest, RegistryClient};
 pub use pull::{pull, pull_blob, pull_with_progress, resolve_layer, PullResult, StallGuard};
