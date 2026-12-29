@@ -156,7 +156,8 @@ checkpoints needs only `platform`, `secret_refs` and `checkpoint`.
 | `memory_mib` | integer | yes | Guest RAM in MiB, at least 1 |
 | `storage_gib` | integer | no | Storage disk size |
 | `overlay_gib` | integer | no | Overlay disk size |
-| `device_profile` | string | yes | `"smolvm-packed-layers-v1"` when `packed_layers` is present, otherwise `"smolvm-basic-v1"` |
+| `device_profile` | string | yes | `"smolvm-remote-volumes-v1"` when `remote_volumes` is present, else `"smolvm-packed-layers-v1"` when `packed_layers` is, otherwise `"smolvm-basic-v1"` |
+| `remote_volumes` | array | no | Buckets and account filesystems the guest has mounted: `source` (`s3://BUCKET[/PREFIX]` or `smolfs://NAME`), `guest_path`, `read_only`. Written only by a pause. A restore records the same ones, and the restoring host supplies what opens a filesystem |
 | `state` | asset | yes | vCPU and device state |
 | `memory` | asset | yes | Guest RAM |
 | `layout` | asset | yes | Guest physical memory layout |
@@ -476,8 +477,11 @@ its contract. It is not portable across operating systems or architectures.
   the restoring host.
 - **Credential policy is untrusted input.** A restore re-validates
   `network.credential_policy` with the same rules machine creation uses.
+- **What opens a filesystem is named nowhere.** `remote_volumes` says which
+  buckets and filesystems were mounted, not how to open them. The guest's memory
+  holds what it opened them with, like any other secret of a running machine.
 - **Host-bound state is never captured.** A capture refuses machines with host
-  mounts, published sockets, remote volumes, secret references, host-backed
+  mounts, published sockets, secret references, host-backed
   image layers, custom DNS, named inter-machine networks, GPU (Vulkan or CUDA)
   state, Rosetta, SSH agent forwarding or Docker socket forwarding.
 - **Unpacking is hostile-input handling.** Section 3.3's path and link rules

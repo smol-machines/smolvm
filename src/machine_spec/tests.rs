@@ -361,6 +361,58 @@ fn keeping_an_identity_needs_a_checkpoint() {
     assert!(fresh(spec, Src::Checkpoint).keep_identity);
 }
 
+/// A paused machine resumed elsewhere keeps the filesystems and buckets its
+/// guest has mounted, so its next start mounts them too. The checkpoint names
+/// them and never what opens them.
+#[test]
+fn a_checkpoint_with_remote_volumes_is_restored_with_exactly_those() {
+    use crate::remote_volume::{describe, filesystem, from_parts, FilesystemAccess};
+    let access = |pass: &str| FilesystemAccess {
+        endpoint: "https://api.test".into(),
+        pass: pass.into(),
+        store: None,
+    };
+    let work = filesystem("work", "/work", false, access("smfs_first")).unwrap();
+    let bucket = from_parts("s3://bucket/p", "/s3", true).unwrap();
+    let mut manifest = checkpoint_manifest();
+    let checkpoint = manifest.checkpoint.as_mut().unwrap();
+    checkpoint.device_profile = crate::portable_checkpoint::DEVICE_PROFILE_REMOTE_VOLUMES.into();
+    checkpoint.remote_volumes = describe(&[work.clone(), bucket.clone()]);
+    assert!(!serde_json::to_string(checkpoint)
+        .unwrap()
+        .contains("smfs_first"));
+    crate::portable_checkpoint::validate_compatibility(checkpoint).unwrap();
+    let restore = |remote_volumes| {
+        let spec = CreateSpec {
+            remote_volumes,
+            ..Default::default()
+        };
+        resolve(SpecSource::from_manifest(&manifest), spec, Caller::Api)
+            .and_then(|resolved| resolved.to_record("moved"))
+            .map(|record| record.remote_volumes)
+            .map_err(|error| error.to_string())
+    };
+
+    let given = filesystem("work", "/work", false, access("given")).unwrap();
+    assert_eq!(restore(vec![given.clone()]).unwrap(), [given, bucket]);
+    // Without its pass, at another place, or with another right.
+    assert!(restore(vec![]).unwrap_err().contains("'work'"));
+    for other in [
+        filesystem("work", "/elsewhere", false, access("given")).unwrap(),
+        filesystem("work", "/work", true, access("given")).unwrap(),
+        filesystem("other", "/work", false, access("given")).unwrap(),
+    ] {
+        assert!(restore(vec![other])
+            .unwrap_err()
+            .contains("not one of them"));
+    }
+
+    // A reader that does not know the mounts must not take the checkpoint.
+    let mut plain = manifest.checkpoint.clone().unwrap();
+    plain.device_profile = crate::portable_checkpoint::DEVICE_PROFILE.into();
+    assert!(crate::portable_checkpoint::validate_compatibility(&plain).is_err());
+}
+
 #[test]
 fn checkpoint_mount_ownership_is_inherited_when_relocating_a_directory() {
     let directory = tempfile::tempdir().unwrap();
