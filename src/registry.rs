@@ -346,19 +346,15 @@ pub const DEFAULT_REGISTRY: &str = "docker.io";
 /// extract_registry("registry.example.com:5000/image") == "registry.example.com:5000"
 /// ```
 pub fn extract_registry(image: &str) -> String {
-    // Check if the image starts with a registry (contains . or : before first /)
-    if let Some(slash_pos) = image.find('/') {
-        let potential_registry = &image[..slash_pos];
+    split_image_registry(image).0.to_string()
+}
 
-        // A registry hostname contains a dot (.) or a port (:)
-        // This distinguishes "ghcr.io/owner/repo" from "library/alpine"
-        if potential_registry.contains('.') || potential_registry.contains(':') {
-            return potential_registry.to_string();
-        }
-    }
-
-    // No explicit registry - use default
-    DEFAULT_REGISTRY.to_string()
+/// Split off an explicit registry, keeping the tag or digest on the repository.
+fn split_image_registry(image: &str) -> (&str, &str) {
+    image
+        .split_once('/')
+        .filter(|(host, _)| host.contains(['.', ':']))
+        .unwrap_or((DEFAULT_REGISTRY, image))
 }
 
 /// The bare host of a registry (`host`, `host:port`, `[v6]`, `[v6]:port`, or a
@@ -596,18 +592,16 @@ pub fn hosts_cover_pull(image: &str, hosts: &[String]) -> bool {
 /// rewrite_image_registry("ghcr.io/owner/repo", "mirror.example.com") == "mirror.example.com/owner/repo"
 /// ```
 pub fn rewrite_image_registry(image: &str, new_registry: &str) -> String {
-    let current_registry = extract_registry(image);
-
-    if image.starts_with(&current_registry) {
-        // Explicit registry - replace it
-        format!("{}{}", new_registry, &image[current_registry.len()..])
+    let (registry, path) = split_image_registry(image);
+    let docker_hub = matches!(
+        registry,
+        DEFAULT_REGISTRY | "index.docker.io" | "registry-1.docker.io"
+    );
+    // A mirror cannot infer Docker Hub's implicit library/ namespace.
+    if docker_hub && !path.contains('/') {
+        format!("{new_registry}/library/{path}")
     } else {
-        // Implicit docker.io - need to add "library/" for single-name images
-        if image.contains('/') {
-            format!("{}/{}", new_registry, image)
-        } else {
-            format!("{}/library/{}", new_registry, image)
-        }
+        format!("{new_registry}/{path}")
     }
 }
 
@@ -1148,6 +1142,35 @@ mod tests {
         assert_eq!(
             rewrite_image_registry("ghcr.io/owner/repo", "mirror.example.com"),
             "mirror.example.com/owner/repo"
+        );
+    }
+
+    #[test]
+    fn rewrite_image_registry_keeps_docker_hub_library_paths() {
+        for image in [
+            "alpine:3.20",
+            "docker.io/alpine:3.20",
+            "index.docker.io/alpine:3.20",
+            "registry-1.docker.io/alpine:3.20",
+            "docker.io/library/alpine:3.20",
+        ] {
+            assert_eq!(
+                rewrite_image_registry(image, "mirror.example.com"),
+                "mirror.example.com/library/alpine:3.20",
+                "{image}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_image_registry_only_replaces_a_complete_registry_component() {
+        assert_eq!(
+            rewrite_image_registry("docker.io-tools:dev", "mirror.example.com"),
+            "mirror.example.com/library/docker.io-tools:dev"
+        );
+        assert_eq!(
+            rewrite_image_registry("example.org:5000/app:v1", "mirror.example.com"),
+            "mirror.example.com/app:v1"
         );
     }
 
