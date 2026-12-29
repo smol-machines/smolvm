@@ -444,7 +444,8 @@ impl Images {
         self.insert(store, record).map_err(ApiError::mutation)
     }
 
-    /// `DELETE /images/{name}`: untag, then delete when no tag is left.
+    /// `DELETE /images/{name}`: untag, then delete when no tag is left. An id
+    /// deletes the image outright, which takes `force` when several tags name it.
     pub(crate) fn remove(
         &self,
         store: &Store,
@@ -463,10 +464,16 @@ impl Images {
             )
             .map_err(ApiError::mutation)?;
         let mut out = Vec::new();
-        let by_tag = ImageRef::parse(name)
-            .ok()
+        let parsed = ImageRef::parse(name).ok();
+        let by_tag = parsed
+            .as_ref()
+            .filter(|r| r.digest.is_none())
             .and_then(|r| r.familiar_tag())
             .filter(|t| image.repo_tags.contains(t));
+        let by_digest = parsed
+            .as_ref()
+            .and_then(|r| Some(format!("{}@{}", r.familiar_repo(), r.digest.as_ref()?)))
+            .filter(|d| image.repo_digests.contains(d));
         let mut record = image.clone();
         if let Some(tag) = by_tag {
             if record.repo_tags.len() > 1 || force {
@@ -477,6 +484,20 @@ impl Images {
                     return Ok(out);
                 }
             }
+        } else if let Some(digest) = by_digest {
+            // The tags still name the image: only this digest goes.
+            if !record.repo_tags.is_empty() {
+                record.repo_digests.retain(|d| d != &digest);
+                self.save(store, &record)?;
+                out.push(serde_json::json!({ "Untagged": digest }));
+                return Ok(out);
+            }
+        } else if record.repo_tags.len() > 1 && !force {
+            // Named by its id, which says nothing of the tags that would go.
+            return Err(ApiError::conflict(format!(
+                "conflict: unable to delete {} (must be forced) - image is referenced in multiple repositories",
+                image.short_id()
+            )));
         }
         if let Some(container) = in_use_by(&image.id) {
             if !force {
@@ -525,13 +546,9 @@ pub(crate) fn matches(image: &ImageRecord, filters: &Filters) -> bool {
 }
 
 /// `docker images --filter reference=...`: a shell-style pattern against
-/// `repo:tag`, or against the repository alone when it has no tag part.
+/// `repo:tag` or the repository alone, including any registry port.
 fn reference_matches(pattern: &str, repo_tag: &str) -> bool {
-    let repo = repo_tag
-        .rsplit_once(':')
-        .map(|(r, _)| r)
-        .unwrap_or(repo_tag);
-    glob(pattern, repo_tag) || (!pattern.contains(':') && glob(pattern, repo))
+    glob(pattern, repo_tag) || glob(pattern, smolvm_protocol::image_repo(repo_tag))
 }
 
 fn glob(pattern: &str, text: &str) -> bool {
@@ -1058,6 +1075,106 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_image_by_id_needs_force_while_it_has_several_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let images = Images::load(
+            &store,
+            crate::db::SmolvmDb::open_at(&dir.path().join("test.db")).unwrap(),
+        )
+        .unwrap();
+        let image = pulled_record("app:1", 'a', 'b', 'c');
+        images.insert(&store, image.clone()).unwrap();
+        images.tag(&store, "app:1", "app", "2").unwrap();
+
+        for name in [&image.id, &image.id[7..], &image.id[7..19]] {
+            let error = images.remove(&store, name, false, |_| None).unwrap_err();
+            assert_eq!(error.status, axum::http::StatusCode::CONFLICT, "{name}");
+            assert!(
+                error.message.contains("multiple repositories"),
+                "{}",
+                error.message
+            );
+            assert_eq!(
+                images.resolve(&image.id).unwrap().repo_tags,
+                ["app:1", "app:2"]
+            );
+        }
+
+        // Down to one tag, its id removes it as before.
+        images.remove(&store, "app:1", false, |_| None).unwrap();
+        images.remove(&store, &image.id, false, |_| None).unwrap();
+        assert!(images.resolve(&image.id).is_none());
+
+        images.insert(&store, image.clone()).unwrap();
+        images.tag(&store, "app:1", "app", "2").unwrap();
+        images.remove(&store, &image.id, true, |_| None).unwrap();
+        assert!(images.resolve(&image.id).is_none());
+    }
+
+    #[test]
+    fn removing_a_digest_keeps_an_image_that_has_a_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let images = Images::load(
+            &store,
+            crate::db::SmolvmDb::open_at(&dir.path().join("test.db")).unwrap(),
+        )
+        .unwrap();
+        let image = pulled_record("app:1", 'a', 'b', 'c');
+        let [index, child] = [&image.repo_digests[0], &image.repo_digests[1]];
+        let index_digest = index.split_once('@').unwrap().1;
+        let tagged_digest = format!("app:1@{index_digest}");
+        let qualified_digest = format!("docker.io/library/{index}");
+        for (name, force) in [
+            (index.as_str(), false),
+            (index.as_str(), true),
+            (tagged_digest.as_str(), false),
+            (qualified_digest.as_str(), false),
+        ] {
+            images.insert(&store, image.clone()).unwrap();
+            assert_eq!(
+                images.remove(&store, name, force, |_| None).unwrap(),
+                [serde_json::json!({ "Untagged": index })],
+                "{name} force={force}"
+            );
+            let kept = images.resolve("app:1").expect("the tag still names it");
+            assert_eq!(kept.repo_digests, [child.as_str()]);
+            assert!(images.resolve(index).is_none());
+        }
+
+        // Removing the remaining digest still keeps the tagged image.
+        assert_eq!(
+            images.remove(&store, child, false, |_| None).unwrap(),
+            [serde_json::json!({ "Untagged": child })]
+        );
+        let kept = images.resolve("app:1").expect("the tag still names it");
+        assert!(kept.repo_digests.is_empty());
+
+        // A tag+digest reference on a multi-tag image untags the digest, not the tag.
+        images.insert(&store, image.clone()).unwrap();
+        images.tag(&store, "app:1", "app", "2").unwrap();
+        assert_eq!(
+            images
+                .remove(&store, &tagged_digest, false, |_| None)
+                .unwrap(),
+            [serde_json::json!({ "Untagged": index })]
+        );
+        let kept = images.resolve(&image.id).expect("tags still name it");
+        assert_eq!(kept.repo_tags, ["app:1", "app:2"]);
+        assert_eq!(kept.repo_digests, [child.as_str()]);
+
+        // Pulled by digest alone, the image goes with it.
+        images.remove(&store, "app:1", false, |_| None).unwrap();
+        images.remove(&store, "app:2", false, |_| None).unwrap();
+        let mut untagged = image.clone();
+        untagged.repo_tags.clear();
+        images.insert(&store, untagged).unwrap();
+        images.remove(&store, index, false, |_| None).unwrap();
+        assert!(images.resolve(&image.id).is_none());
+    }
+
+    #[test]
     fn direct_manifest_has_one_digest_alias() {
         let image = pulled_record("alpine:latest", 'a', 'a', 'b');
         assert_eq!(
@@ -1146,6 +1263,16 @@ mod tests {
         assert!(reference_matches("alp*", "alpine:3"));
         assert!(!reference_matches("busybox", "alpine:latest"));
         assert!(reference_matches("*/app:*", "user/app:1"));
+    }
+
+    #[test]
+    fn a_registry_port_is_not_a_tag_in_a_reference_filter() {
+        let image = "registry:5000/team/app:v1";
+        assert!(reference_matches("registry:5000/team/app", image));
+        assert!(reference_matches("registry:5000/*/app", image));
+        assert!(reference_matches("registry:5000/team/app:v*", image));
+        assert!(!reference_matches("registry:5000/team/app:v2", image));
+        assert!(!reference_matches("registry:5001/team/app", image));
     }
 
     #[test]

@@ -9289,6 +9289,10 @@ async fn smolmachine_registry_client(
     };
 
     let mut client = smolvm_registry::RegistryClient::new(base_url);
+    // The check above looked the name up once; the pull looks it up again.
+    if !configured {
+        client = client.public_addresses_only();
+    }
     // Only a registry the operator configured may vouch that a repository
     // holds a blob, letting a copy cached here or on a peer serve the pull.
     if registry_is_configured(&settings.machines, &parsed.registry) {
