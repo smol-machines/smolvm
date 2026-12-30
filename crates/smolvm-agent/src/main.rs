@@ -3500,14 +3500,34 @@ fn handle_request(
 // File I/O Handlers
 // ============================================================================
 
-/// Unique-per-call staging suffix. Using the PID + a counter avoids
-/// collisions when two connections write to the same path and avoids
-/// the predictable-filename class of symlink races.
-fn staging_suffix() -> String {
+/// Create a new staging file for `file_name` in `dir`.
+///
+/// The PID and counter keep two uploads by this agent apart, but both repeat
+/// on the next boot, so an upload cut off by a stop can have left its file
+/// under the same name; on a shared mount the file may be another machine's
+/// live upload. A taken name is therefore skipped, never reused.
+fn create_staging_file(
+    dir: &std::path::Path,
+    file_name: &str,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!(".smolvm-upload.{}.{}", std::process::id(), n)
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(
+            "{file_name}.smolvm-upload.{}.{n}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Ensure `path`'s parent exists, returning an AgentResponse on error
@@ -3802,21 +3822,24 @@ fn install_file_atomic(
         return resp;
     }
 
-    let tmp_name = format!(
-        "{}{}",
-        target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        staging_suffix()
-    );
-    let tmp_path = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(&tmp_name))
-        .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = target.parent().unwrap_or(std::path::Path::new(""));
+    let (tmp_path, mut tmp_file) = match create_staging_file(dir, &file_name) {
+        Ok(staged) => staged,
+        Err(e) => {
+            return AgentResponse::error(
+                format!("failed to open staging file: {}", e),
+                error_codes::FILE_IO_FAILED,
+            )
+        }
+    };
 
-    if let Err(e) = std::fs::write(&tmp_path, data) {
+    let written = std::io::Write::write_all(&mut tmp_file, data);
+    drop(tmp_file);
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp_path);
         return AgentResponse::error(
             format!("failed to write {}: {}", tmp_path.display(), e),
@@ -3973,28 +3996,17 @@ impl WriteSession {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let tmp_name = format!("{}{}", file_name, staging_suffix());
-        let tmp_path = match &target {
+        let dir = match &target {
             Some(target) => {
-                if let Some(parent) = target.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
+                let parent = target.parent().unwrap_or(std::path::Path::new(""));
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
                 }
-                target
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| p.join(&tmp_name))
-                    .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name))
+                parent.to_path_buf()
             }
-            None => storage::archive_scratch_dir().join(&tmp_name),
+            None => storage::archive_scratch_dir(),
         };
-
-        let tmp_file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
+        let (tmp_path, tmp_file) = create_staging_file(&dir, &file_name)?;
         Ok(Self {
             guest_path,
             target,
@@ -11788,6 +11800,47 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    // The names repeat after a restart, so an upload cut off by one leaves a
+    // file under a name a later upload would pick.
+    #[test]
+    fn a_leftover_staging_file_neither_fails_an_upload_nor_is_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp_target(&tmp, "frames.bin");
+        let path = target.to_str().unwrap().to_string();
+        // Other tests advance the shared counter meanwhile, so take a run of
+        // names well past where it stands.
+        let (probe, _) = create_staging_file(tmp.path(), "probe").unwrap();
+        let next: u64 = probe
+            .extension()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        std::fs::remove_file(&probe).unwrap();
+        let leftovers: Vec<_> = (next + 1..next + 500)
+            .map(|n| {
+                tmp.path().join(format!(
+                    "frames.bin.smolvm-upload.{}.{n}",
+                    std::process::id()
+                ))
+            })
+            .collect();
+        for leftover in &leftovers {
+            std::fs::write(leftover, b"old").unwrap();
+        }
+
+        let (session, resp) =
+            handle_file_write_begin(path.clone(), None, None, None, 3, Some(&WorkloadTarget::Vm));
+        assert!(matches!(resp, AgentResponse::Ok { .. }), "{resp:?}");
+        let (_, resp) = handle_file_write_chunk(session, b"new", true);
+        assert!(matches!(resp, AgentResponse::Ok { .. }), "{resp:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        for leftover in &leftovers {
+            assert_eq!(std::fs::read(leftover).unwrap(), b"old");
+        }
     }
 
     /// Decode a length-prefixed (4-byte BE) JSON response from a

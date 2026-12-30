@@ -1452,6 +1452,15 @@ fn expect_ok(resp: AgentResponse, op: &str) -> Result<()> {
     }
 }
 
+/// How many leftover staging files an upload steps past on an older agent.
+const STAGING_NAME_RETRIES: usize = 100;
+
+/// Whether an upload was refused only because its staging file name is taken.
+fn is_staging_name_taken(resp: &AgentResponse) -> bool {
+    matches!(resp, AgentResponse::Error { message, .. }
+        if message.starts_with("failed to open staging file: File exists"))
+}
+
 /// Extract exit code, stdout, stderr from a `Completed` response.
 fn expect_completed(resp: AgentResponse, op: &str) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     match resp {
@@ -3992,17 +4001,24 @@ impl AgentClient {
         on_progress: &mut F,
     ) -> Result<()> {
         let transfer_write_timeout = Duration::from_secs(FILE_WRITE_IDLE_TIMEOUT_SECS);
-        let resp = self.request_with_write_idle_timeout(
-            &AgentRequest::FileWriteBegin {
-                path: path.to_string(),
-                mode: meta.mode,
-                uid: meta.uid,
-                gid: meta.gid,
-                total_size,
-                target: self.file_target.clone(),
-            },
-            transfer_write_timeout,
-        )?;
+        let begin = AgentRequest::FileWriteBegin {
+            path: path.to_string(),
+            mode: meta.mode,
+            uid: meta.uid,
+            gid: meta.gid,
+            total_size,
+            target: self.file_target.clone(),
+        };
+        let mut resp = self.request_with_write_idle_timeout(&begin, transfer_write_timeout)?;
+        // A machine keeps the agent it booted with, and older ones fail on a
+        // staging file left by an interrupted upload. Each ask moves such an
+        // agent to its next name, and nothing has been read from `reader` yet.
+        for _ in 0..STAGING_NAME_RETRIES {
+            if !is_staging_name_taken(&resp) {
+                break;
+            }
+            resp = self.request_with_write_idle_timeout(&begin, transfer_write_timeout)?;
+        }
         expect_ok(resp, "begin streaming write")?;
 
         let mut buf = vec![0u8; FILE_WRITE_CHUNK_SIZE];
@@ -5661,6 +5677,52 @@ mod upload_reader_tests {
             .write_file_from_reader("/workspace/file", reader, total as u64, None)
             .unwrap();
         server.join().unwrap();
+    }
+
+    // Older agents fail when an interrupted upload left the staging name taken.
+    #[test]
+    fn an_upload_asks_again_when_the_staging_name_is_taken() {
+        let (client_stream, mut server_stream) = UdsStream::pair().unwrap();
+        let total = FILE_WRITE_CHUNK_SIZE + 7;
+        let server = std::thread::spawn(move || {
+            let mut taken = 3;
+            let mut received = Vec::new();
+            loop {
+                let mut header = [0; 4];
+                server_stream.read_exact(&mut header).unwrap();
+                let mut frame = vec![0; u32::from_be_bytes(header) as usize];
+                server_stream.read_exact(&mut frame).unwrap();
+                let request: Envelope<AgentRequest> = serde_json::from_slice(&frame).unwrap();
+                let mut finished = false;
+                let reply = match request.body {
+                    AgentRequest::FileWriteBegin { .. } if taken > 0 => {
+                        taken -= 1;
+                        AgentResponse::error(
+                            "failed to open staging file: File exists (os error 17)",
+                            smolvm_protocol::error_codes::FILE_IO_FAILED,
+                        )
+                    }
+                    AgentRequest::FileWriteBegin { .. } => AgentResponse::Ok { data: None },
+                    AgentRequest::FileWriteChunk { data, done } => {
+                        received.extend(data);
+                        finished = done;
+                        AgentResponse::Ok { data: None }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                server_stream
+                    .write_all(&encode_message(&reply).unwrap())
+                    .unwrap();
+                if finished {
+                    return received;
+                }
+            }
+        });
+        let data: Vec<u8> = (0..total).map(|i| i as u8).collect();
+        AgentClient::from_stream(client_stream)
+            .write_file_from_reader("/workspace/file", Cursor::new(&data), total as u64, None)
+            .unwrap();
+        assert!(server.join().unwrap() == data, "the upload changed");
     }
 
     // The last chunk's sync and install can outlast the frame timeout; the
