@@ -5025,7 +5025,7 @@ impl AgentManager {
                     Some(golden) => crate::db::SmolvmDb::open()?.get_vm(golden)?,
                     None => None,
                 };
-                launch.child_env(golden.as_ref())
+                launch.child_env(golden.as_ref())?
             }
             None => Vec::new(),
         };
@@ -7889,7 +7889,7 @@ mod tests {
 
         // Bindings whose values are only ever supplied name no host variable.
         launch.supplied_only = true;
-        launch.child_env(None);
+        launch.child_env(None).unwrap();
         assert_eq!(names(Some(&launch)), settings);
     }
 

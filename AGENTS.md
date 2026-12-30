@@ -79,7 +79,7 @@ smolvm machine create --name myvm --image ./myapp.tar     # persistent, from a l
 | Fast persistent machine from packed artifact | `machine create --name NAME --from FILE.smolmachine` |
 | Use local container images (CI / air-gapped / fast iteration) | `--image ./archive.tar`, `--image -` (stdin), or `--image ./rootfs/` |
 | Use git/ssh with private keys safely | Add `--ssh-agent` to run or create |
-| Inject API keys / tokens without putting them on the command line | `--secret-env`/`--secret-file`/`--secret-keychain` flags or Smolfile `[secrets]` |
+| Inject API keys / tokens without putting them on the command line | `--secret-env`/`--secret-file`/`--secret-keychain`/`--secret-command` flags or Smolfile `[secrets]` |
 | Minimal VM without image | `smolvm machine run -s Smolfile` (bare VM) |
 | A disk that outlives the machine and moves between Linux hosts | `machine create -v NAME:/path` (see Named Volumes) |
 | Change mounts/ports/resources on existing VM | `machine update --name NAME -v ./src:/app -p 8080:8080` |
@@ -433,6 +433,10 @@ smolvm machine run --secret-file GCP_CREDS=/abs/creds.json -- ./app
 # generic password or a Linux Secret Service item
 smolvm machine run --secret-keychain API_TOKEN=acme-api/ci -- ./app
 
+# From a host command (GUEST_VAR=COMMAND), such as a password manager's CLI
+smolvm machine create --name web --secret-command API_KEY='op read op://dev/api/key'
+smolvm machine exec --name web --secret-command GH_TOKEN='gh auth token' -- ./deploy
+
 # Bridge any external manager through the env/file seam, e.g. 1Password:
 op run --env-file=secrets.env -- smolvm machine run -- ./app
 ```
@@ -453,6 +457,15 @@ top-level `env` and CLI `-e` flags. Resolution is late-bound, so rotating the
 underlying env var, file or keychain item takes effect at the next launch with
 nothing to re-sync.
 
+`--secret-command` runs its command in the host's shell (`sh`, or `cmd` on
+Windows) each time a value is needed: at every start, and at every `exec` for a
+command saved with the machine. The value is what it prints, without the last
+newline. It fails the launch if it exits with an error, prints nothing, or runs
+longer than 60 seconds. Use an absolute path or a program on `PATH`. The command
+is saved with the machine, so do not write the secret itself in it. A Smolfile
+cannot name a command. For a variable bound with `--credential`, the command runs
+once per start, and `machine credentials refresh` runs it again.
+
 **Threat model:** this is defense-in-depth, not zero-knowledge. The target
 process sees plaintext in its own environment, and root inside the guest can
 read any `/proc/*/environ`. Use SSH agent forwarding instead when a secret must
@@ -463,8 +476,8 @@ and `machine exec` resolve refs against *this host* under a trusted-local scope.
 Untrusted surfaces — HTTP API request bodies and portable `.smolmachine` packs —
 are treated as untrusted callers and may carry **no** resolvable secret ref:
 `from_env` would expose the server's env, `from_file` would be an arbitrary
-host-file read and `from_keychain` would read the host keychain, so all three
-are rejected. Configure secrets locally instead.
+host-file read, `from_keychain` would read the host keychain and `from_command`
+would run a program on the host, so all four are rejected. Configure secrets locally instead.
 
 ## Named Volumes (Linux, experimental)
 

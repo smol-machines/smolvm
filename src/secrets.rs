@@ -2,8 +2,8 @@
 //!
 //! smolvm does not store secret material. A [`SecretRef`] is a pointer to
 //! a secret that already lives somewhere on the host — a host environment
-//! variable (`from_env`), a host file (`from_file`) or an item in the host
-//! keychain (`from_keychain`) — and resolution
+//! variable (`from_env`), a host file (`from_file`), an item in the host
+//! keychain (`from_keychain`) or a host command (`from_command`) — and resolution
 //! reads that source fresh at workload launch, injecting the value into
 //! the guest env as part of the existing `env` field in
 //! `AgentRequest::Run`/`VmExec` (no protocol change).
@@ -34,6 +34,7 @@
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
+mod command;
 mod keychain;
 
 /// Maximum number of bytes read when resolving a `from_file` source. A
@@ -166,13 +167,17 @@ fn classify_file_source_error(e: FileSourceError) -> ResolutionFailure {
 /// input surfaces present refs with different trust; the scope chosen at
 /// the validation site determines which source kinds can be honored.
 ///
-/// | Scope | `from_env` | `from_file` | `from_keychain` |
-/// |---|:-:|:-:|:-:|
-/// | `TrustedLocal` | yes | yes (absolute paths only) | yes |
-/// | `RecordReplay` | yes | yes | yes |
-/// | `Untrusted` | no | no | no |
+/// | Scope | `from_env` | `from_file` | `from_keychain` | `from_command` |
+/// |---|:-:|:-:|:-:|:-:|
+/// | `TrustedLocal` | yes | yes (absolute paths only) | yes | yes |
+/// | `RecordReplay` | yes | yes | yes | yes |
+/// | `Untrusted` | no | no | no | no |
 ///
-/// Both source kinds dereference *this host's* environment / filesystem,
+/// A Smolfile is `TrustedLocal` for the first three but may not hold a
+/// `from_command`: its parser refuses one, since a Smolfile often comes with
+/// someone else's repository.
+///
+/// Every source kind dereferences *this host's* environment / filesystem,
 /// so they are only meaningful for a trusted-local actor (the CLI running
 /// as the host user) or for refs that actor persisted earlier
 /// (`RecordReplay`). An `Untrusted` surface — an HTTP request body or a
@@ -213,6 +218,9 @@ impl ResolutionScope {
     fn allows_keychain(self) -> bool {
         !matches!(self, Self::Untrusted)
     }
+    fn allows_command(self) -> bool {
+        !matches!(self, Self::Untrusted)
+    }
 }
 
 /// Structural or scope-policy violations rejected by [`validate_ref`].
@@ -227,6 +235,11 @@ pub enum SecretRefError {
     RelativeFilePath(std::path::PathBuf),
     /// `from_keychain` is not `SERVICE` or `SERVICE/ACCOUNT`.
     InvalidKeychainItem(String),
+    /// `from_command` is empty.
+    EmptyCommand,
+    /// `from_command` starts with `./` or `../`, which would run a different
+    /// file, or none, when the machine is started from another directory.
+    RelativeCommand,
     /// The source kind is valid in general but not in the given scope —
     /// e.g., `from_file` submitted via an untrusted HTTP request body.
     SourceNotAllowedInScope {
@@ -242,11 +255,11 @@ impl std::fmt::Display for SecretRefError {
         match self {
             Self::NoSource => write!(
                 f,
-                "no source set: exactly one of from_env, from_file, from_keychain must be specified"
+                "no source set: exactly one of from_env, from_file, from_keychain, from_command must be specified"
             ),
             Self::MultipleSources => write!(
                 f,
-                "multiple sources set: exactly one of from_env, from_file, from_keychain must be specified"
+                "multiple sources set: exactly one of from_env, from_file, from_keychain, from_command must be specified"
             ),
             Self::RelativeFilePath(p) => write!(
                 f,
@@ -256,6 +269,11 @@ impl std::fmt::Display for SecretRefError {
             Self::InvalidKeychainItem(item) => write!(
                 f,
                 "keychain item '{item}' must be SERVICE or SERVICE/ACCOUNT, with neither part empty"
+            ),
+            Self::EmptyCommand => write!(f, "the command is empty"),
+            Self::RelativeCommand => write!(
+                f,
+                "the command is a relative path; use an absolute path or a program on PATH"
             ),
             Self::SourceNotAllowedInScope { kind, scope } => write!(
                 f,
@@ -283,6 +301,7 @@ pub fn validate_ref(
         r.from_env.is_some(),
         r.from_file.is_some(),
         r.from_keychain.is_some(),
+        r.from_command.is_some(),
     ]
     .into_iter()
     .filter(|b| *b)
@@ -320,6 +339,24 @@ pub fn validate_ref(
         }
         if keychain_item_parts(item).is_none() {
             return Err(SecretRefError::InvalidKeychainItem(item.clone()));
+        }
+    }
+    if let Some(command) = &r.from_command {
+        if !scope.allows_command() {
+            return Err(SecretRefError::SourceNotAllowedInScope {
+                kind: SecretSourceKind::Command,
+                scope,
+            });
+        }
+        let command = command.trim_start();
+        if command.is_empty() {
+            return Err(SecretRefError::EmptyCommand);
+        }
+        if ["./", "../", ".\\", "..\\"]
+            .iter()
+            .any(|p| command.starts_with(p))
+        {
+            return Err(SecretRefError::RelativeCommand);
         }
     }
 
@@ -384,6 +421,12 @@ pub enum ResolutionFailure {
     KeychainInteractionRequired,
     /// The host credential store is unsupported, unavailable, or failed to read.
     KeychainUnavailable,
+    /// `from_command` could not be started or exited with an error.
+    CommandFailed,
+    /// `from_command` was still running at the time limit and was stopped.
+    CommandTimedOut,
+    /// `from_command` printed nothing, too much, or bytes that are not text.
+    CommandOutputInvalid,
     /// Any other failure: an internal/unexpected condition (e.g. a ref
     /// with no source reaching resolution despite validation).
     Internal,
@@ -401,6 +444,9 @@ impl ResolutionFailure {
                 | Self::KeychainItemMissing
                 | Self::KeychainInteractionRequired
                 | Self::KeychainUnavailable
+                | Self::CommandFailed
+                | Self::CommandTimedOut
+                | Self::CommandOutputInvalid
         )
     }
 
@@ -414,6 +460,9 @@ impl ResolutionFailure {
             Self::KeychainItemMissing => "keychain_item_missing",
             Self::KeychainInteractionRequired => "keychain_interaction_required",
             Self::KeychainUnavailable => "keychain_unavailable",
+            Self::CommandFailed => "command_failed",
+            Self::CommandTimedOut => "command_timed_out",
+            Self::CommandOutputInvalid => "command_output_invalid",
             Self::Internal => "internal",
         }
     }
@@ -497,6 +546,8 @@ pub fn resolve_secret_ref_classified(
                 .map_err(classify_file_source_error)
         } else if let Some(item) = &r.from_keychain {
             read_keychain_item(item, scope)
+        } else if let Some(command) = &r.from_command {
+            command::read(command, scope == ResolutionScope::TrustedLocal)
         } else {
             // Never reachable if validate_ref was called at the boundary.
             Err(ResolutionFailure::Internal)
@@ -524,16 +575,26 @@ pub fn resolve_secret_ref_classified(
 }
 
 /// Resolve a single ref, returning the project-wide [`Error`] type.
-fn resolve_secret_ref(
+pub fn resolve_secret_ref(
     name: &str,
     r: &SecretRef,
     scope: ResolutionScope,
 ) -> Result<Zeroizing<String>> {
     resolve_secret_ref_classified(name, r, scope).map_err(|failure| {
-        let message = if failure == ResolutionFailure::KeychainInteractionRequired {
-            "keychain_interaction_required: unlock or explicitly authorize the saved credential before retrying".to_string()
-        } else {
-            failure.as_str().to_string()
+        let message = match failure {
+            ResolutionFailure::KeychainInteractionRequired => "keychain_interaction_required: unlock or explicitly authorize the saved credential before retrying".to_string(),
+            ResolutionFailure::CommandFailed => {
+                "command_failed: the command could not start or exited with an error".to_string()
+            }
+            ResolutionFailure::CommandTimedOut => format!(
+                "command_timed_out: the command was still running after {}s and was stopped",
+                command::TIMEOUT.as_secs()
+            ),
+            ResolutionFailure::CommandOutputInvalid => {
+                "command_output_invalid: the command must print the value as text, at most 1 MiB"
+                    .to_string()
+            }
+            other => other.as_str().to_string(),
         };
         Error::config(format!("resolve secret '{}'", name), message)
     })
@@ -641,6 +702,7 @@ pub fn env_ref(env_var: impl Into<String>) -> SecretRef {
         from_env: Some(env_var.into()),
         from_file: None,
         from_keychain: None,
+        from_command: None,
     }
 }
 
@@ -650,6 +712,17 @@ pub fn keychain_ref(item: impl Into<String>) -> SecretRef {
         from_env: None,
         from_file: None,
         from_keychain: Some(item.into()),
+        from_command: None,
+    }
+}
+
+/// Build a `from_command` ref that runs a host shell command.
+pub fn command_ref(command: impl Into<String>) -> SecretRef {
+    SecretRef {
+        from_env: None,
+        from_file: None,
+        from_keychain: None,
+        from_command: Some(command.into()),
     }
 }
 
@@ -659,6 +732,7 @@ pub fn file_ref(path: impl Into<std::path::PathBuf>) -> SecretRef {
         from_env: None,
         from_file: Some(path.into()),
         from_keychain: None,
+        from_command: None,
     }
 }
 
@@ -769,6 +843,7 @@ mod tests {
             from_env: None,
             from_file: None,
             from_keychain: None,
+            from_command: None,
         };
         assert_eq!(
             validate_ref(&none, ResolutionScope::TrustedLocal),
@@ -778,6 +853,7 @@ mod tests {
             from_env: Some("X".into()),
             from_file: Some("/abs".into()),
             from_keychain: None,
+            from_command: None,
         };
         assert_eq!(
             validate_ref(&both, ResolutionScope::TrustedLocal),
@@ -867,6 +943,54 @@ mod tests {
         ));
         assert!(failure.is_client_error());
         assert!(!failure.as_str().contains("smolvm-test"));
+    }
+
+    #[test]
+    fn a_command_is_for_the_local_user_and_not_a_relative_path() {
+        use ResolutionScope::*;
+        for good in [
+            "op read op://vault/item/key",
+            "/abs/get-key.sh",
+            "gh auth token",
+        ] {
+            assert!(validate_ref(&command_ref(good), TrustedLocal).is_ok());
+            assert!(validate_ref(&command_ref(good), RecordReplay).is_ok());
+            assert!(matches!(
+                validate_ref(&command_ref(good), Untrusted),
+                Err(SecretRefError::SourceNotAllowedInScope {
+                    kind: SecretSourceKind::Command,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            validate_ref(&command_ref("  "), TrustedLocal),
+            Err(SecretRefError::EmptyCommand)
+        );
+        for bad in ["./get-key.sh", " ../get-key.sh --now", ".\\get-key.cmd"] {
+            assert_eq!(
+                validate_ref(&command_ref(bad), TrustedLocal),
+                Err(SecretRefError::RelativeCommand),
+                "{bad}"
+            );
+        }
+        let mut both = command_ref("gh auth token");
+        both.from_env = Some("X".into());
+        assert_eq!(
+            validate_ref(&both, TrustedLocal),
+            Err(SecretRefError::MultipleSources)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_command_is_reported_without_the_command() {
+        let r = command_ref("echo hunter2; exit 3");
+        let error = resolve_secret_ref("K", &r, ResolutionScope::RecordReplay)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("command_failed"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]
