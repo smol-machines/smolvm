@@ -366,6 +366,52 @@ fn decode(data: &[u8]) -> Result<Launch> {
     Ok(launch)
 }
 
+/// Remove the development-only `cli_init` marker from rows written by the
+/// intermediate branch build. Released smolvm versions reject unknown fields in
+/// this strict admission row, so a database opened by the fixed build is made
+/// readable by those releases before any machine operation can decode it.
+pub(super) fn migrate_legacy_cli_init_field(conn: &mut rusqlite::Connection) -> Result<()> {
+    let mut statement = conn
+        .prepare("SELECT token, data FROM vm_launch_admission")
+        .db_err("read launch admission rows for compatibility migration")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .db_err("query launch admission rows for compatibility migration")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .db_err("read launch admission rows for compatibility migration")?;
+    drop(statement);
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .db_err("begin launch admission compatibility migration")?;
+    for (token, data) in rows {
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&data) else {
+            // Leave malformed rows to the normal fail-closed decode path.
+            continue;
+        };
+        let Some(object) = value.as_object_mut() else {
+            continue;
+        };
+        if object.remove("cli_init").is_none() {
+            continue;
+        }
+        let migrated = serde_json::to_vec(&value).db_err("encode migrated launch admission row")?;
+        tx.execute(
+            "UPDATE vm_launch_admission SET data = ?1 WHERE token = ?2",
+            params![migrated, token],
+        )
+        .db_err("migrate launch admission row")?;
+    }
+    tx.commit()
+        .db_err("commit launch admission compatibility migration")?;
+    Ok(())
+}
+
 fn rows(tx: &Transaction<'_>) -> Result<Vec<(String, Launch)>> {
     let mut statement = tx
         .prepare("SELECT token, data FROM vm_launch_admission")

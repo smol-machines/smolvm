@@ -770,6 +770,43 @@ fn cli_init_marker_is_not_persisted_in_the_shared_admission_row() {
 }
 
 #[test]
+fn opening_database_migrates_legacy_cli_init_from_existing_admission_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let db_path = root.path().join("state.db");
+    let db = SmolvmDb::open_at(&db_path).unwrap();
+    let legacy_row = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "cli_init": true,
+    }))
+    .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO vm_launch_admission(token, data) VALUES (?1, ?2)",
+            params!["legacy-cli-init", legacy_row],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+
+    let reopened = SmolvmDb::open_at(&db_path).unwrap();
+    let data = reopened
+        .with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT data FROM vm_launch_admission WHERE token = ?1",
+                ["legacy-cli-init"],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .db_err("read migrated launch admission row")
+        })
+        .unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert!(row.as_object().unwrap().get("cli_init").is_none());
+    assert_eq!(row["version"], 1);
+}
+
+#[test]
 fn boot_admission_with_completed_or_absent_init_does_not_claim_cli_init_owner() {
     if !crate::test_support::in_own_process!() {
         return;
