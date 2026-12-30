@@ -458,11 +458,11 @@ pub(crate) fn xml_blocks(xml: &str, tag: &str) -> Vec<String> {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn is_leap(y: u64) -> bool {
@@ -775,5 +775,56 @@ mod tests {
             xml_field("<Key>a&amp;b</Key>", "Key").as_deref(),
             Some("a&b")
         );
+    }
+
+    #[test]
+    fn unescapes_xml_entities_without_double_decoding() {
+        for (raw, expected) in [
+            ("a&lt;b&gt;c&quot;d&apos;e&amp;f", "a<b>c\"d'e&f"),
+            ("a&amp;lt;b", "a&lt;b"),
+            ("a&amp;gt;b", "a&gt;b"),
+            ("a&amp;quot;b", "a&quot;b"),
+            ("a&amp;apos;b", "a&apos;b"),
+            ("a&amp;amp;b", "a&amp;b"),
+            ("a&amp;amp;lt;b", "a&amp;lt;b"),
+            ("&lt;&amp;lt;&gt;&amp;gt;", "<&lt;>&gt;"),
+        ] {
+            let xml = format!("<Key>{raw}</Key>");
+            assert_eq!(xml_field(&xml, "Key").as_deref(), Some(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn listing_preserves_entity_like_names_and_continuation_tokens() {
+        let server = crate::test_support::Server::new(vec![
+            ("GET", "/b/", 200, "<ListBucketResult><Contents><Key>dir&amp;lt;1/</Key><Size>0</Size></Contents><Contents><Key>dir&amp;lt;1/a&amp;lt;b.txt</Key><Size>1</Size></Contents><CommonPrefixes><Prefix>dir&amp;lt;1/sub&amp;gt;/</Prefix></CommonPrefixes><IsTruncated>true</IsTruncated><NextContinuationToken>tok&amp;quot;1</NextContinuationToken></ListBucketResult>"),
+            ("GET", "/b/", 200, "<ListBucketResult><Contents><Key>dir&amp;lt;1/c&amp;apos;d.txt</Key><Size>2</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>"),
+        ]);
+        let (listing, complete) = server.client("").list_dir_snapshot("dir&lt;1").unwrap();
+        assert!(complete && listing.directory_marker_exists);
+        let keys: Vec<&str> = listing.objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys, ["a&lt;b.txt", "c&apos;d.txt"]);
+        assert_eq!(listing.prefixes, ["sub&gt;"]);
+        let requests = server.finish_requests();
+        assert!(requests[1]
+            .line
+            .contains("continuation-token=tok%26quot%3B1"));
+    }
+
+    #[test]
+    fn error_messages_keep_literal_xml_entities() {
+        let server = crate::test_support::Server::new(vec![(
+            "GET",
+            "/b/a%26lt%3Bb",
+            404,
+            "<Error><Code>NoSuchKey</Code><Message>key a&amp;lt;b&amp;quot;c missing</Message></Error>",
+        )]);
+        let err = server.client("").get("a&lt;b", None).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Status { status: 404, ref code, ref message }
+                if code == "NoSuchKey" && message == "key a&lt;b&quot;c missing"
+        ));
+        server.finish();
     }
 }
