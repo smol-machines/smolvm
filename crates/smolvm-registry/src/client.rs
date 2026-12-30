@@ -7,6 +7,7 @@
 //! - Blob download (GET)
 //! - Manifest put/get (PUT/GET)
 
+use crate::address::{is_private_address, is_private_address_refusal, PublicAddresses};
 use crate::{OciIndex, OciPlatform, RegistryError, Result, INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE};
 use reqwest::header::{
     ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LINK, LOCATION, RANGE, WWW_AUTHENTICATE,
@@ -105,7 +106,7 @@ async fn send_connecting(req: reqwest::RequestBuilder) -> reqwest::Result<reqwes
     let mut current = req;
     for pause in CONNECT_RETRY_PAUSES {
         match current.send().await {
-            Err(error) if error.is_connect() => {
+            Err(error) if error.is_connect() && !is_private_address_refusal(&error) => {
                 let Some(next) = again else {
                     return Err(error);
                 };
@@ -189,47 +190,23 @@ fn is_loopback_url(url: &reqwest::Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Whether `url` names this host or a private network: `localhost`, or a
-/// loopback, link-local, private, unique-local, shared (CGNAT) or unspecified
-/// address, IPv4-mapped forms included.
+/// Whether `url` names this host or a private network: `localhost`, or an
+/// address [`is_private_address`] refuses. A name that merely resolves to one
+/// is caught when it is looked up ([`RegistryClient::public_addresses_only`]).
 fn is_internal_url(url: &reqwest::Url) -> bool {
-    use std::net::IpAddr;
     let Some(host) = url.host_str() else {
         return true;
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let ip = match host.parse::<IpAddr>() {
-        Ok(IpAddr::V6(v6)) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        Ok(ip) => ip,
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => is_private_address(ip),
         Err(_) => {
             let name = host.trim_end_matches('.').to_ascii_lowercase();
-            return name == "localhost" || name.ends_with(".localhost");
-        }
-    };
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_private()
-                || v4.is_unspecified()
-                || matches!(v4.octets(), [100, b, ..] if (64..=127).contains(&b))
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
+            name == "localhost" || name.ends_with(".localhost")
         }
     }
 }
 
-/// Follow at most ten redirects, never from a public host onto this host or a
-/// private network, and never from HTTPS down to plain HTTP: a registry on a
-/// public address must not turn a pull into a request to the node's own
-/// services.
 /// Most of a registry's error response kept. Enough to say why a request
 /// failed; past it the body is dropped unread, so a registry that answers an
 /// error with an endless body cannot grow the host's memory.
@@ -265,6 +242,10 @@ async fn error_body_within(mut resp: reqwest::Response, limit: Duration) -> Stri
     String::from_utf8_lossy(&body).into_owned()
 }
 
+/// Follow at most ten redirects, never from a public host onto this host or a
+/// private network, and never from HTTPS down to plain HTTP: a registry on a
+/// public address must not turn a pull into a request to the node's own
+/// services.
 fn registry_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let Some(first) = attempt.previous().first().cloned() else {
@@ -284,9 +265,28 @@ fn registry_redirects() -> reqwest::redirect::Policy {
     })
 }
 
+/// Which addresses a client's connections may go to.
+#[derive(Clone, Copy)]
+enum Reach {
+    /// Any address, a registry on this host or a private network included.
+    Anywhere,
+    /// Only addresses on the public internet.
+    Public,
+}
+
+impl Reach {
+    fn limit(self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        match self {
+            Reach::Anywhere => builder,
+            Reach::Public => builder.dns_resolver(std::sync::Arc::new(PublicAddresses::new())),
+        }
+    }
+}
+
 /// The shared HTTP client for every registry request, with the deadlines above.
-fn http_client() -> reqwest::Client {
-    registry_tls(reqwest::Client::builder())
+fn http_client(reach: Reach) -> reqwest::Client {
+    reach
+        .limit(registry_tls(reqwest::Client::builder()))
         .redirect(registry_redirects())
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
@@ -305,8 +305,9 @@ fn http_client() -> reqwest::Client {
 /// sending request"). Uploads instead get a whole-request deadline scaled to
 /// the body size (see [`RegistryClient::upload_request`]), which bounds a
 /// stalled transfer without capping a slow-but-progressing one.
-fn upload_http_client() -> reqwest::Client {
-    registry_tls(reqwest::Client::builder())
+fn upload_http_client(reach: Reach) -> reqwest::Client {
+    reach
+        .limit(registry_tls(reqwest::Client::builder()))
         .redirect(registry_redirects())
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
@@ -437,8 +438,8 @@ impl RegistryClient {
     /// Create a new client for the given registry base URL.
     pub fn new(base_url: String) -> Self {
         Self {
-            http: http_client(),
-            upload_http: upload_http_client(),
+            http: http_client(Reach::Anywhere),
+            upload_http: upload_http_client(Reach::Anywhere),
             base_url,
             auth_token: None,
             identity_token: None,
@@ -448,6 +449,21 @@ impl RegistryClient {
             last_challenge: Mutex::new(None),
             wants_basic: AtomicBool::new(false),
         }
+    }
+
+    /// Refuse every connection to a name that resolves to an address on this
+    /// host or a private network: the registry itself, its token service, and
+    /// anywhere either redirects to. For a pull someone else asked for, from a
+    /// registry the operator did not choose.
+    ///
+    /// The check is made on the lookup the connection uses, so a name whose
+    /// answer changes between two lookups gains nothing. An address written
+    /// out in a URL needs no lookup: the caller judges the registry's own, and
+    /// redirects and token services on one are refused already.
+    pub fn public_addresses_only(mut self) -> Self {
+        self.http = http_client(Reach::Public);
+        self.upload_http = upload_http_client(Reach::Public);
+        self
     }
 
     // Blob redirects can end at a CDN. Only the configured registry can
@@ -531,6 +547,14 @@ impl RegistryClient {
     pub fn with_basic_credentials(mut self, username: String, password: String) -> Self {
         self.basic_credentials = Some((username, password));
         self
+    }
+
+    /// Whether this client sends no credentials: what it reads, anyone who can
+    /// reach the registry can read.
+    pub fn is_anonymous(&self) -> bool {
+        self.auth_token.is_none()
+            && self.identity_token.is_none()
+            && self.basic_credentials.is_none()
     }
 
     /// Return the Basic credentials, if configured via [`Self::with_basic_credentials`].
@@ -2783,6 +2807,69 @@ mod http_tests {
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let address = socket.local_addr().unwrap();
         (socket, address)
+    }
+
+    /// `localhost` stands for any name that resolves to this host when the
+    /// connection is made, whatever it resolved to before.
+    #[tokio::test]
+    async fn a_name_that_resolves_to_this_host_is_refused_when_only_public_is_allowed() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let base = format!("http://localhost:{}", server.address().port());
+
+        let error = RegistryClient::new(base.clone())
+            .public_addresses_only()
+            .get_manifest_resolved("a/b", "v1")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("private or loopback address"),
+            "{error}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A registry on this host still serves its own user.
+        let _ = RegistryClient::new(base)
+            .get_manifest_resolved("a/b", "v1")
+            .await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_or_token_service_named_onto_this_host_is_refused() {
+        let inside = MockServer::start().await;
+        let inside_url = format!("http://localhost:{}/x", inside.address().port());
+        // Reached by address, so the registry itself needs no lookup.
+        let registry = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/redirect/manifests/v1"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", &*inside_url))
+            .mount(&registry)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/realm/manifests/v1"))
+            .respond_with(ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                format!(r#"Bearer realm="{inside_url}",service="s""#),
+            ))
+            .mount(&registry)
+            .await;
+        for repo in ["redirect", "realm"] {
+            let error = RegistryClient::new(registry.uri())
+                .public_addresses_only()
+                .get_manifest_resolved(repo, "v1")
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("private or loopback address"),
+                "{repo}: {error}"
+            );
+        }
+        assert_eq!(registry.received_requests().await.unwrap().len(), 2);
+        assert!(inside.received_requests().await.unwrap().is_empty());
     }
 
     /// A request that could not connect is sent again, and answered once

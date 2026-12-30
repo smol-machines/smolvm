@@ -123,36 +123,54 @@ impl LogWriter {
     /// are logged at once; a trailing partial line waits for its end.
     pub(crate) fn write(&mut self, stream: u8, mut data: &[u8]) {
         let idx = (stream as usize).min(2);
-        if self.tty {
-            // A terminal's output is not line-structured; log it as it comes.
-            self.entry(stream, data);
-            self.write_pending();
-            return;
-        }
         let mut partial = std::mem::take(&mut self.partial[idx]);
         while !data.is_empty() {
-            let take = data.len().min(MAX_ENTRY - partial.len());
-            let end = data[..take]
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(take, |pos| pos + 1);
+            let (end, complete) = if self.tty {
+                // Terminal output need not end in a newline.
+                (data.len(), true)
+            } else {
+                let room = MAX_ENTRY - partial.len();
+                let take = data.len().min(room);
+                match data[..take].iter().position(|b| *b == b'\n') {
+                    Some(pos) => (pos + 1, true),
+                    None => (take, take == room),
+                }
+            };
             let piece = &data[..end];
             data = &data[end..];
-            let complete = piece.last() == Some(&b'\n') || partial.len() + end == MAX_ENTRY;
             if partial.is_empty() && complete {
-                // Complete entries can be logged directly from the input;
-                // only an unfinished line needs an owned buffer.
-                self.entry(stream, piece);
+                // Log directly from the input, keeping only a split character.
+                let written = self.write_prefix(stream, piece);
+                partial.extend_from_slice(&piece[written..]);
             } else {
                 partial.extend_from_slice(piece);
                 if complete {
-                    self.entry(stream, &partial);
-                    partial.clear();
+                    let written = self.write_prefix(stream, &partial);
+                    partial.drain(..written);
                 }
             }
         }
         self.partial[idx] = partial;
         self.write_pending();
+    }
+
+    // A terminal write or the entry limit can split a UTF-8 character. Only
+    // the last three bytes can be incomplete. Leave malformed bytes to entry.
+    fn write_prefix(&mut self, stream: u8, data: &[u8]) -> usize {
+        let mut end = data.len();
+        for (i, &byte) in data.iter().enumerate().rev().take(3) {
+            if byte.is_ascii() {
+                break;
+            }
+            if std::str::from_utf8(&data[i..]).is_err_and(|e| e.error_len().is_none()) {
+                end = i;
+                break;
+            }
+        }
+        if end > 0 {
+            self.entry(stream, &data[..end]);
+        }
+        end
     }
 
     /// Log whatever partial lines are left, at the process's exit.
@@ -661,6 +679,48 @@ mod tests {
             ..all.clone()
         };
         assert_eq!(read(&path, &tail).0[0].log, "two\n");
+    }
+
+    #[test]
+    fn tty_keeps_utf8_across_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c-json.log");
+        let mut writer = LogWriter::open(&path, true, Limits::default()).unwrap();
+        let query = LogQuery {
+            stdout: true,
+            ..Default::default()
+        };
+        writer.write(1, b"price: \xe2");
+        assert_eq!(logged(&path, &query), ["price: "]);
+        writer.write(1, b"\x82");
+        writer.write(1, b"\xac5");
+        assert_eq!(logged(&path, &query), ["price: ", "€5"]);
+
+        // Invalid bytes are still replaced, as is an unfinished character at exit.
+        writer.write(1, b"\xff\xe2");
+        writer.flush();
+        assert_eq!(logged(&path, &query).concat(), "price: €5\u{fffd}\u{fffd}");
+    }
+
+    #[test]
+    fn long_lines_keep_utf8_across_entry_boundaries() {
+        let prefix = "x".repeat(MAX_ENTRY - 2);
+        let line = format!("{prefix}🦀!\n");
+        let query = LogQuery {
+            stdout: true,
+            ..Default::default()
+        };
+        for chunk_size in [1, MAX_ENTRY, line.len()] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("c-json.log");
+            let mut writer = LogWriter::open(&path, false, Limits::default()).unwrap();
+            for chunk in line.as_bytes().chunks(chunk_size) {
+                writer.write(1, chunk);
+            }
+            let logs = logged(&path, &query);
+            assert_eq!(logs[1], "🦀!\n");
+            assert_eq!(logs[0], prefix);
+        }
     }
 
     #[test]

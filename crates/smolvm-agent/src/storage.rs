@@ -1529,6 +1529,7 @@ pub fn packed_layers_use_userxattr() -> bool {
                 std::fs::read_to_string(dir.join(OPAQUE_XATTR_MARKER))
                     .map(|value| value.trim() == "user")
                     .unwrap_or(false)
+                    && own_unpacked_layers(dir).is_none()
             })
             .unwrap_or(false)
     })
@@ -1550,6 +1551,42 @@ fn staged_layer_tars(packed_dir: &Path) -> Result<Vec<PathBuf>> {
     }
     tars.sort();
     Ok(tars)
+}
+
+/// Where on the storage disk at `storage_root` this VM unpacks the layers of
+/// `packed_dir` for itself.
+fn guest_layers_dir(storage_root: &Path, packed_dir: &Path) -> PathBuf {
+    let key = packed_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("packed");
+    storage_root.join(GUEST_LAYERS_DIR).join(key)
+}
+
+/// This disk's own copy of the layers in `packed_dir`, when an earlier boot
+/// unpacked them here because the host had not.
+///
+/// The host may unpack them later, once, for the machines made from then on. A
+/// machine that has its own copy stays on it: its overlay was mounted over that
+/// copy, and hides deleted directories with `trusted.overlay.opaque`. Over the
+/// host's copy it would be mounted with `userxattr`, which does not read those,
+/// and what the machine deleted would be there again.
+fn own_unpacked_layers(packed_dir: &Path) -> Option<PathBuf> {
+    own_unpacked_layers_at(Path::new(STORAGE_ROOT), packed_dir)
+}
+
+fn own_unpacked_layers_at(storage_root: &Path, packed_dir: &Path) -> Option<PathBuf> {
+    let out = guest_layers_dir(storage_root, packed_dir);
+    let marker = std::fs::read_to_string(out.join(GUEST_LAYERS_MARKER)).ok()?;
+    // Layers are named by digest, so the names alone say it is the same image.
+    // The rest of the signature is of tars the host may have written again.
+    let own: std::collections::BTreeSet<&str> = marker
+        .split(',')
+        .filter_map(|part| part.split(':').next()?.strip_suffix(".tar"))
+        .collect();
+    let there = ordered_packed_layer_names(packed_dir).ok()?;
+    let there: std::collections::BTreeSet<&str> = there.iter().map(String::as_str).collect();
+    (own == there).then_some(out)
 }
 
 /// Unpack host-staged layer tars onto the storage disk and return that
@@ -1579,14 +1616,10 @@ where
 {
     let tars = staged_layer_tars(packed_dir)?;
     if tars.is_empty() {
-        return Ok(None);
+        return Ok(own_unpacked_layers(packed_dir));
     }
 
-    let key = packed_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("packed");
-    let out = Path::new(STORAGE_ROOT).join(GUEST_LAYERS_DIR).join(key);
+    let out = guest_layers_dir(Path::new(STORAGE_ROOT), packed_dir);
     let marker = out.join(GUEST_LAYERS_MARKER);
     let signature = staged_tars_signature(&tars)?;
     if std::fs::read_to_string(&marker).ok().as_deref() == Some(signature.as_str()) {
@@ -1880,6 +1913,35 @@ pub(crate) fn archive_scratch_dir() -> PathBuf {
     } else {
         std::env::temp_dir()
     }
+}
+
+/// Delete the uploads that a stop cut off on the storage disk. Agents that
+/// named these files left them there; today's have no name.
+pub(crate) fn remove_interrupted_uploads() {
+    let uploads = interrupted_uploads(&Path::new(STORAGE_ROOT).join("tmp"));
+    if !uploads.is_empty() {
+        info!(
+            count = uploads.len(),
+            "removing uploads interrupted before this boot"
+        );
+        delete_in_background(uploads);
+    }
+}
+
+fn interrupted_uploads(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            (name.contains(".smolvm-upload.") || name.starts_with(".smol-directory-upload-"))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// If `packed_dir` is a staged local image archive (it contains `archive.tar`),
@@ -4592,9 +4654,13 @@ fn sweep_tmp_trash(overlay_root: &Path) {
         return;
     };
     let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    if paths.is_empty() {
-        return;
+    if !paths.is_empty() {
+        delete_in_background(paths);
     }
+}
+
+/// Delete `paths` on a background thread, so a boot does not wait for it.
+fn delete_in_background(paths: Vec<PathBuf>) {
     let spawned = std::thread::Builder::new()
         .name("tmp-trash".into())
         .spawn(move || {
@@ -4606,13 +4672,13 @@ fn sweep_tmp_trash(overlay_root: &Path) {
                 };
                 if let Err(e) = removed {
                     if e.kind() != std::io::ErrorKind::NotFound {
-                        warn!(path = %path.display(), error = %e, "could not delete a previous /tmp");
+                        warn!(path = %path.display(), error = %e, "could not delete a previous boot's file");
                     }
                 }
             }
         });
     if let Err(e) = spawned {
-        warn!(error = %e, "could not start the /tmp trash sweep; a later boot retries");
+        warn!(error = %e, "could not start deleting old files; a later boot retries");
     }
 }
 
@@ -8401,6 +8467,38 @@ mod tests {
         assert!(err.to_string().contains("no image layers"), "got: {err}");
     }
 
+    /// A disk that unpacked its image's layers itself keeps that copy once the
+    /// host has unpacked them too: its overlay is on it. No other disk has one.
+    #[test]
+    fn a_disk_keeps_its_own_unpacked_layers_after_the_host_unpacks_them() {
+        let root = tempfile::tempdir().unwrap();
+        let packed = root.path().join("smolvm_packed");
+        std::fs::create_dir_all(&packed).unwrap();
+        for layer in ["aaaa", "bbbb"] {
+            std::fs::write(packed.join(format!("{layer}.tar")), layer).unwrap();
+        }
+        let disk = root.path().join("disk");
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
+        let own = guest_layers_dir(&disk, &packed);
+        std::fs::create_dir_all(&own).unwrap();
+        // An unpack that was cut short has no marker and is not a copy.
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
+        let signature = staged_tars_signature(&staged_layer_tars(&packed).unwrap()).unwrap();
+        std::fs::write(own.join(GUEST_LAYERS_MARKER), signature).unwrap();
+        for layer in ["aaaa", "bbbb"] {
+            std::fs::create_dir(packed.join(layer)).unwrap();
+        }
+        assert!(staged_layer_tars(&packed).unwrap().is_empty());
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), Some(own));
+        assert_eq!(
+            own_unpacked_layers_at(&root.path().join("new"), &packed),
+            None
+        );
+        // Another image at the same place is not what was unpacked.
+        std::fs::create_dir(packed.join("cccc")).unwrap();
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
+    }
+
     /// The fallback still works for a legacy store that has no index at all.
     #[test]
     fn a_store_without_an_order_index_still_sorts_by_name() {
@@ -9312,6 +9410,30 @@ mod tests {
         );
 
         std::env::remove_var(guest_env::DNS);
+    }
+
+    #[test]
+    fn only_interrupted_uploads_are_picked_for_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "f.bin.smolvm-upload.467.0",
+            ".smol-directory-upload-a1b2",
+            "f.bin",
+            "image.tar",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("d.smolvm-upload.1.0")).unwrap();
+        let mut found = interrupted_uploads(dir.path());
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                dir.path().join(".smol-directory-upload-a1b2"),
+                dir.path().join("f.bin.smolvm-upload.467.0"),
+            ]
+        );
+        assert!(interrupted_uploads(&dir.path().join("absent")).is_empty());
     }
 
     #[test]

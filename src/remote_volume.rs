@@ -15,6 +15,8 @@
 //! so the workload's first instruction already sees its data and its command is
 //! never rewritten.
 use serde::{Deserialize, Serialize};
+use smolvm_pack::format::CheckpointRemoteVolume;
+use std::time::Duration;
 
 /// One remote volume attached to a machine, stored on its record verbatim so
 /// `status` can echo what the user wrote and the mount command can evolve
@@ -66,6 +68,127 @@ pub fn filesystem_hosts(volumes: &[RemoteVolume]) -> Vec<String> {
     hosts.sort();
     hosts.dedup();
     hosts
+}
+
+/// How long a pause waits for a filesystem's last edits to upload. What did not
+/// make it stays with the machine and goes out once it resumes.
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Publish what `name`'s filesystems have not sent yet, and have them hold new
+/// edits until the machine is back. Right before its memory is saved: a paused
+/// machine answers nobody, so an edit left behind would conflict with whoever
+/// writes meanwhile. A hold ends by itself, in the resumed machine or here if
+/// the save fails, and then asks for write access again. Best effort, like the
+/// same step of a stop: unsent edits are part of what the pause saves.
+pub(crate) fn hold_filesystems(name: &str, volumes: &[RemoteVolume]) {
+    let mounts = writable_filesystem_mounts(volumes);
+    if mounts.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    // Upload with the edits still coming in, then hold them for the little that
+    // is left. All of them at once, so that no hold waits for another's upload.
+    let script = format!(
+        "for step in flush hold; do all=; for at in \"$@\"; do \
+         {} managed-control $step \"$at\" & all=\"$all $!\"; done; \
+         for one in $all; do wait $one || failed=1; done; done; exit ${{failed:-0}}",
+        smolvm_protocol::FILESYSTEM_CLIENT
+    );
+    let mut argv = vec!["/bin/sh".into(), "-c".into(), script, "sh".into()];
+    argv.extend(mounts);
+    let socket = crate::agent::vm_data_dir(name).join("agent.sock");
+    let ran = crate::agent::AgentClient::connect_with_retry(&socket).and_then(|mut client| {
+        let home = smolvm_protocol::FILESYSTEM_CLIENT_HOME.to_owned();
+        let env = vec![("HOME".into(), home)];
+        client.vm_exec(argv, env, None, Some(PUBLISH_TIMEOUT), None)
+    });
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match ran {
+        Ok((0, _, _)) => tracing::info!(machine = name, elapsed_ms, "filesystems held"),
+        Ok((code, _, stderr)) => tracing::warn!(
+            machine = name,
+            elapsed_ms,
+            code,
+            reason = String::from_utf8_lossy(&stderr).trim(),
+            "a filesystem has unsent edits; the pause saves them"
+        ),
+        Err(error) => tracing::warn!(
+            machine = name, elapsed_ms, %error,
+            "a filesystem has unsent edits; the pause saves them"
+        ),
+    }
+}
+
+/// Where the guest mounts the filesystems among `volumes` it can write to, once
+/// each however many places bind them.
+fn writable_filesystem_mounts(volumes: &[RemoteVolume]) -> Vec<String> {
+    let mut mounts: Vec<String> = volumes
+        .iter()
+        .filter(|volume| volume.access.is_some() && !volume.read_only)
+        .map(|volume| {
+            let name = volume.source.trim_start_matches(FILESYSTEM_SCHEME);
+            let tag = smolvm_protocol::filesystem_mount_tag(name, false);
+            format!("{}/{tag}", smolvm_protocol::GUEST_SHARE_ROOT)
+        })
+        .collect();
+    mounts.sort();
+    mounts.dedup();
+    mounts
+}
+
+/// What a checkpoint records of a machine's remote volumes: which, never what
+/// opens them.
+pub(crate) fn describe(volumes: &[RemoteVolume]) -> Vec<CheckpointRemoteVolume> {
+    volumes
+        .iter()
+        .map(|volume| CheckpointRemoteVolume {
+            source: volume.source.clone(),
+            guest_path: volume.target.clone(),
+            read_only: volume.read_only,
+        })
+        .collect()
+}
+
+/// The remote volumes of a machine restored from a checkpoint that captured
+/// `captured`, given those the restore named. The guest resumes with them
+/// mounted, so a restore names exactly them or, for buckets, none: a bucket is
+/// opened with the machine's own env. A filesystem is opened with a pass, which
+/// only the restoring host can give.
+pub(crate) fn restored(
+    captured: &[CheckpointRemoteVolume],
+    asked: Vec<RemoteVolume>,
+) -> crate::Result<Vec<RemoteVolume>> {
+    let refused = |reason: String| crate::Error::config("restore checkpoint", reason);
+    if let Some(other) = asked
+        .iter()
+        .find(|volume| !captured.contains(&describe(std::slice::from_ref(volume))[0]))
+    {
+        return Err(refused(format!(
+            "remote volumes cannot be changed on a restore: the guest resumes with the mounts \
+             it was captured with, and '{}' at {} is not one of them",
+            other.source, other.target
+        )));
+    }
+    captured
+        .iter()
+        .map(|volume| {
+            let given = asked
+                .iter()
+                .find(|given| given.source == volume.source && given.target == volume.guest_path);
+            if let Some(given) = given {
+                return Ok(given.clone());
+            }
+            if volume.source.starts_with(FILESYSTEM_SCHEME) {
+                return Err(refused(format!(
+                    "this checkpoint has filesystem '{}' mounted at {}, which only the account's \
+                     API can open again; resume the machine there",
+                    volume.source.trim_start_matches(FILESYSTEM_SCHEME),
+                    volume.guest_path
+                )));
+            }
+            from_parts(&volume.source, &volume.guest_path, volume.read_only)
+        })
+        .collect()
 }
 
 impl std::fmt::Debug for FilesystemAccess {
@@ -321,6 +444,30 @@ mod tests {
                 read_only: true,
                 access: None,
             }]
+        );
+    }
+
+    /// The mount the guest's agent makes, named from outside: once for each
+    /// filesystem the machine can write to, and no bucket.
+    #[test]
+    fn a_pause_publishes_each_writable_filesystem_once() {
+        let at = |name: &str, target: &str, read_only| {
+            let access = FilesystemAccess {
+                endpoint: "https://api.test".into(),
+                pass: "p".into(),
+                store: None,
+            };
+            filesystem(name, target, read_only, access).unwrap()
+        };
+        let volumes = [
+            at("work", "/work", false),
+            at("work", "/again", false),
+            at("notes", "/notes", true),
+            from_parts("s3://bucket", "/data", false).unwrap(),
+        ];
+        assert_eq!(
+            writable_filesystem_mounts(&volumes),
+            ["/run/smolvm/virtiofs/smolvm_fs_rw_work"]
         );
     }
 

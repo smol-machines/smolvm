@@ -740,21 +740,37 @@ impl LaunchFeatures {
                 let sidecar = Path::new(sidecar_path);
                 if sidecar.exists() {
                     if let Ok(footer) = smolvm_pack::packer::read_footer_from_sidecar(sidecar) {
-                        if let Err(e) = smolvm_pack::extract::extract_sidecar_shared(
+                        // The entry this machine was put on, and not another.
+                        let root = super::shared_pack_cache_root();
+                        let unpacked =
+                            smolvm_pack::extract::shared_unpacked_pack_dir(&root, footer.checksum);
+                        if let Err(e) = smolvm_pack::extract::extract_sidecar_shared_with_options(
                             sidecar,
-                            &super::shared_pack_cache_root(),
+                            &root,
                             &footer,
                             false,
+                            smolvm_pack::extract::SharedExtractOptions {
+                                agent_version: (shared.file_name() == unpacked.file_name())
+                                    .then_some(env!("CARGO_PKG_VERSION")),
+                                ..Default::default()
+                            },
                         ) {
                             tracing::warn!(
                                 error = %e,
                                 shared = %shared.display(),
                                 "shared pack re-extract (self-heal) failed"
                             );
-                        } else {
+                        } else if shared_layers_populated(&layers) {
                             tracing::info!(
                                 shared = %shared.display(),
-                                "re-extracted evicted shared pack before launch"
+                                "unpacked the shared pack's image layers before launch"
+                            );
+                        } else {
+                            // Not an error: its first start unpacks them on its
+                            // own disk, which is seconds of that start.
+                            tracing::info!(
+                                shared = %shared.display(),
+                                "the shared pack's image layers are left for this machine to unpack"
                             );
                         }
                     }

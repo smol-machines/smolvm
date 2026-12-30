@@ -93,7 +93,7 @@ pub fn registry_client(registry: &str, config: &RegistryConfig, auth: &PullAuth)
         h => h,
     };
 
-    let client = RegistryClient::new(base_url);
+    let client = reach_for_requests(RegistryClient::new(base_url), registry, config);
     match auth {
         PullAuth::Anonymous => client,
         PullAuth::Basic { username, password } => {
@@ -346,19 +346,15 @@ pub const DEFAULT_REGISTRY: &str = "docker.io";
 /// extract_registry("registry.example.com:5000/image") == "registry.example.com:5000"
 /// ```
 pub fn extract_registry(image: &str) -> String {
-    // Check if the image starts with a registry (contains . or : before first /)
-    if let Some(slash_pos) = image.find('/') {
-        let potential_registry = &image[..slash_pos];
+    split_image_registry(image).0.to_string()
+}
 
-        // A registry hostname contains a dot (.) or a port (:)
-        // This distinguishes "ghcr.io/owner/repo" from "library/alpine"
-        if potential_registry.contains('.') || potential_registry.contains(':') {
-            return potential_registry.to_string();
-        }
-    }
-
-    // No explicit registry - use default
-    DEFAULT_REGISTRY.to_string()
+/// Split off an explicit registry, keeping the tag or digest on the repository.
+fn split_image_registry(image: &str) -> (&str, &str) {
+    image
+        .split_once('/')
+        .filter(|(host, _)| host.contains(['.', ':']))
+        .unwrap_or((DEFAULT_REGISTRY, image))
 }
 
 /// The bare host of a registry (`host`, `host:port`, `[v6]`, `[v6]:port`, or a
@@ -421,41 +417,7 @@ fn parse_ipv4_any_form(host: &str) -> Option<std::net::Ipv4Addr> {
 /// reserved, and the IPv6 equivalents, with an IPv4 address carried in IPv6
 /// (mapped, compatible, NAT64) judged as that IPv4 address.
 pub fn private_registry_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 0
-                || v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (a == 100 && (b & 0xc0) == 64)
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || a >= 240
-        }
-        std::net::IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return private_registry_ip(v4.into());
-            }
-            // IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::/96) carry one too.
-            if s[..6] == [0; 6] || (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4]) {
-                let v4 = std::net::Ipv4Addr::new(
-                    (s[6] >> 8) as u8,
-                    s[6] as u8,
-                    (s[7] >> 8) as u8,
-                    s[7] as u8,
-                );
-                return private_registry_ip(v4.into());
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
-                || (s[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
-        }
-    }
+    smolvm_registry::is_private_address(ip)
 }
 
 /// Whether `registry` names a host a pull may not reach, judged from its
@@ -494,9 +456,10 @@ pub async fn private_registry_host(registry: &str) -> Option<String> {
     if let Ok(Ok(addrs)) = lookup {
         for addr in addrs {
             if private_registry_ip(addr.ip()) {
+                // Not which address: that would let a request look up names
+                // on the server's own network.
                 return Some(format!(
-                    "registry host '{registry}' resolves to {}, a private or loopback address",
-                    addr.ip()
+                    "registry host '{registry}' resolves to a private or loopback address"
                 ));
             }
         }
@@ -548,6 +511,41 @@ pub async fn refuse_private_registry_pull(
     }
 }
 
+/// Set once this process pulls for the requests it serves.
+static SERVES_REQUESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say that this process serves requests, so the images it pulls are named by
+/// others. From then on [`reach_for_requests`] keeps those pulls off this host
+/// and its network. A pull by the CLI or the SDK is its own user's and may go
+/// to a registry on either.
+pub fn serve_requests() {
+    SERVES_REQUESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `client`, limited to public addresses when this process serves requests and
+/// the operator did not configure `registry`, in `config` or under
+/// `[machines]`, the section a refusal points at.
+///
+/// [`refuse_private_registry_pull`] answers a bad reference early and clearly,
+/// but it looks the name up on its own. This holds for the connections the pull
+/// itself makes.
+pub fn reach_for_requests(
+    client: RegistryClient,
+    registry: &str,
+    config: &RegistryConfig,
+) -> RegistryClient {
+    let configured = || {
+        registry_is_operator_configured(config, registry)
+            || crate::SmolSettings::load()
+                .is_ok_and(|settings| registry_is_operator_configured(&settings.machines, registry))
+    };
+    if !SERVES_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) || configured() {
+        client
+    } else {
+        client.public_addresses_only()
+    }
+}
+
 /// Hosts to add to a hostname egress allow-list so a scoped machine can still
 /// PULL this image in-guest on first boot.
 ///
@@ -596,18 +594,16 @@ pub fn hosts_cover_pull(image: &str, hosts: &[String]) -> bool {
 /// rewrite_image_registry("ghcr.io/owner/repo", "mirror.example.com") == "mirror.example.com/owner/repo"
 /// ```
 pub fn rewrite_image_registry(image: &str, new_registry: &str) -> String {
-    let current_registry = extract_registry(image);
-
-    if image.starts_with(&current_registry) {
-        // Explicit registry - replace it
-        format!("{}{}", new_registry, &image[current_registry.len()..])
+    let (registry, path) = split_image_registry(image);
+    let docker_hub = matches!(
+        registry,
+        DEFAULT_REGISTRY | "index.docker.io" | "registry-1.docker.io"
+    );
+    // A mirror cannot infer Docker Hub's implicit library/ namespace.
+    if docker_hub && !path.contains('/') {
+        format!("{new_registry}/library/{path}")
     } else {
-        // Implicit docker.io - need to add "library/" for single-name images
-        if image.contains('/') {
-            format!("{}/{}", new_registry, image)
-        } else {
-            format!("{}/library/{}", new_registry, image)
-        }
+        format!("{new_registry}/{path}")
     }
 }
 
@@ -1148,6 +1144,35 @@ mod tests {
         assert_eq!(
             rewrite_image_registry("ghcr.io/owner/repo", "mirror.example.com"),
             "mirror.example.com/owner/repo"
+        );
+    }
+
+    #[test]
+    fn rewrite_image_registry_keeps_docker_hub_library_paths() {
+        for image in [
+            "alpine:3.20",
+            "docker.io/alpine:3.20",
+            "index.docker.io/alpine:3.20",
+            "registry-1.docker.io/alpine:3.20",
+            "docker.io/library/alpine:3.20",
+        ] {
+            assert_eq!(
+                rewrite_image_registry(image, "mirror.example.com"),
+                "mirror.example.com/library/alpine:3.20",
+                "{image}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_image_registry_only_replaces_a_complete_registry_component() {
+        assert_eq!(
+            rewrite_image_registry("docker.io-tools:dev", "mirror.example.com"),
+            "mirror.example.com/library/docker.io-tools:dev"
+        );
+        assert_eq!(
+            rewrite_image_registry("example.org:5000/app:v1", "mirror.example.com"),
+            "mirror.example.com/app:v1"
         );
     }
 

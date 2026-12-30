@@ -250,21 +250,22 @@ fn record_left(vm_dir: &Path, volume: &str, left: Left) -> Result<()> {
     Ok(())
 }
 
-/// Let go of `volume` as a resume that did not finish left it, and say where
-/// it stands now, or `None` if it was written to since the pause.
+/// Take `volume` and let it go, and say where it stands now, or `None` if it
+/// was written to since the pause.
 ///
-/// That resume may have attached it any number of times (a daemon that went
-/// away mid-request, a VMM that did not start), so which attachment this is
-/// says nothing. The commit does: a detach commits every write there is
-/// before it answers, and a commit is made only of writes, so a volume let go
-/// at the commit the pause left it at holds what it held then.
-fn left_by_unfinished_resume(volume: &StorageVolume, left: Left) -> Result<Option<Left>> {
+/// It may have been attached any number of times (a daemon that went away
+/// mid-request, a VMM that did not start, a store's own upkeep on another
+/// host), so which attachment this is says nothing. The commit does: a detach
+/// commits every write there is before it answers, and a commit is made only
+/// of writes, so a volume let go at the commit the pause left it at holds what
+/// it held then.
+fn left_unwritten(volume: &StorageVolume, left: Left) -> Result<Option<Left>> {
     volume.attach_served(true)?;
     let now = volume.detach().ok_or_else(|| {
         Error::agent(
             "resume machine",
             format!(
-                "volume '{}' could not be released after an earlier resume did not finish; try again",
+                "volume '{}' could not be released to check that nothing has written to it; try again",
                 volume.name
             ),
         )
@@ -306,11 +307,9 @@ pub(crate) fn verify_pause(vm_dir: &Path) -> Result<()> {
 /// unless each is exactly as the machine left it at its pause: the machine's
 /// saved memory holds its filesystems' own account of those disks, and over
 /// a disk that anything has written since, it would write that stale account
-/// back. A volume another host has attached in the meantime, even to read, is
-/// taken to have changed.
-///
-/// A resume that did not finish can be tried again: each volume is first let
-/// go as that one left it, and must hold what it held at the pause.
+/// back. A volume that something else attached in the meantime, or an earlier
+/// resume that did not finish, is let go once more to see that nothing was
+/// written to it ([`left_unwritten`]).
 pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
     let mounts = paused_mounts(vm_dir, "resume machine")?;
     if mounts.is_empty() {
@@ -323,21 +322,22 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
         ensure_daemon(&mount.volume.daemon_dir)?;
         hold(vm_dir, name)?;
         let attached = || -> Result<bool> {
-            let left = if again {
-                let Some(now) = left_by_unfinished_resume(&mount.volume, left)? else {
-                    return Ok(false);
-                };
-                record_left(vm_dir, name, now)?;
-                now
-            } else {
-                left
+            let as_left = |left: Left| -> Result<bool> {
+                mount.volume.attach_served(true)?;
+                if left.is_next(mount.volume.standing()?) {
+                    return Ok(true);
+                }
+                mount.volume.detach();
+                Ok(false)
             };
-            mount.volume.attach_served(true)?;
-            if left.is_next(mount.volume.standing()?) {
+            if !again && as_left(left)? {
                 return Ok(true);
             }
-            mount.volume.detach();
-            Ok(false)
+            let Some(now) = left_unwritten(&mount.volume, left)? else {
+                return Ok(false);
+            };
+            record_left(vm_dir, name, now)?;
+            as_left(now)
         };
         let as_left = attached().inspect_err(|_| release_hold(vm_dir, name))?;
         if !as_left {
@@ -346,7 +346,7 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
             return Err(Error::agent_conflict(
                 "resume machine".to_string(),
                 format!(
-                    "volume '{name}' has been attached since this machine was paused, so its saved memory no longer matches the disk and it cannot be resumed; `machine stop` gives the pause up and leaves the machine stopped, to start from the volume as it is now"
+                    "volume '{name}' has been written to since this machine was paused, so its saved memory no longer matches the disk and it cannot be resumed; `machine stop` gives the pause up and leaves the machine stopped, to start from the volume as it is now"
                 ),
             ));
         }
@@ -801,46 +801,75 @@ pub fn store_image_disks_in_background() {
 /// Make the storage volume of a machine that has never started a clone of its
 /// image's disk, where the store has that disk and does not have the volume.
 /// The machine then starts on its image with nothing copied, and the store
-/// keeps the image once for all of them. Returns the image's disk when the
-/// store lacks it. Best-effort: a volume this did not make is made and filled
-/// as before.
+/// keeps the image once for all of them. Best-effort: a volume this did not
+/// make is made and filled as before.
 fn clone_image_disk(
     vm_dir: &Path,
     volume: &StorageVolume,
     image: impl FnOnce() -> Option<crate::image_seed::SharedDisk>,
-) -> Option<crate::image_seed::SharedDisk> {
+) -> ImageDisk {
     // Once for a machine, and kept where the machine's own process cannot
     // write: after its first start its disk file is not to be believed.
     let tried = records_dir(vm_dir).join("image-disk");
     if tried.exists() {
-        return None;
+        return ImageDisk::NotUsed;
     }
     let image = image();
     if let Err(error) = std::fs::write(&tried, b"") {
         tracing::debug!(%error, "could not note the first start");
-        return None;
+        return ImageDisk::NotUsed;
     }
-    let image = image?;
+    let Some(image) = image else {
+        return ImageDisk::NotUsed;
+    };
     let started = std::time::Instant::now();
-    match volume
-        .client()
-        .clone_volume(&image.volume, None, &volume.name)
-    {
-        Ok(()) => {
+    let client = volume.client();
+    let larger = volume.size_gib.filter(|gib| *gib > image.size_gib);
+    // Whether the clone is as large as the volume is to be.
+    let cloned = match larger {
+        Some(gib) => client
+            .clone_volume_at_size(&image.volume, &volume.name, gib)
+            .and_then(|made| {
+                if !made {
+                    client.clone_volume(&image.volume, None, &volume.name)?;
+                }
+                Ok(made)
+            }),
+        None => client
+            .clone_volume(&image.volume, None, &volume.name)
+            .map(|()| true),
+    };
+    match cloned {
+        Ok(whole) => {
             tracing::info!(
                 volume = %volume.name,
                 image = %image.volume,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "storage volume cloned from its image's disk"
             );
-            None
+            if whole {
+                ImageDisk::Cloned
+            } else {
+                ImageDisk::NotUsed
+            }
         }
-        Err(error) if lacks(&error, &image.volume) => Some(image),
+        Err(error) if lacks(&error, &image.volume) => ImageDisk::Lacking(image),
         Err(error) => {
             tracing::debug!(volume = %volume.name, %error, "storage volume not cloned from its image's disk");
-            None
+            ImageDisk::NotUsed
         }
     }
+}
+
+/// What [`clone_image_disk`] did for a machine's storage volume.
+#[derive(Debug, PartialEq, Eq)]
+enum ImageDisk {
+    /// Made the volume, at its full size: there is nothing left to ensure.
+    Cloned,
+    /// The store does not have this image's disk yet.
+    Lacking(crate::image_seed::SharedDisk),
+    /// The volume may be missing, or smaller than it is to be.
+    NotUsed,
 }
 
 /// Whether the store answered that it has no volume `name`.
@@ -1378,15 +1407,22 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
             // plane says so of every start, a machine's first among them, and
             // a volume that is there already is not cloned over.
             // An image's disk is ext4, so a disk too large for that starts empty.
+            let mut there = false;
             if mount.is_storage_disk() && mount.volume.filesystem == Filesystem::Ext4 {
-                unstored = clone_image_disk(vm_dir, &mount.volume, || {
+                match clone_image_disk(vm_dir, &mount.volume, || {
                     crate::image_seed::shared_disk_of(vm_dir, account_of(&mount.volume))
-                });
+                }) {
+                    ImageDisk::Cloned => there = true,
+                    ImageDisk::Lacking(image) => unstored = Some(image),
+                    ImageDisk::NotUsed => {}
+                }
             }
-            mount
-                .volume
-                .client()
-                .ensure(&mount.volume.name, mount.volume.size_gib)?;
+            if !there {
+                mount
+                    .volume
+                    .client()
+                    .ensure(&mount.volume.name, mount.volume.size_gib)?;
+            }
             // Taken from a host that is gone: what that host left in the
             // volume's log is played first, which is what the log is for. The
             // flag is for this one attach and is not kept.
@@ -2805,6 +2841,9 @@ mod tests {
         assert!(!pause_lost(&dir));
     }
 
+    /// Among a [`naming_daemon`]'s volumes: it does not know a clone's size.
+    const NO_CLONE_SIZE: &str = "before-1.7.12";
+
     /// A volume daemon in `root` that keeps names and no data: what it was
     /// asked, and the volumes it has. Every volume's device is `root/device`.
     fn naming_daemon(
@@ -2827,6 +2866,9 @@ mod tests {
                 let mut state = shared.lock().unwrap();
                 state.0.push(words[..words.len().min(3)].join(" "));
                 let answer = match (words[0], words[1]) {
+                    ("clone", _) if words.len() > 3 && state.1.contains(NO_CLONE_SIZE) => {
+                        "error expected clone SOURCE[@SNAPSHOT] TARGET".to_string()
+                    }
                     ("clone", from) if !state.1.contains(from) => {
                         format!("error no volume named {from}")
                     }
@@ -2952,25 +2994,45 @@ mod tests {
         };
         let has = |name: &str| daemon.lock().unwrap().1.contains(name);
         let one = machine("one");
-        assert!(clone(&one, "t1.new", &image).is_none());
+        assert_eq!(clone(&one, "t1.new", &image), ImageDisk::Cloned);
         assert!(has("t1.new"));
         // Not again: from its first start on, the machine's own process has
         // had its directory, and what the disk there says it is on is not read.
-        assert!(clone_image_disk(&one, &volume("t1.other"), || unreachable!()).is_none());
+        assert_eq!(
+            clone_image_disk(&one, &volume("t1.other"), || unreachable!()),
+            ImageDisk::NotUsed
+        );
         assert!(!has("t1.other"));
         // A volume that is there already is left as it is, and asks for nothing.
-        assert!(clone(&machine("two"), "t1.old", &image).is_none());
+        assert_eq!(clone(&machine("two"), "t1.old", &image), ImageDisk::NotUsed);
         // An image the store lacks is one to store.
         let lacking = crate::image_seed::SharedDisk {
             volume: format!("{IMAGE_NAMESPACE}.b2"),
             ..image.clone()
         };
         let three = machine("three");
-        assert_eq!(clone(&three, "t1.three", &lacking), Some(lacking));
+        assert_eq!(
+            clone(&three, "t1.three", &lacking),
+            ImageDisk::Lacking(lacking)
+        );
         assert!(!has("t1.three"));
         // A machine whose disk is on no image is left alone.
         let four = machine("four");
-        assert!(clone_image_disk(&four, &volume("t1.four"), || None).is_none());
+        assert_eq!(
+            clone_image_disk(&four, &volume("t1.four"), || None),
+            ImageDisk::NotUsed
+        );
+        // Larger than its image: made at its size, or, by a daemon that does
+        // not know the size, made as large as the image and still to be grown.
+        let large = |name: &str| StorageVolume::new(name, Some(root.path()), Some(200)).unwrap();
+        let clone_large = |machine_name: &str, name: &str| {
+            clone_image_disk(&machine(machine_name), &large(name), || Some(image.clone()))
+        };
+        assert_eq!(clone_large("five", "t1.five"), ImageDisk::Cloned);
+        assert!(has("t1.five"));
+        daemon.lock().unwrap().1.insert(NO_CLONE_SIZE.to_string());
+        assert_eq!(clone_large("six", "t1.six"), ImageDisk::NotUsed);
+        assert!(has("t1.six"));
     }
 
     #[test]
@@ -3116,13 +3178,31 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_another_host_had_since_the_pause_is_refused() {
-        // Before any resume was begun, even a volume nobody wrote to.
+    fn a_volume_opened_but_not_written_since_the_pause_is_still_the_machines() {
         let root = tempfile::tempdir().unwrap();
         let (daemon, dir) = paused_on(root.path());
-        daemon.with(|v| v.generation += 1);
-        assert!(attach_as_left(&dir).is_err());
-        assert!(pause_lost(&dir));
+        daemon.with(|v| v.generation += 14);
+        attach_as_left(&dir).unwrap();
+        assert!(!pause_lost(&dir));
+        assert!(holds(&dir, "db") && daemon.with(|v| v.attached && v.epoch == 10));
+    }
+
+    #[test]
+    fn a_volume_written_since_the_pause_is_refused() {
+        // By another host that let it go, and by one whose last writes are
+        // committed only when it is next let go.
+        for committed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (daemon, dir) = paused_on(root.path());
+            daemon.with(|v| {
+                v.generation += 1;
+                v.epoch += u64::from(committed);
+                v.written = !committed;
+            });
+            assert!(attach_as_left(&dir).is_err());
+            assert!(pause_lost(&dir) && !holds(&dir, "db"));
+            assert!(daemon.with(|v| !v.attached));
+        }
         // Between a resume that was cut short and the next, once written to.
         let root = tempfile::tempdir().unwrap();
         let (daemon, dir) = paused_on(root.path());
@@ -3878,6 +3958,42 @@ mod tests {
                 "delete org.db.failed",
                 "delete org.new-failed"
             ]
+        );
+    }
+
+    /// A create or restore that never finished took its clones' records with
+    /// it only when they were inside its directory, and they are not: the
+    /// clones stayed in the store and the record attached them to the next
+    /// machine of that name. A caller that removed the directory first counts.
+    #[test]
+    fn a_creation_that_never_finished_leaves_no_volume_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let volume = StorageVolume::new("org.db", Some(root.path()), None).unwrap();
+        record_mounts(&source, &mounted(&volume)).unwrap();
+        std::fs::write(branch_snapshot_file(&source), "base").unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("test.db")).unwrap();
+        // One left as it was, one whose caller rolled back by removing its
+        // directory first, as a server restore does.
+        for (machine, remove_dir) in [("kept-dir", false), ("removed-dir", true)] {
+            let lease = crate::db::VmCreationLease::reserve(db.clone(), machine).unwrap();
+            let dir = crate::agent::vm_data_dir(machine);
+            clone_for_branch(&source, &dir, machine).unwrap();
+            assert!(records_dir(&dir).exists());
+            if remove_dir {
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+            drop(lease);
+            assert!(!records_dir(&dir).exists(), "{machine}");
+        }
+        let deleted: Vec<_> = asked_of(daemon, root.path())
+            .into_iter()
+            .filter(|asked| asked.starts_with("delete"))
+            .collect();
+        assert_eq!(
+            deleted,
+            ["delete org.db.kept-dir", "delete org.db.removed-dir"]
         );
     }
 

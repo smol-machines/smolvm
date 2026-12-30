@@ -211,6 +211,21 @@ pub const ROSETTA_TAG: &str = "rosetta";
 /// return the failure to the caller instead of as a server error.
 pub const REMOTE_VOLUME_REFUSED: &str = "refused the volume";
 
+/// The guest program that serves account filesystems, and its home on the
+/// storage disk.
+pub const FILESYSTEM_CLIENT: &str = "/usr/local/bin/mighty-client";
+/// Where [`FILESYSTEM_CLIENT`] keeps its cache and its unpublished edits.
+pub const FILESYSTEM_CLIENT_HOME: &str = "/storage/filesystems";
+
+/// Guest directory the agent mounts virtiofs shares and account filesystems
+/// under, for containers to bind.
+pub const GUEST_SHARE_ROOT: &str = "/run/smolvm/virtiofs";
+
+/// Name of an account filesystem's mount under [`GUEST_SHARE_ROOT`].
+pub fn filesystem_mount_tag(name: &str, read_only: bool) -> String {
+    format!("smolvm_fs_{}_{name}", if read_only { "ro" } else { "rw" })
+}
+
 /// Guest mount point for the Rosetta 2 Linux runtime. The ptrace wrapper execs
 /// `<ROSETTA_GUEST_PATH>/rosetta` (the translator), so this path is baked into
 /// both the wrapper and the `binfmt_misc` registration.
@@ -608,6 +623,8 @@ pub const LIVE_CREDENTIAL_TRUST_CAPABILITY: &str = "live-credential-trust-v1";
 /// Agent takes the machine's credential CA bundle in the request ([`AgentRequest::SetCredentialTrust`]) instead of
 /// re-reading the file the host rewrote, which the guest's file cache can still serve stale.
 pub const PUSHED_CREDENTIAL_TRUST_CAPABILITY: &str = "pushed-credential-trust-v1";
+/// Agent can keep the terminals open now past their connections ([`AgentRequest::KeepTerminals`]).
+pub const KEEP_TERMINALS_CAPABILITY: &str = "keep-terminals-v1";
 /// The guest kernel keeps time when its machine resumes on a host whose arm64
 /// system counter runs at another rate, so a checkpoint may move between
 /// such hosts.
@@ -636,6 +653,14 @@ pub enum AgentRequest {
     InteractiveControl {
         /// Lifetime identifier and operation; never a raw PID.
         request: interactive_control::Request,
+    },
+    /// Choose whether the interactive terminals open now outlive their
+    /// connections, for a machine about to move to another host. The next plain
+    /// shell opened as the same user is handed one of them. Answers `Ok` with
+    /// `{"terminals": n}`, how many there are.
+    KeepTerminals {
+        /// `false` returns them to ending with their connection.
+        keep: bool,
     },
     /// Control a container execution whose lifetime is independent of this connection.
     ContainerSession {
@@ -1627,6 +1652,7 @@ impl AgentRequest {
             AgentRequest::ListAttachedMounts => "ListAttachedMounts".into(),
             AgentRequest::RefreshCredentialTrust => "RefreshCredentialTrust".into(),
             AgentRequest::SetCredentialTrust { .. } => "SetCredentialTrust".into(),
+            AgentRequest::KeepTerminals { keep } => format!("KeepTerminals {{ keep: {keep} }}"),
             AgentRequest::Ping => "Ping".into(),
             AgentRequest::FsNotify { events } => format!("FsNotify {{ count: {} }}", events.len()),
             AgentRequest::Pull { image, .. } => format!("Pull {{ image: {image} }}"),

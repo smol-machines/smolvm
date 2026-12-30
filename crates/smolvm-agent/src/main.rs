@@ -53,6 +53,7 @@ fn ensure_storage_mounted() -> bool {
             // Before anything reads /workspace: a pack made with
             // --include-workspace seeds it onto this (fresh) storage disk.
             storage::seed_workspace_from_pack();
+            storage::remove_interrupted_uploads();
         } else {
             boot_log(
                 "ERROR",
@@ -121,6 +122,8 @@ mod interactive_control;
 #[cfg(all(test, target_os = "linux"))]
 mod interactive_control_tests;
 mod io_target;
+#[cfg(unix)]
+mod kept_terminal;
 mod listener_watch;
 #[cfg(target_os = "linux")]
 mod memory_trim;
@@ -3025,6 +3028,7 @@ fn handle_request(
                 smolvm_protocol::GRACEFUL_WORKLOAD_STOP_CAPABILITY.to_string(),
                 smolvm_protocol::LIVE_CREDENTIAL_TRUST_CAPABILITY.to_string(),
                 smolvm_protocol::PUSHED_CREDENTIAL_TRUST_CAPABILITY.to_string(),
+                smolvm_protocol::KEEP_TERMINALS_CAPABILITY.to_string(),
             ];
             #[cfg(target_os = "linux")]
             if workload::logs_enabled() {
@@ -3053,6 +3057,9 @@ fn handle_request(
         }
 
         AgentRequest::InteractiveControl { request } => interactive_control::handle(&request),
+        AgentRequest::KeepTerminals { keep } => AgentResponse::Ok {
+            data: Some(serde_json::json!({ "terminals": kept_terminal::keep_open(keep) })),
+        },
         AgentRequest::VmExecControlled { .. } => AgentResponse::error(
             "controlled VM exec requires an interactive connection",
             error_codes::INVALID_REQUEST,
@@ -3494,14 +3501,35 @@ fn handle_request(
 // File I/O Handlers
 // ============================================================================
 
-/// Unique-per-call staging suffix. Using the PID + a counter avoids
-/// collisions when two connections write to the same path and avoids
-/// the predictable-filename class of symlink races.
-fn staging_suffix() -> String {
+/// Create a new staging file for `file_name` in `dir`.
+///
+/// The PID and counter keep two uploads by this agent apart, but both repeat
+/// on the next boot, so an upload cut off by a stop can have left its file
+/// under the same name; on a shared mount the file may be another machine's
+/// live upload. A taken name is therefore skipped, never reused.
+fn create_staging_file(
+    dir: &std::path::Path,
+    file_name: &str,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!(".smolvm-upload.{}.{}", std::process::id(), n)
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(
+            "{file_name}.smolvm-upload.{}.{n}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Ensure `path`'s parent exists, returning an AgentResponse on error
@@ -3796,21 +3824,24 @@ fn install_file_atomic(
         return resp;
     }
 
-    let tmp_name = format!(
-        "{}{}",
-        target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        staging_suffix()
-    );
-    let tmp_path = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(&tmp_name))
-        .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = target.parent().unwrap_or(std::path::Path::new(""));
+    let (tmp_path, mut tmp_file) = match create_staging_file(dir, &file_name) {
+        Ok(staged) => staged,
+        Err(e) => {
+            return AgentResponse::error(
+                format!("failed to open staging file: {}", e),
+                error_codes::FILE_IO_FAILED,
+            )
+        }
+    };
 
-    if let Err(e) = std::fs::write(&tmp_path, data) {
+    let written = std::io::Write::write_all(&mut tmp_file, data);
+    drop(tmp_file);
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp_path);
         return AgentResponse::error(
             format!("failed to write {}: {}", tmp_path.display(), e),
@@ -3932,8 +3963,9 @@ struct WriteSession {
     /// VM namespace (`None` when a running container was already selected at
     /// `FileWriteBegin`).
     target: Option<std::path::PathBuf>,
-    /// Staging file we append to; renamed to `target` or piped into the
-    /// container on done.
+    /// Staging file we append to; renamed to `target` on done. Empty when the
+    /// upload is staged on the scratch disk to be piped into the container:
+    /// that file has no name, so nothing is left if the machine dies.
     tmp_path: std::path::PathBuf,
     /// Handle we keep open for the lifetime of the session.
     tmp_file: std::fs::File,
@@ -3967,28 +3999,19 @@ impl WriteSession {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let tmp_name = format!("{}{}", file_name, staging_suffix());
-        let tmp_path = match &target {
+        let (tmp_path, tmp_file) = match &target {
             Some(target) => {
-                if let Some(parent) = target.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
+                let parent = target.parent().unwrap_or(std::path::Path::new(""));
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
                 }
-                target
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| p.join(&tmp_name))
-                    .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name))
+                create_staging_file(parent, &file_name)?
             }
-            None => storage::archive_scratch_dir().join(&tmp_name),
+            None => (
+                std::path::PathBuf::new(),
+                tempfile::tempfile_in(storage::archive_scratch_dir())?,
+            ),
         };
-
-        let tmp_file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
         Ok(Self {
             guest_path,
             target,
@@ -4023,6 +4046,21 @@ impl WriteSession {
             ));
         }
         self.bytes_written = new_total;
+        Ok(())
+    }
+
+    /// Copy an unnamed scratch upload into a named staging file in `target`'s
+    /// directory.
+    fn restage_beside(&mut self, target: &std::path::Path) -> std::io::Result<()> {
+        let file_name = target.file_name().unwrap_or_default().to_string_lossy();
+        let dir = target.parent().unwrap_or(std::path::Path::new(""));
+        std::io::Seek::rewind(&mut self.tmp_file)?;
+        let (path, mut file) = create_staging_file(dir, &file_name)?;
+        // Named from here on, so Drop removes it if the copy fails.
+        self.tmp_path = path;
+        std::io::copy(&mut self.tmp_file, &mut file)?;
+        file.sync_all()?;
+        self.tmp_file = file;
         Ok(())
     }
 
@@ -4070,19 +4108,16 @@ impl WriteSession {
         // container's mount namespace. The staged bytes are piped, never
         // re-buffered.
         if let nsfile::GuestNs::Container(ns) = self.root.namespace() {
-            let mut staged = match std::fs::File::open(&self.tmp_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    return AgentResponse::error(
-                        format!("failed to reopen staging file: {}", e),
-                        error_codes::FILE_IO_FAILED,
-                    );
-                }
-            };
+            if let Err(e) = std::io::Seek::rewind(&mut self.tmp_file) {
+                return AgentResponse::error(
+                    format!("failed to rewind staging file: {}", e),
+                    error_codes::FILE_IO_FAILED,
+                );
+            }
             // Session Drop still cleans the staging file.
             return match ns.write_reader(
                 &self.guest_path,
-                &mut staged,
+                &mut self.tmp_file,
                 self.mode,
                 self.uid,
                 self.gid,
@@ -4115,6 +4150,16 @@ impl WriteSession {
         };
         if let Err(resp) = ensure_parent_dir(&target) {
             return resp;
+        }
+        // The container this was staged for has stopped: give the upload a
+        // named copy beside the target to rename.
+        if self.tmp_path.as_os_str().is_empty() {
+            if let Err(e) = self.restage_beside(&target) {
+                return AgentResponse::error(
+                    format!("failed to stage {}: {}", target.display(), e),
+                    error_codes::FILE_IO_FAILED,
+                );
+            }
         }
         // Disarm Drop before rename; if the rename fails we'll
         // re-arm below by restoring the path.
@@ -4784,6 +4829,15 @@ fn handle_interactive_run(
             }
         };
 
+    let place = kept_terminal::Place {
+        image: true,
+        user: launch.user.clone(),
+    };
+    if tty && kept_terminal::pick_up(stream, &launch.command, &place)? {
+        maybe_cleanup(&prepared.workload_id);
+        return Ok(());
+    }
+
     // A command that is not there fails the request, with the text a
     // container engine reports, rather than starting and exiting at once.
     if let Some(program) = launch.command.first() {
@@ -4834,7 +4888,7 @@ fn handle_interactive_run(
         }
     };
 
-    let exit_code = match run_streamed_exec(stream, spawned, timeout_ms) {
+    let exit_code = match run_streamed_exec(stream, spawned, timeout_ms, Some(place)) {
         Ok(code) => code,
         Err(error) => {
             maybe_cleanup(&prepared.workload_id);
@@ -5622,11 +5676,22 @@ fn run_streamed_exec(
     stream: &mut WireStream<impl ReadWrite>,
     spawned: InteractiveExec,
     timeout_ms: Option<u64>,
+    place: Option<kept_terminal::Place>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let (mut child, pty, _process_file) = spawned;
     let result = send_response(stream, &AgentResponse::Started).and_then(|()| match pty {
         #[cfg(target_os = "linux")]
-        Some(master) => run_interactive_loop_pty(stream, &mut child, master, timeout_ms),
+        Some(master) => {
+            let terminal = place.map(kept_terminal::Terminal::open).transpose()?;
+            run_interactive_loop_pty_controlled(
+                stream,
+                &mut child,
+                master,
+                timeout_ms,
+                None,
+                terminal.as_ref(),
+            )
+        }
         _ => run_interactive_loop(stream, &mut child, timeout_ms),
     });
     if result.is_err() && matches!(child.try_wait(), Ok(None)) {
@@ -7007,6 +7072,19 @@ const INTERACTIVE_READ_HANGUP: libc::c_short = libc::POLLRDHUP;
 #[cfg(not(target_os = "linux"))]
 const INTERACTIVE_READ_HANGUP: libc::c_short = 0;
 
+/// Whether what `poll` reported for an interactive command's client means it is
+/// gone. `backlogged` is whether input already read waits for the command.
+///
+/// A plain hang-up can still have input queued before it, so it only counts
+/// once that input is not being read. An error always counts: after a machine
+/// resumes or is restored, the kernel marks connections to the old host with an
+/// error and no hang-up, and a loop that ignored it would spin on `poll` for
+/// ever.
+fn client_gone(revents: libc::c_short, backlogged: bool) -> bool {
+    revents & (INTERACTIVE_READ_HANGUP | libc::POLLERR | libc::POLLNVAL) != 0
+        || (backlogged && revents & libc::POLLHUP != 0)
+}
+
 fn run_interactive_loop(
     stream: &mut WireStream<impl ReadWrite>,
     child: &mut Child,
@@ -7176,10 +7254,7 @@ fn run_interactive_loop_io(
         // stdin frame waits for the child pipe. Without this check a client
         // disconnect can leave a child that never reads stdin running until
         // its timeout (or forever if there is no timeout).
-        if poll_fds[2].revents & INTERACTIVE_READ_HANGUP != 0
-            || (!pending_stdin.is_empty()
-                && poll_fds[2].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
-        {
+        if client_gone(poll_fds[2].revents, !pending_stdin.is_empty()) {
             debug!("host disconnected during interactive execution");
             return Ok(kill_child_on_disconnect(child, control));
         }
@@ -7343,9 +7418,11 @@ fn run_interactive_loop_pty(
     pty_master: pty::PtyMaster,
     timeout_ms: Option<u64>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    run_interactive_loop_pty_controlled(stream, child, pty_master, timeout_ms, None)
+    run_interactive_loop_pty_controlled(stream, child, pty_master, timeout_ms, None, None)
 }
 
+/// A client that goes away takes its program with it, unless `terminal` was
+/// kept before a move: then this owns the program until it exits.
 #[cfg(unix)]
 fn run_interactive_loop_pty_controlled(
     stream: &mut WireStream<impl ReadWrite>,
@@ -7353,20 +7430,57 @@ fn run_interactive_loop_pty_controlled(
     pty_master: pty::PtyMaster,
     timeout_ms: Option<u64>,
     control: Option<&interactive_control::Registration>,
+    terminal: Option<&std::sync::Arc<kept_terminal::Terminal>>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    use std::time::{Duration, Instant};
-
-    let start = Instant::now();
-    let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-
-    let mut pending_stdin = Vec::new();
-    let mut stdin_offset = 0;
-    let mut input_frame = InteractiveFrame::default();
-
     // Set the master fd to non-blocking so we can poll it.
     if !set_nonblocking(pty_master.as_raw_fd()) {
         warn!("failed to set PTY master to non-blocking mode");
     }
+    let timeout = timeout_ms.map(|ms| {
+        let at = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        (at, ms)
+    });
+    Ok(
+        match serve_pty(stream, child, &pty_master, timeout, control, terminal)? {
+            PtyEnd::Exited(code) => code,
+            PtyEnd::Disconnected => match terminal {
+                Some(terminal) if terminal.is_kept() => {
+                    info!("connection to a kept terminal closed; its program stays");
+                    terminal.hold(child, &pty_master, timeout)
+                }
+                _ => kill_child_on_disconnect(child, control),
+            },
+        },
+    )
+}
+
+/// Why [`serve_pty`] stopped serving a terminal.
+#[cfg(unix)]
+enum PtyEnd {
+    /// The program exited, with this code.
+    Exited(i32),
+    /// The client went away and the program is still running.
+    Disconnected,
+}
+
+/// Relay one client and a terminal's program until either goes away.
+/// `timeout` is when the program is killed and the milliseconds it was given.
+#[cfg(unix)]
+fn serve_pty(
+    stream: &mut WireStream<impl ReadWrite>,
+    child: &mut Child,
+    pty_master: &pty::PtyMaster,
+    timeout: Option<(std::time::Instant, u64)>,
+    control: Option<&interactive_control::Registration>,
+    terminal: Option<&std::sync::Arc<kept_terminal::Terminal>>,
+) -> Result<PtyEnd, Box<dyn std::error::Error>> {
+    use std::time::Instant;
+
+    let deadline = timeout.map(|(at, _)| at);
+
+    let mut pending_stdin = Vec::new();
+    let mut stdin_offset = 0;
+    let mut input_frame = InteractiveFrame::default();
 
     let mut buf = [0u8; IO_BUFFER_SIZE];
     // Wakes the poll below the moment the child exits, instead of on the
@@ -7381,6 +7495,9 @@ fn run_interactive_loop_pty_controlled(
                 match pty_master.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if let Some(terminal) = terminal {
+                            terminal.record(&buf[..n]);
+                        }
                         send_response(
                             stream,
                             &AgentResponse::Stdout {
@@ -7398,11 +7515,11 @@ fn run_interactive_loop_pty_controlled(
                     Err(_) => break,
                 }
             }
-            return Ok(process::exit_code_from_status(&status));
+            return Ok(PtyEnd::Exited(process::exit_code_from_status(&status)));
         }
 
         // Check timeout.
-        if let (Some(deadline), Some(timeout_ms)) = (deadline, timeout_ms) {
+        if let Some((deadline, timeout_ms)) = timeout {
             if Instant::now() >= deadline {
                 warn!("interactive PTY command timed out, killing process");
                 terminate_interactive_child(child, control);
@@ -7412,7 +7529,7 @@ fn run_interactive_loop_pty_controlled(
                         data: format!("\ncommand timed out after {}ms", timeout_ms).into_bytes(),
                     },
                 )?;
-                return Ok(124);
+                return Ok(PtyEnd::Exited(124));
             }
         }
 
@@ -7465,12 +7582,9 @@ fn run_interactive_loop_pty_controlled(
         // POLLHUP/POLLERR are reported even when POLLIN is disabled while a
         // stdin frame waits for the PTY buffer. Without this check a client
         // disconnect can leave a child running until its timeout.
-        if poll_fds[1].revents & INTERACTIVE_READ_HANGUP != 0
-            || (!pending_stdin.is_empty()
-                && poll_fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
-        {
+        if client_gone(poll_fds[1].revents, !pending_stdin.is_empty()) {
             debug!("host disconnected during interactive execution");
-            return Ok(kill_child_on_disconnect(child, control));
+            return Ok(PtyEnd::Disconnected);
         }
 
         // Read available data from PTY master. If send_response fails
@@ -7481,6 +7595,9 @@ fn run_interactive_loop_pty_controlled(
                 match pty_master.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if let Some(terminal) = terminal {
+                            terminal.record(&buf[..n]);
+                        }
                         if send_response(
                             stream,
                             &AgentResponse::Stdout {
@@ -7490,7 +7607,7 @@ fn run_interactive_loop_pty_controlled(
                         .is_err()
                         {
                             debug!("host disconnected while sending PTY stdout");
-                            return Ok(kill_child_on_disconnect(child, control));
+                            return Ok(PtyEnd::Disconnected);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -7512,7 +7629,7 @@ fn run_interactive_loop_pty_controlled(
         // If the slave closed, the process is exiting — reap it now.
         if slave_closed {
             let status = child.wait()?;
-            return Ok(process::exit_code_from_status(&status));
+            return Ok(PtyEnd::Exited(process::exit_code_from_status(&status)));
         }
 
         // Read only bytes currently available; a partial frame must leave the
@@ -7528,7 +7645,7 @@ fn run_interactive_loop_pty_controlled(
                 }
                 Err(error) => {
                     debug!(%error, "host disconnected during PTY interactive exec");
-                    return Ok(kill_child_on_disconnect(child, control));
+                    return Ok(PtyEnd::Disconnected);
                 }
             };
 
@@ -9552,6 +9669,16 @@ fn handle_interactive_vm_exec(
         return Ok(());
     }
 
+    // A controlled command belongs to the caller that names it, so it is never
+    // kept past its connection.
+    let place = kept_terminal::Place {
+        image: false,
+        user: None,
+    };
+    if tty && control.is_none() && kept_terminal::pick_up(stream, &command, &place)? {
+        return Ok(());
+    }
+
     let spawned = if control.is_some() {
         spawn_direct_interactive_command_controlled(
             &command,
@@ -9596,7 +9723,20 @@ fn handle_interactive_vm_exec(
         send_response(stream, &AgentResponse::Started)?;
         match pty_master {
             #[cfg(unix)]
-            Some(pty) => run_interactive_loop_pty(stream, &mut child, pty, timeout_ms),
+            Some(pty) => {
+                let terminal = match control {
+                    Some(_) => None,
+                    None => Some(kept_terminal::Terminal::open(place)?),
+                };
+                run_interactive_loop_pty_controlled(
+                    stream,
+                    &mut child,
+                    pty,
+                    timeout_ms,
+                    None,
+                    terminal.as_ref(),
+                )
+            }
             _ => run_interactive_loop(stream, &mut child, timeout_ms),
         }
     })();
@@ -9850,6 +9990,7 @@ mod exec_process_file_tests {
                 &mut WireStream::new(&mut agent),
                 (child, None, Some(file)),
                 Some(2000),
+                None,
             )
             .unwrap();
             assert_eq!(result, 0);
@@ -9872,6 +10013,7 @@ mod exec_process_file_tests {
         let result = run_streamed_exec(
             &mut WireStream::new(&mut agent),
             (child, None, Some(file)),
+            None,
             None,
         );
         assert!(result.is_err());
@@ -11108,6 +11250,19 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_connection_ends_an_interactive_command() {
+        for backlogged in [false, true] {
+            assert!(client_gone(libc::POLLERR, backlogged));
+            assert!(client_gone(libc::POLLNVAL, backlogged));
+            assert!(!client_gone(libc::POLLIN, backlogged));
+            assert!(!client_gone(0, backlogged));
+        }
+        // Input may be queued ahead of the hang-up.
+        assert!(!client_gone(libc::POLLIN | libc::POLLHUP, false));
+        assert!(client_gone(libc::POLLHUP, true));
+    }
+
+    #[test]
     #[cfg(unix)]
     fn streamed_pty_cat_drains_stdout_while_writing_large_stdin() {
         use std::io::{Read, Write};
@@ -11674,6 +11829,47 @@ mod tests {
             .unwrap_or_default()
     }
 
+    // The names repeat after a restart, so an upload cut off by one leaves a
+    // file under a name a later upload would pick.
+    #[test]
+    fn a_leftover_staging_file_neither_fails_an_upload_nor_is_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp_target(&tmp, "frames.bin");
+        let path = target.to_str().unwrap().to_string();
+        // Other tests advance the shared counter meanwhile, so take a run of
+        // names well past where it stands.
+        let (probe, _) = create_staging_file(tmp.path(), "probe").unwrap();
+        let next: u64 = probe
+            .extension()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        std::fs::remove_file(&probe).unwrap();
+        let leftovers: Vec<_> = (next + 1..next + 500)
+            .map(|n| {
+                tmp.path().join(format!(
+                    "frames.bin.smolvm-upload.{}.{n}",
+                    std::process::id()
+                ))
+            })
+            .collect();
+        for leftover in &leftovers {
+            std::fs::write(leftover, b"old").unwrap();
+        }
+
+        let (session, resp) =
+            handle_file_write_begin(path.clone(), None, None, None, 3, Some(&WorkloadTarget::Vm));
+        assert!(matches!(resp, AgentResponse::Ok { .. }), "{resp:?}");
+        let (_, resp) = handle_file_write_chunk(session, b"new", true);
+        assert!(matches!(resp, AgentResponse::Ok { .. }), "{resp:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        for leftover in &leftovers {
+            assert_eq!(std::fs::read(leftover).unwrap(), b"old");
+        }
+    }
+
     /// Decode a length-prefixed (4-byte BE) JSON response from a
     /// byte slice. Returns the response and how many bytes it
     /// consumed. Used by the `send_data_chunks` tests to walk the
@@ -12146,7 +12342,7 @@ mod tests {
         // When a workload container is running, WriteSession::open is called
         // with `target: None` so incoming chunks stage on scratch rather than
         // creating directories or resolving symlinks in the agent's namespace.
-        let session = WriteSession::open(
+        let mut session = WriteSession::open(
             "/mnt/ram/large.bin".into(),
             None,
             Some(0o644),
@@ -12162,13 +12358,22 @@ mod tests {
             !merged.join("mnt").exists(),
             "container-targeted staging must not create parent dirs in the VM overlay"
         );
-        let tmp_path = session.tmp_path.clone();
-        assert!(tmp_path.exists());
-        drop(session);
         assert!(
-            !tmp_path.exists(),
-            "Drop must clean up scratch staging file"
+            session.tmp_path.as_os_str().is_empty(),
+            "a scratch upload must have no name to leave behind"
         );
+
+        // With no container left to pipe into, the upload still lands whole.
+        session.write_chunk(b"0123456789abcdef").unwrap();
+        let resp = session.finalize();
+        assert!(matches!(resp, AgentResponse::Ok { .. }), "{resp:?}");
+        drop(session);
+        let dir = merged.join("mnt/ram");
+        assert_eq!(
+            std::fs::read(dir.join("large.bin")).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(staging_files_in(&dir).is_empty());
     }
 
     #[test]
