@@ -1321,6 +1321,15 @@ mod tests {
         // An interceptor that takes every flow and never gives a verdict, as
         // one does while the destination the guest picked stays silent.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // The setup threads all connect at once, and more than the default
+        // queue of 128 has room for: the rest would be dropped and sent again
+        // seconds later, past this test's patience on a busy machine.
+        #[cfg(unix)]
+        // SAFETY: listen on a socket this test owns, which only resizes its queue.
+        unsafe {
+            use std::os::fd::AsRawFd;
+            libc::listen(listener.as_raw_fd(), 2 * MAX_SETUP_THREADS as i32);
+        }
         let endpoint = crate::InterceptEndpoint {
             addr: listener.local_addr().unwrap(),
             token: [0x5a; smolvm_protocol::intercept::TOKEN_LEN],
