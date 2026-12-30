@@ -528,4 +528,18 @@ mod tests {
         let cutoff = parse_time_filter("5m").unwrap();
         assert!((start..=SystemTime::now() - five_minutes).contains(&cutoff));
     }
+
+    #[test]
+    fn time_filter_out_of_range_numbers_do_not_panic() {
+        for v in [
+            "inf",
+            "infinity",
+            "nan",
+            "1e30",
+            "1e19",
+            "10000000000000000000",
+        ] {
+            assert_eq!(parse_time_filter(v), None, "{v}");
+        }
+    }
 }
