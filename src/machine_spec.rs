@@ -1849,6 +1849,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             policy
                 .validate(resolved.allowed_hosts.as_deref())
                 .map_err(|error| Error::config("credentials", error.to_string()))?;
+            crate::credentials::refuse_command_sources(policy, &resolved.secret_refs)?;
             // Values read from this host's environment need a variable to
             // read each one from.
             if caller == Caller::Cli && !resolved.credentials_supplied_by_api() {

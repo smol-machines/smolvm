@@ -116,6 +116,11 @@ GCP_CREDS    = { from_file = "/abs/creds.json" }  # absolute host file (at launc
 API_TOKEN    = { from_keychain = "acme-api/ci" }  # macOS Keychain or Linux Secret Service item, SERVICE[/ACCOUNT] (at launch)
 ```
 
+A Smolfile cannot name a command to run on the host, because it often comes with
+someone else's repository. To take a secret from a command, such as a password
+manager's CLI, pass `--secret-command GUEST_VAR=COMMAND` to `machine run`,
+`create`, `exec` or `branch`.
+
 Credential bindings are `[[network.credentials]]` tables, described in
 [credential substitution](credential-substitution.md). The other accepted keys
 are `net_backend`, `rosetta`, `cuda`, `auto_graph`, `docker_socket`,

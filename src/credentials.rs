@@ -648,6 +648,31 @@ pub fn import_cas(document: &str, ca_dir: &Path, generated_for: &CredentialPolic
     Ok(())
 }
 
+/// Refuse a binding whose value would come from a host command. The process
+/// serving a machine's requests reads the value, and its syscall filter does
+/// not let it start programs.
+pub fn refuse_command_sources(
+    policy: &CredentialPolicy,
+    secret_refs: &BTreeMap<String, SecretRef>,
+) -> Result<()> {
+    let bound = policy.credentials.iter().find(|binding| {
+        secret_refs
+            .get(&binding.environment_variable)
+            .is_some_and(|source| source.from_command.is_some())
+    });
+    match bound {
+        None => Ok(()),
+        Some(binding) => Err(Error::config(
+            "credentials",
+            format!(
+                "credential '{}' cannot take its value from a secret command; put the command's \
+                 output in the {} environment variable or a --secret-file instead",
+                binding.name, binding.environment_variable
+            ),
+        )),
+    }
+}
+
 /// A machine's credential bindings after a change ([`plan_binding_change`]).
 pub struct BindingChange {
     /// The bindings after the change.
@@ -679,6 +704,7 @@ pub fn plan_binding_change(
     // its own was created before bindings implied networking: its bindings
     // already give it egress, so changing them opens nothing new.
     refuse_bindings_without_network(machine, record, &policy)?;
+    refuse_command_sources(&policy, &record.secret_refs)?;
     let minted = smolvm_credentials::generate_placeholders(&policy);
     let placeholders: BTreeMap<String, String> = policy
         .credentials
@@ -1523,6 +1549,17 @@ impl CredentialLaunch {
     /// Create the lineage's CA on first use. Called by the launcher before the
     /// guest CA directory is mounted.
     pub fn ensure_ca(&self) -> Result<()> {
+        // A branch can give a variable its source bound a command of its own.
+        if let Some(name) = self
+            .sources
+            .iter()
+            .find_map(|(name, source)| source.from_command.is_some().then_some(name))
+        {
+            return Err(Error::config(
+                "credentials",
+                format!("credential '{name}' cannot take its value from a secret command"),
+            ));
+        }
         if ca_exists(&self.ca_dir) {
             // a binding changed while the machine was stopped may name a host no CA permits yet
             return ensure_cas_for(&self.ca_dir, &self.ca_owner, &self.policy, &self.policy)
@@ -1912,6 +1949,11 @@ impl CredentialResolver for SecretRefResolver {
             .get(&request.binding)
             .cloned()
             .ok_or(ResolveError::Unknown)?;
+        if source.from_command.is_some() {
+            return Err(ResolveError::Unavailable(
+                "a binding cannot use a secret command".into(),
+            ));
+        }
         crate::secrets::resolve_secret_ref_classified(
             &request.binding,
             &source,
@@ -3070,6 +3112,40 @@ mod tests {
             l.sources["b"].from_env.as_deref(),
             Some("SMOLVM_CREDENTIAL_1")
         );
+    }
+
+    #[test]
+    fn a_binding_cannot_take_its_value_from_a_command() {
+        let policy = CredentialPolicy {
+            credentials: vec![parse_credential_flag("gh=GH_TOKEN@api.github.com").unwrap()],
+        };
+        let command = crate::secrets::command_ref("gh auth token");
+        let mut refs = BTreeMap::from([("OTHER".to_string(), command.clone())]);
+        assert!(refuse_command_sources(&policy, &refs).is_ok());
+        refs.insert("GH_TOKEN".to_string(), command.clone());
+        let error = refuse_command_sources(&policy, &refs).unwrap_err();
+        assert!(error.to_string().contains("credential 'gh'"), "{error}");
+        // A branch gets its command after create checked the machine.
+        let placeholders = smolvm_credentials::generate_placeholders(&policy);
+        let launch =
+            CredentialLaunch::from_parts("m", &policy, &placeholders, &refs, None).unwrap();
+        assert!(launch.ensure_ca().is_err());
+        let resolver = SecretRefResolver {
+            sources: Arc::new(std::sync::RwLock::new(launch.sources)),
+            live: LiveValues::default(),
+        };
+        let request = CredentialRequest {
+            machine: "m".into(),
+            binding: "gh".into(),
+            host: "api.github.com".into(),
+            port: 443,
+            method: "GET".into(),
+            path: "/".into(),
+        };
+        assert!(matches!(
+            resolver.resolve(&request),
+            Err(ResolveError::Unavailable(_))
+        ));
     }
 
     #[test]

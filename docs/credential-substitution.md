@@ -150,6 +150,8 @@ a running machine the values in the current shell without a restart.
 1. A `[secrets]` reference (or `--secret-env` / `--secret-file`) under the
    **same variable name** as the binding's `environment_variable`. That
    reference feeds the substitution instead of being injected as plaintext.
+   A `--secret-command` cannot feed a binding: the process that reads the value
+   is not allowed to start programs.
 2. Otherwise, the host environment variable of that name, as `machine start`
    saw it. This is the `dotenvx run -- smolvm machine start …` path: decrypted
    values live only in the host process.

@@ -157,6 +157,8 @@
 //! | `from_file` | string | Absolute host file path to read at exec time |
 //! | `from_keychain` | string | Host keychain item (`SERVICE` or `SERVICE/ACCOUNT`) to read at exec time |
 //!
+//! A host command is not accepted here; use `--secret-command` on the command line.
+//!
 //! # Command Model
 //!
 //! Follows Docker/OCI semantics:
@@ -274,7 +276,7 @@ pub struct Smolfile {
     /// entry maps an env var name to a reference (a host store entry, host
     /// env var, or file) — never an inline value. The plaintext is resolved
     /// on the host at exec time and never written to the VM record or DB.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "secrets_without_commands")]
     pub secrets: std::collections::BTreeMap<String, smolvm_protocol::SecretRef>,
     /// Working directory inside the VM.
     pub workdir: Option<String>,
@@ -536,6 +538,23 @@ pub fn parse(content: &str) -> Result<Smolfile, toml::de::Error> {
     toml::from_str(content)
 }
 
+/// Read `[secrets]`, refusing `from_command`: a Smolfile often comes with
+/// someone else's repository, and using it must not run their code on the host.
+fn secrets_without_commands<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, smolvm_protocol::SecretRef>, D::Error> {
+    let secrets = std::collections::BTreeMap::<String, smolvm_protocol::SecretRef>::deserialize(
+        deserializer,
+    )?;
+    if let Some((name, _)) = secrets.iter().find(|(_, r)| r.from_command.is_some()) {
+        return Err(serde::de::Error::custom(format!(
+            "secret '{name}': a Smolfile cannot run a command on this computer; \
+             pass --secret-command {name}=COMMAND instead"
+        )));
+    }
+    Ok(secrets)
+}
+
 /// Load and parse a Smolfile from a file path.
 pub fn load(path: &Path) -> Result<Smolfile, SmolfileError> {
     let content = std::fs::read_to_string(path).map_err(|e| SmolfileError::Read {
@@ -592,6 +611,14 @@ mod tests {
 
         let sf = parse("image = \"alpine\"\n").unwrap();
         assert!(sf.user.is_none());
+    }
+
+    #[test]
+    fn a_smolfile_cannot_name_a_secret_command() {
+        let error = parse("[secrets]\nTOKEN = { from_command = \"gh auth token\" }\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--secret-command TOKEN="), "{error}");
     }
 
     #[test]
