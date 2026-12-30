@@ -17,20 +17,6 @@ fn member(db: &SmolvmDb) -> Member {
 }
 
 #[test]
-fn live_launch_controller_is_detected_for_named_machine() {
-    let (_root, db, storage, record) = fixture();
-    let launch = db
-        .reserve_vm_launch(Some(record), &storage, &[], &[])
-        .unwrap();
-
-    assert!(db.has_live_launch_controller("web").unwrap());
-    assert!(!db.has_live_launch_controller("other").unwrap());
-
-    drop(launch);
-    assert!(!db.has_live_launch_controller("web").unwrap());
-}
-
-#[test]
 fn preparation_is_exclusive_without_creating_a_machine_or_authorizing_boot() {
     if !crate::test_support::in_own_process!() {
         return;
@@ -721,112 +707,23 @@ fn a_link_planted_at_an_owned_path_is_no_resource_and_fails_no_other_machine() {
     assert_eq!(fs::read(&other_disk).unwrap(), b"another disk");
 }
 
+/// Only a CLI start marks the VM process it is setting up, and a later boot by anything else drops the mark.
 #[test]
-fn boot_admission_records_the_vm_process_as_cli_init_owner() {
+fn boot_admission_marks_the_vm_a_cli_start_is_setting_up() {
     if !crate::test_support::in_own_process!() {
         return;
     }
-    let (_root, db, storage, mut record) = fixture();
-    record.init = vec!["touch /root/setup-done".to_string()];
-    let launch = db
-        .reserve_vm_launch(Some(record), &storage, &[], &[])
-        .unwrap();
-    db.admit_vm_boot_with_cli_init(&launch.ticket.token, true)
-        .unwrap();
-    let stored = db.get_vm("web").unwrap().unwrap();
-    assert_eq!(stored.cli_init_owner, stored.pid.zip(stored.pid_start_time));
-    assert!(stored.cli_init_owner.is_some());
-}
-
-#[test]
-fn cli_init_marker_is_not_persisted_in_the_shared_admission_row() {
-    let (_root, db, storage, record) = fixture();
-    let launch = db
-        .reserve_vm_launch(Some(record), &storage, &[], &[])
-        .unwrap();
-    db.admit_vm_boot_with_cli_init(&launch.ticket.token, true)
-        .unwrap();
-
-    let data = db
-        .with_read_conn(|conn| {
-            conn.query_row(
-                "SELECT data FROM vm_launch_admission WHERE token = ?1",
-                [&launch.ticket.token],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .db_err("read boot admission row")
-        })
-        .unwrap();
-    let json = String::from_utf8(data.clone()).unwrap();
-    assert!(!json.contains("cli_init"));
-    assert!(!decode(&data).unwrap().cli_init);
-
-    // Rows written by the intermediate branch build remain readable by the
-    // fixed build, even though the marker is no longer written.
-    let mut legacy: serde_json::Value = serde_json::from_slice(&data).unwrap();
-    legacy["cli_init"] = serde_json::Value::Bool(true);
-    let legacy = serde_json::to_vec(&legacy).unwrap();
-    assert!(decode(&legacy).unwrap().cli_init);
-}
-
-#[test]
-fn opening_database_migrates_legacy_cli_init_from_existing_admission_rows() {
-    let root = tempfile::tempdir().unwrap();
-    let db_path = root.path().join("state.db");
-    let db = SmolvmDb::open_at(&db_path).unwrap();
-    let legacy_row = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
-        "cli_init": true,
-    }))
-    .unwrap();
-    db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO vm_launch_admission(token, data) VALUES (?1, ?2)",
-            params!["legacy-cli-init", legacy_row],
-        )
-        .unwrap();
-        Ok(())
-    })
-    .unwrap();
-    drop(db);
-
-    let reopened = SmolvmDb::open_at(&db_path).unwrap();
-    let data = reopened
-        .with_read_conn(|conn| {
-            conn.query_row(
-                "SELECT data FROM vm_launch_admission WHERE token = ?1",
-                ["legacy-cli-init"],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .db_err("read migrated launch admission row")
-        })
-        .unwrap();
-    let row: serde_json::Value = serde_json::from_slice(&data).unwrap();
-    assert!(row.as_object().unwrap().get("cli_init").is_none());
-    assert_eq!(row["version"], 1);
-}
-
-#[test]
-fn boot_admission_with_completed_or_absent_init_does_not_claim_cli_init_owner() {
-    if !crate::test_support::in_own_process!() {
-        return;
+    for cli_init in [true, false] {
+        let (_root, db, storage, mut record) = fixture();
+        record.cli_init_owner = Some((1, 1));
+        let launch = db
+            .reserve_vm_launch(Some(record), &storage, &[], &[])
+            .unwrap();
+        db.admit_vm_boot_with_cli_init(&launch.ticket.token, cli_init)
+            .unwrap();
+        let stored = db.get_vm("web").unwrap().unwrap();
+        assert!(stored.pid.is_some());
+        let expected = stored.pid.zip(stored.pid_start_time).filter(|_| cli_init);
+        assert_eq!(stored.cli_init_owner, expected);
     }
-    let (_root, db, storage, mut record) = fixture();
-    record.init = vec!["touch /root/setup-done".to_string()];
-    record.init_completed = true;
-    let launch = db
-        .reserve_vm_launch(Some(record), &storage, &[], &[])
-        .unwrap();
-    db.admit_vm_boot_with_cli_init(&launch.ticket.token, true)
-        .unwrap();
-    assert_eq!(db.get_vm("web").unwrap().unwrap().cli_init_owner, None);
-    drop(launch);
-
-    let (_root, db, storage, mut record) = fixture();
-    record.init = vec!["touch /root/setup-done".to_string()];
-    let launch = db
-        .reserve_vm_launch(Some(record), &storage, &[], &[])
-        .unwrap();
-    db.admit_vm_boot(&launch.ticket.token).unwrap();
-    assert_eq!(db.get_vm("web").unwrap().unwrap().cli_init_owner, None);
 }

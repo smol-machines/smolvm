@@ -97,12 +97,6 @@ struct Launch {
     storage: PathBuf,
     roots: Vec<PathBuf>,
     child: Option<ProcessIdentity>,
-    /// Development-only read compatibility for tickets written by the branch
-    /// that first carried this marker. It is intentionally never serialized:
-    /// released smolvm versions deny unknown fields in this admission row.
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    cli_init: bool,
     #[serde(default, skip_serializing_if = "Purpose::is_boot")]
     purpose: Purpose,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -366,52 +360,6 @@ fn decode(data: &[u8]) -> Result<Launch> {
     Ok(launch)
 }
 
-/// Remove the development-only `cli_init` marker from rows written by the
-/// intermediate branch build. Released smolvm versions reject unknown fields in
-/// this strict admission row, so a database opened by the fixed build is made
-/// readable by those releases before any machine operation can decode it.
-pub(super) fn migrate_legacy_cli_init_field(conn: &mut rusqlite::Connection) -> Result<()> {
-    let mut statement = conn
-        .prepare("SELECT token, data FROM vm_launch_admission")
-        .db_err("read launch admission rows for compatibility migration")?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .db_err("query launch admission rows for compatibility migration")?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .db_err("read launch admission rows for compatibility migration")?;
-    drop(statement);
-    if rows.is_empty() {
-        return Ok(());
-    }
-
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .db_err("begin launch admission compatibility migration")?;
-    for (token, data) in rows {
-        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&data) else {
-            // Leave malformed rows to the normal fail-closed decode path.
-            continue;
-        };
-        let Some(object) = value.as_object_mut() else {
-            continue;
-        };
-        if object.remove("cli_init").is_none() {
-            continue;
-        }
-        let migrated = serde_json::to_vec(&value).db_err("encode migrated launch admission row")?;
-        tx.execute(
-            "UPDATE vm_launch_admission SET data = ?1 WHERE token = ?2",
-            params![migrated, token],
-        )
-        .db_err("migrate launch admission row")?;
-    }
-    tx.commit()
-        .db_err("commit launch admission compatibility migration")?;
-    Ok(())
-}
-
 fn rows(tx: &Transaction<'_>) -> Result<Vec<(String, Launch)>> {
     let mut statement = tx
         .prepare("SELECT token, data FROM vm_launch_admission")
@@ -472,21 +420,6 @@ impl SmolvmDb {
                 Ok(value) => restore.map(|()| value),
                 Err(error) => Err(error),
             }
-        })
-    }
-
-    /// Whether a live controller (CLI, `smolvm serve`, or embedded runtime)
-    /// still owns this machine's launch. The child VMM may outlive a killed
-    /// CLI start; that orphan is safe to clean up. A live owner is not.
-    pub(crate) fn has_live_launch_controller(&self, name: &str) -> Result<bool> {
-        self.with_read_conn(|conn| {
-            let tx = conn.transaction().db_err("read launch admission")?;
-            for (_, launch) in rows(&tx)? {
-                if launch.name() == Some(name) && launch.owner.may_be_alive() {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
         })
     }
 
@@ -609,7 +542,6 @@ impl SmolvmDb {
                 storage,
                 roots,
                 child: None,
-                cli_init: false,
                 purpose: Purpose::Boot,
                 exclusive_paths,
             };
@@ -690,7 +622,6 @@ impl SmolvmDb {
                 exclusive_paths: paths[1..].to_vec(),
                 roots: Vec::new(),
                 child: None,
-                cli_init: false,
                 purpose: Purpose::Prepare {
                     name: name.map(str::to_owned),
                 },
@@ -782,14 +713,9 @@ impl SmolvmDb {
                 if !matches!(record.state, RecordState::Paused | RecordState::Pausing) {
                     record.state = RecordState::Running;
                 }
-                // A CLI `machine start` about to run this machine's unfinished
-                // `--init` commands owns the VM process from the moment boot is
-                // admitted, before the VM finishes coming up. Recording it here
-                // means an interruption during boot leaves the same ownership a
-                // later start can recognize as an orphaned CLI init.
-                if cli_init && !record.init.is_empty() && !record.init_completed {
-                    record.cli_init_owner = Some((child.pid, child.start));
-                }
+                // Set with the boot, so a start interrupted while the VM comes
+                // up is recognized like one interrupted during setup.
+                record.cli_init_owner = cli_init.then_some((child.pid, child.start));
                 record.engine_build = Some(crate::ENGINE_BUILD.to_owned());
                 // An intentional stop suppresses supervision until another
                 // admitted start. Preserve the budget of automatic retries.

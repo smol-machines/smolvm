@@ -629,12 +629,10 @@ pub struct VmRecord {
     #[serde(default)]
     pub init_completed: bool,
 
-    /// Process identity (PID, start time) of the VM process whose unfinished
-    /// `--init` commands a CLI `machine start` is running. Only the CLI start
-    /// writes it, and it is cleared once init completes; API, `serve` and
-    /// embedded starts never set it. A later CLI start uses it to tell its
-    /// own orphaned VM (safe to stop and rerun init) from a machine another
-    /// controller started and may still be using.
+    /// PID and start time of the VM process a CLI `machine start` is setting up
+    /// (downloading its image, running its init commands), cleared once that
+    /// is done. API and embedded starts never set it, so a later CLI start can
+    /// tell a VM an interrupted start left behind from one that is in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_init_owner: Option<(i32, u64)>,
 

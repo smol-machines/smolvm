@@ -370,7 +370,6 @@ impl SmolvmDb {
                  ON fork_leases(pool_name, state);",
         )
         .db_err("create tables")?;
-        launch_admission::migrate_legacy_cli_init_field(&mut conn)?;
         incarnation::install(&mut conn)?;
         execution::install(&mut conn)?;
         recovery::install(&mut conn)?;
