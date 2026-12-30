@@ -11,7 +11,7 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use super::filters::Filters;
+use super::filters::{Filters, PruneFilters};
 use super::model::{API_VERSION, ENGINE_VERSION, MIN_API_VERSION};
 use super::util::{ApiError, ApiResult};
 use super::Engine;
@@ -235,6 +235,22 @@ fn q_i64(q: &HashMap<String, String>, key: &str) -> Option<i64> {
 
 fn filters(q: &HashMap<String, String>) -> ApiResult<Filters> {
     Filters::parse(q.get("filters").map(String::as_str)).map_err(ApiError::bad_request)
+}
+
+/// The filters of a prune that takes the `accepted` keys; any other, or a
+/// repeated `filters` query parameter, is refused.
+fn prune_filters(pairs: &[(String, String)], accepted: &[&str]) -> ApiResult<PruneFilters> {
+    let mut values = pairs
+        .iter()
+        .filter(|(k, _)| k == "filters")
+        .map(|(_, v)| v.as_str());
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(ApiError::bad_request(
+            "multiple 'filters' query parameters are not allowed",
+        ));
+    }
+    PruneFilters::parse(first, accepted).map_err(ApiError::bad_request)
 }
 
 fn container(engine: &Engine, id: &str) -> ApiResult<Arc<super::containers::Container>> {
@@ -803,14 +819,20 @@ async fn container_remove(
     Ok(no_content())
 }
 
-async fn container_prune(State(engine): S, Query(q): Q) -> ApiResult<Json<serde_json::Value>> {
-    let f = filters(&q)?;
+async fn container_prune(
+    State(engine): S,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let f = prune_filters(&pairs, &["label", "label!", "until"])?;
     let candidates: Vec<_> = engine
         .containers
         .read()
         .values()
         .filter(|c| !c.is_running() && c.record().state.status != "restarting")
-        .filter(|c| f.labels_match("label", &c.record().config.labels))
+        .filter(|c| {
+            let record = c.record();
+            f.admits(&record.created, &record.config.labels)
+        })
         .cloned()
         .collect();
     let mut deleted = Vec::new();
@@ -1480,9 +1502,12 @@ async fn image_dispatch(
     Err(ApiError::not_found("page not found"))
 }
 
-async fn image_prune(State(engine): S, Query(q): Q) -> ApiResult<Json<serde_json::Value>> {
-    let f = filters(&q)?;
-    let dangling_only = !f.get("dangling").iter().any(|v| v == "false" || v == "0");
+async fn image_prune(
+    State(engine): S,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let f = prune_filters(&pairs, &["dangling", "label", "label!", "until"])?;
+    let dangling_only = f.dangling();
     let used: std::collections::HashSet<String> = engine
         .containers
         .read()
@@ -1494,7 +1519,8 @@ async fn image_prune(State(engine): S, Query(q): Q) -> ApiResult<Json<serde_json
         if used.contains(&img.id) || (dangling_only && !img.repo_tags.is_empty()) {
             continue;
         }
-        if !f.labels_match("label", &img.labels()) {
+        let created = img.config["created"].as_str().unwrap_or("");
+        if !f.admits(created, &img.labels()) {
             continue;
         }
         if let Ok(out) = engine.images.remove(&engine.store, &img.id, true, |_| None) {
@@ -1586,9 +1612,12 @@ async fn volume_remove(
     Ok(no_content())
 }
 
-async fn volume_prune(State(engine): S, Query(q): Q) -> ApiResult<Json<serde_json::Value>> {
-    let f = filters(&q)?;
-    let all = f.get("all").iter().any(|v| v == "true" || v == "1");
+async fn volume_prune(
+    State(engine): S,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let f = prune_filters(&pairs, &["all", "label", "label!"])?;
+    let all = f.all();
     let mut deleted = Vec::new();
     for v in engine.volumes.all() {
         if super::containers::volume_in_use(&engine, &v.name) {
@@ -1597,7 +1626,10 @@ async fn volume_prune(State(engine): S, Query(q): Q) -> ApiResult<Json<serde_jso
         if !all && !v.anonymous {
             continue;
         }
-        if !f.labels_match("label", &v.labels) {
+        if !v.options.is_empty() {
+            continue;
+        }
+        if !f.admits(&v.created, &v.labels) {
             continue;
         }
         engine.volumes.remove(&engine.store, &v.name)?;
@@ -1914,6 +1946,17 @@ mod event_tests {
                 .collect();
             assert_eq!(ids, ["first", "second", "last"]);
         }
+        // The Docker CLI sends local midnight on 1970-01-01 in UTC+8 as negative seconds.
+        let response = request(
+            engine,
+            &[("since", "-28800.000000000".into()), ("until", "1".into())],
+        )
+        .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(event["Actor"]["ID"], "before");
     }
 }
 
@@ -1958,5 +2001,200 @@ mod auth_tests {
             login(&accepting).await.unwrap().0["Status"],
             "Login Succeeded"
         );
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use crate::engine::{images::ImageRecord, test_engine, util};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    const OLD: &str = "2020-01-01T00:00:00Z";
+
+    fn engine(root: &std::path::Path) -> Arc<Engine> {
+        let mut engine = test_engine(root);
+        // Act as a supervisor so container removal runs in this process.
+        Arc::get_mut(&mut engine).unwrap().owner = Some(util::new_id());
+        engine
+    }
+
+    async fn prune(
+        engine: &Arc<Engine>,
+        resource: &str,
+        filters: Value,
+        expected: StatusCode,
+    ) -> Value {
+        let url = reqwest::Url::parse_with_params(
+            &format!("http://localhost/v1.51/{resource}/prune"),
+            [("filters", filters.to_string())],
+        )
+        .unwrap();
+        let request = axum::http::Request::post(url.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let response = router(engine.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{resource}: {filters}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn stopped(engine: &Engine, name: &str, created: &str, labels: Value) -> String {
+        let id = util::new_id();
+        let record = serde_json::from_value(json!({
+            "id": id, "name": name, "created": created, "config": {"Labels": labels},
+            "image": "", "image_id": "", "pull_ref": "", "machine": "",
+            "host_config": {}, "host_config_raw": {}, "networks": {}, "path": "sh",
+            "args": [], "restart_count": 0, "ports": [], "mounts": [],
+            "state": {
+                "status": "exited", "pid": 0, "exit_code": 0, "error": "",
+                "started_at": created, "finished_at": created, "oom_killed": false
+            }
+        }))
+        .unwrap();
+        engine.store.save_container(&record).unwrap();
+        id
+    }
+
+    fn untagged(engine: &Engine, created: &str, labels: Value) -> String {
+        let id = format!("sha256:{}", util::new_id());
+        let record = ImageRecord {
+            id: id.clone(),
+            repo_tags: Vec::new(),
+            repo_digests: Vec::new(),
+            pull_ref: String::new(),
+            config: json!({"created": created, "config": {"Labels": labels}}),
+            size: 1,
+            pulled: util::now_rfc3339(),
+            last_tag_time: String::new(),
+        };
+        engine.images.insert(&engine.store, record).unwrap();
+        id
+    }
+
+    async fn volume(engine: &Arc<Engine>, name: &str, labels: Value) {
+        let body = json!({"Name": name, "Labels": labels});
+        volume_create(State(engine.clone()), Bytes::from(body.to_string()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn container_prune_keeps_recent_and_excluded_containers() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let old = stopped(&engine, "old", OLD, json!({"stage": "ci"}));
+        let recent = stopped(&engine, "new", &util::now_rfc3339(), json!({"stage": "ci"}));
+        let pinned = stopped(
+            &engine,
+            "pinned",
+            OLD,
+            json!({"stage": "ci", "keep": "true"}),
+        );
+        let other = stopped(&engine, "other", OLD, json!({"stage": "prod"}));
+
+        let filters = json!({
+            "until": {"24h": true},
+            "label": {"stage=ci": true},
+            "label!": {"keep=true": true}
+        });
+        let report = prune(&engine, "containers", filters, StatusCode::OK).await;
+        assert_eq!(report["ContainersDeleted"], json!([old]));
+        assert!(engine.find_container(&old).is_none());
+        assert!(engine.find_container(&recent).is_some());
+        assert!(engine.find_container(&pinned).is_some());
+        assert!(engine.find_container(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn image_prune_keeps_recent_and_excluded_images() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let old = untagged(&engine, OLD, json!({"stage": "ci"}));
+        let recent = untagged(&engine, &util::now_rfc3339(), json!({"stage": "ci"}));
+        let pinned = untagged(&engine, OLD, json!({"stage": "ci", "keep": ""}));
+        let other = untagged(&engine, OLD, json!({}));
+
+        let filters = json!({
+            "until": {"24h": true},
+            "label": {"stage=ci": true},
+            "label!": {"keep": true}
+        });
+        let report = prune(&engine, "images", filters, StatusCode::OK).await;
+        assert_eq!(report["ImagesDeleted"], json!([{"Deleted": old}]));
+        assert!(engine.images.resolve(&old).is_none());
+        assert!(engine.images.resolve(&recent).is_some());
+        assert!(engine.images.resolve(&pinned).is_some());
+        assert!(engine.images.resolve(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn prune_uses_daemon_local_time_for_until_without_a_timezone() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let zone = *chrono::Local::now().offset();
+        let cutoff = format!("2017-01-04T00:00:00{zone}");
+        let after = format!("2017-01-04T00:00:00.000000001{zone}");
+        let container = stopped(&engine, "at", &cutoff, json!({}));
+        let newer_container = stopped(&engine, "after", &after, json!({}));
+        let image = untagged(&engine, &cutoff, json!({}));
+        let newer_image = untagged(&engine, &after, json!({}));
+
+        let filters = json!({"until": {"2017-01-04T00:00:00": true}});
+        let report = prune(&engine, "containers", filters.clone(), StatusCode::OK).await;
+        assert_eq!(report["ContainersDeleted"], json!([container]));
+        assert!(engine.find_container(&container).is_none());
+        assert!(engine.find_container(&newer_container).is_some());
+
+        let report = prune(&engine, "images", filters, StatusCode::OK).await;
+        assert_eq!(report["ImagesDeleted"], json!([{"Deleted": image}]));
+        assert!(engine.images.resolve(&image).is_none());
+        assert!(engine.images.resolve(&newer_image).is_some());
+    }
+
+    #[tokio::test]
+    async fn volume_prune_only_removes_matching_named_volumes_without_keep() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        volume(&engine, "scratch", json!({"stage": "ci"})).await;
+        volume(&engine, "cache", json!({"stage": "ci", "keep": ""})).await;
+        volume(&engine, "data", json!({})).await;
+
+        let filters = json!({
+            "all": {"true": true},
+            "label": {"stage=ci": true},
+            "label!": {"keep": true}
+        });
+        let report = prune(&engine, "volumes", filters, StatusCode::OK).await;
+        assert_eq!(report["VolumesDeleted"], json!(["scratch"]));
+        assert!(engine.volumes.get("scratch").is_none());
+        assert!(engine.volumes.get("cache").is_some());
+        assert!(engine.volumes.get("data").is_some());
+    }
+
+    #[tokio::test]
+    async fn refused_prune_filters_return_400_without_removing_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let container = stopped(&engine, "stopped", OLD, json!({}));
+        let image = untagged(&engine, OLD, json!({}));
+        volume(&engine, "data", json!({})).await;
+
+        for (resource, filters) in [
+            ("containers", json!({"name": {"web": true}})),
+            ("images", json!({"until": {"yesterday": true}})),
+            (
+                "volumes",
+                json!({"all": {"true": true}, "until": {"24h": true}}),
+            ),
+        ] {
+            prune(&engine, resource, filters, StatusCode::BAD_REQUEST).await;
+        }
+        assert!(engine.find_container(&container).is_some());
+        assert!(engine.images.resolve(&image).is_some());
+        assert!(engine.volumes.get("data").is_some());
     }
 }

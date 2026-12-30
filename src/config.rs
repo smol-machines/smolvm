@@ -2794,6 +2794,7 @@ mod tests {
                 from_env: None,
                 from_file: Some("/run/secrets/tls.key".into()),
                 from_keychain: None,
+                from_command: None,
             },
         );
         record.secret_refs.insert(
@@ -2802,6 +2803,7 @@ mod tests {
                 from_env: Some("PROD_DB".into()),
                 from_file: None,
                 from_keychain: None,
+                from_command: None,
             },
         );
 

@@ -1367,6 +1367,7 @@ mod tests {
                 from_env: Some("PGPASSWORD".to_string()),
                 from_file: None,
                 from_keychain: None,
+                from_command: None,
             },
         );
         let restored = PackManifest::from_json(&m.to_json().unwrap()).unwrap();

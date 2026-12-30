@@ -387,6 +387,7 @@ mod tests {
             from_env: Some(name.to_string()),
             from_file: None,
             from_keychain: None,
+            from_command: None,
         }
     }
 
@@ -435,6 +436,7 @@ mod tests {
                 from_env: None,
                 from_file: Some("/etc/shadow".into()),
                 from_keychain: None,
+                from_command: None,
             },
         );
         assert!(matches!(
@@ -481,6 +483,7 @@ mod tests {
                 from_env: None,
                 from_file: Some("/absolute/path".into()),
                 from_keychain: None,
+                from_command: None,
             },
         );
         let err = validate_request_secrets(&refs).unwrap_err();

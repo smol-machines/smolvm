@@ -1435,14 +1435,39 @@ fn write_via_helper<R: std::io::Read>(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("spawn ns-file helper: {e}"))?;
-    {
-        let mut stdin = child.stdin.take().expect("piped");
-        std::io::copy(data, &mut stdin).map_err(|e| format!("ns-file helper write: {e}"))?;
-    } // drop closes stdin → helper sees EOF
+    let mut stdin = child.stdin.take().expect("piped");
+    let sent = std::io::copy(data, &mut stdin).map(|_| ());
+    finish_write(child, stdin, sent)
+}
+
+/// End a helper write whose input was `sent`, and say how it went.
+///
+/// A helper that gives up (a full disk) closes its input, so the send fails
+/// with a broken pipe while the reason is in the helper's reply. Any other
+/// failed send is a source that stopped short: the helper would take the end
+/// of its input for the end of the file, so it is killed before it can put a
+/// short file in place.
+fn finish_write(
+    mut child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    sent: std::io::Result<()>,
+) -> Result<(), String> {
+    if let Err(e) = &sent {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("ns-file helper write: {e}"));
+        }
+    }
+    drop(stdin); // the helper sees the end of the file
     let out = child
         .wait_with_output()
         .map_err(|e| format!("ns-file helper: {e}"))?;
-    parse_ok_reply(&String::from_utf8_lossy(&out.stdout))
+    let reply = parse_ok_reply(&String::from_utf8_lossy(&out.stdout));
+    match (reply, sent) {
+        (Ok(()), Err(e)) => Err(format!("ns-file helper write: {e}")),
+        (reply, _) => reply,
+    }
 }
 
 /// Strict reply parsing: anything that is not exactly `OK` is a failure, so a
@@ -1529,6 +1554,46 @@ mod tests {
         // Guards the dispatch in `main`: matching too loosely would turn a normal
         // agent boot into a helper run.
         assert_eq!(HELPER_ARG, "ns-file");
+    }
+
+    fn helper(script: &str) -> (std::process::Child, std::process::ChildStdin) {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        (child, stdin)
+    }
+
+    #[test]
+    fn a_helper_that_gives_up_midway_says_why() {
+        let (child, mut stdin) = helper(
+            "head -c 1 >/dev/null; exec 0<&-; echo 'ERR write /a: No space left on device (os error 28)'",
+        );
+        let mut data = std::io::Cursor::new(vec![0u8; 4 << 20]);
+        let sent = std::io::copy(&mut data, &mut stdin).map(|_| ());
+        assert_eq!(
+            sent.as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            finish_write(child, stdin, sent),
+            Err("write /a: No space left on device (os error 28)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_source_that_stops_short_never_reaches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let (child, stdin) = helper(&format!("cat >/dev/null; echo x > {}", target.display()));
+        let sent = Err(std::io::Error::other("source failed"));
+        assert!(finish_write(child, stdin, sent)
+            .unwrap_err()
+            .contains("source failed"));
+        assert!(!target.exists());
     }
 
     // The cache goes into each container's namespace once, and never into the
