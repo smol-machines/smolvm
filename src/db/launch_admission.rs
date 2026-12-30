@@ -40,6 +40,12 @@ impl ProcessIdentity {
         if !crate::process::is_alive(self.pid) {
             return false;
         }
+        // macOS gives an exited, unreaped process no start time, yet signal 0
+        // still reaches it.
+        #[cfg(target_os = "macos")]
+        if crate::process::is_exited_unreaped(self.pid) {
+            return false;
+        }
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::{
