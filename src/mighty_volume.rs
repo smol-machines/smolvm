@@ -2009,6 +2009,20 @@ pub(crate) fn clone_for_branches(source_dir: &Path, targets: &[CloneTarget]) -> 
     Ok(true)
 }
 
+/// Run a clone, and once more when the daemon answers that it took too long and
+/// was undone. One request the store leaves unanswered is enough for that, and
+/// the next clone takes its usual fraction of a second. Only that answer says
+/// nothing was created: any other failure may have left something, so it stands.
+fn again_if_undone<T>(mut clone: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    match clone() {
+        Err(error) if error.to_string().contains("nothing was created, try again") => {
+            tracing::warn!(%error, "cloning again");
+            clone()
+        }
+        done => done,
+    }
+}
+
 fn clone_mounts(
     sources: Vec<(Mount, String)>,
     targets: &[CloneTarget],
@@ -2053,20 +2067,16 @@ fn clone_mounts(
                     names.push(name);
                 }
                 if batch && names.len() > 1 {
-                    batch = client.clone_batch(source, snapshot, &names).map_err(fail)?;
+                    batch = again_if_undone(|| client.clone_batch(source, snapshot, &names))
+                        .map_err(fail)?;
                     if batch {
                         created.extend(names.into_iter().map(|name| (dir, name)));
                         continue;
                     }
                 }
                 for name in names {
-                    client
-                        .clone_volume(
-                            source,
-                            (!snapshot.is_empty()).then_some(snapshot.as_str()),
-                            &name,
-                        )
-                        .map_err(fail)?;
+                    let at = (!snapshot.is_empty()).then_some(snapshot.as_str());
+                    again_if_undone(|| client.clone_volume(source, at, &name)).map_err(fail)?;
                     created.push((dir, name));
                 }
             }
@@ -2811,6 +2821,32 @@ mod artifact_namespace_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clone_that_was_undone_is_made_again() {
+        let run = |answers: Vec<std::io::Result<bool>>| {
+            let mut left = answers.into_iter();
+            let mut asked = 0;
+            let got = again_if_undone(|| {
+                asked += 1;
+                left.next().unwrap()
+            });
+            (got.is_ok(), asked)
+        };
+        let slow = || {
+            Err(std::io::Error::other(
+                "error the clone took 6260 ms, too long to be safe against collection: \
+                 nothing was created, try again",
+            ))
+        };
+        assert_eq!(run(vec![Ok(true)]), (true, 1));
+        assert_eq!(run(vec![slow(), Ok(true)]), (true, 2));
+        assert_eq!(run(vec![slow(), slow()]), (false, 2));
+        let left = Err(std::io::Error::other(
+            "error the clone failed or was too slow, and these could not be taken back",
+        ));
+        assert_eq!(run(vec![left]), (false, 1));
+    }
 
     #[test]
     fn pause_requires_every_detach_record_before_any_attach() {

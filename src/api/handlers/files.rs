@@ -98,6 +98,7 @@ impl UploadOptions {
         (status = 200, description = "File uploaded", body = FileUploadResponse),
         (status = 400, description = "Bad mode, uid or gid"),
         (status = 404, description = "Machine not found"),
+        (status = 409, description = "The machine's disk is full"),
         (status = 500, description = "Write failed")
     )
 )]
@@ -176,12 +177,24 @@ pub async fn upload_file(
             }
         }
     })
-    .await?;
+    .await
+    .map_err(machine_disk_full)?;
 
     Ok(Json(FileUploadResponse {
         path: format!("/{}", file_path),
         size,
     }))
+}
+
+/// A write that found the machine's disk full is the caller's to fix, so it is a
+/// 409 that says so and not a failure of the server.
+fn machine_disk_full(error: ApiError) -> ApiError {
+    match error {
+        ApiError::Internal(m) if m.contains("No space left on device") => ApiError::Conflict(
+            format!("the machine's disk is full; free some space and send the file again ({m})"),
+        ),
+        other => other,
+    }
 }
 
 enum UploadSource {
@@ -209,7 +222,16 @@ impl BodyReader {
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| std::io::Error::other(e.to_string()));
                 let failed = chunk.is_err();
-                if tx.send(chunk).await.is_err() || failed {
+                if failed {
+                    let _ = tx.send(chunk).await;
+                    return;
+                }
+                // The write has failed and nobody reads any more. The rest of
+                // the body is still taken off the connection: closed with a
+                // body half sent, it gives the caller a broken pipe in place of
+                // the answer that says why.
+                if tx.send(chunk).await.is_err() {
+                    while let Some(Ok(_)) = stream.next().await {}
                     return;
                 }
             }
@@ -457,7 +479,7 @@ mod directory_listing_tests {
 
 #[cfg(test)]
 mod body_reader_tests {
-    use super::BodyReader;
+    use super::{machine_disk_full, ApiError, BodyReader};
     use std::io::Read;
 
     fn body(chunks: Vec<Result<&'static [u8], std::io::Error>>) -> axum::body::Body {
@@ -477,6 +499,38 @@ mod body_reader_tests {
         .unwrap()
         .unwrap();
         assert_eq!(out, b"hello world");
+    }
+
+    /// A write that fails early still takes the whole body off the connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_body_nobody_reads_is_still_taken_to_its_end() {
+        use futures_util::StreamExt;
+        let (done, taken) = tokio::sync::oneshot::channel();
+        let mut done = Some(done);
+        let chunks = futures_util::stream::iter(0..64).map(move |n| {
+            if n == 63 {
+                let _ = done.take().unwrap().send(());
+            }
+            Ok::<_, std::io::Error>("x")
+        });
+        drop(BodyReader::spawn(axum::body::Body::from_stream(chunks), 64));
+        tokio::time::timeout(std::time::Duration::from_secs(5), taken)
+            .await
+            .expect("the body was left unread")
+            .unwrap();
+    }
+
+    #[test]
+    fn only_a_full_machine_disk_is_the_callers_to_fix() {
+        let full = "failed to write chunk to staging file: No space left on device (os error 28)";
+        assert!(matches!(
+            machine_disk_full(ApiError::Internal(full.into())),
+            ApiError::Conflict(m) if m.contains("disk is full")
+        ));
+        assert!(matches!(
+            machine_disk_full(ApiError::Internal("connection reset".into())),
+            ApiError::Internal(_)
+        ));
     }
 
     /// A producer's final chunk can be larger than the declared remainder.
