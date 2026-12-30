@@ -3961,6 +3961,42 @@ mod tests {
         );
     }
 
+    /// A create or restore that never finished took its clones' records with
+    /// it only when they were inside its directory, and they are not: the
+    /// clones stayed in the store and the record attached them to the next
+    /// machine of that name. A caller that removed the directory first counts.
+    #[test]
+    fn a_creation_that_never_finished_leaves_no_volume_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let volume = StorageVolume::new("org.db", Some(root.path()), None).unwrap();
+        record_mounts(&source, &mounted(&volume)).unwrap();
+        std::fs::write(branch_snapshot_file(&source), "base").unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("test.db")).unwrap();
+        // One left as it was, one whose caller rolled back by removing its
+        // directory first, as a server restore does.
+        for (machine, remove_dir) in [("kept-dir", false), ("removed-dir", true)] {
+            let lease = crate::db::VmCreationLease::reserve(db.clone(), machine).unwrap();
+            let dir = crate::agent::vm_data_dir(machine);
+            clone_for_branch(&source, &dir, machine).unwrap();
+            assert!(records_dir(&dir).exists());
+            if remove_dir {
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+            drop(lease);
+            assert!(!records_dir(&dir).exists(), "{machine}");
+        }
+        let deleted: Vec<_> = asked_of(daemon, root.path())
+            .into_iter()
+            .filter(|asked| asked.starts_with("delete"))
+            .collect();
+        assert_eq!(
+            deleted,
+            ["delete org.db.kept-dir", "delete org.db.removed-dir"]
+        );
+    }
+
     /// A branch whose boot failed left its clone attached, and the next branch
     /// of that name was refused because the clone already existed.
     #[test]
