@@ -180,3 +180,36 @@ mod tests {
         assert_eq!(slow.await.unwrap().unwrap(), "v");
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn value(command: &str) -> std::result::Result<String, ResolutionFailure> {
+        run(command, false, Duration::from_secs(20)).map(|v| v.to_string())
+    }
+
+    #[test]
+    fn commands_run_in_cmd_with_their_own_quoting() {
+        assert_eq!(value("echo hello").unwrap(), "hello");
+        assert_eq!(value("echo hello| findstr hel").unwrap(), "hello");
+        // A quoted program followed by a quoted argument, as a password
+        // manager under Program Files is called.
+        assert_eq!(
+            value(r#""%SystemRoot%\System32\cmd.exe" /d /c "echo a b""#).unwrap(),
+            "a b"
+        );
+    }
+
+    #[test]
+    fn failures_and_stuck_commands_are_reported() {
+        use ResolutionFailure::*;
+        assert_eq!(value("echo partial& exit /b 3"), Err(CommandFailed));
+        assert_eq!(value("no-such-smolvm-program 2>nul"), Err(CommandFailed));
+        assert_eq!(value("rem"), Err(CommandOutputInvalid));
+        assert_eq!(
+            run("ping -n 30 127.0.0.1", false, Duration::from_millis(300)).map(|v| v.to_string()),
+            Err(CommandTimedOut)
+        );
+    }
+}

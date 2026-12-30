@@ -463,7 +463,8 @@ command saved with the machine. The value is what it prints, without the last
 newline. It fails the launch if it exits with an error, prints nothing, or runs
 longer than 60 seconds. Use an absolute path or a program on `PATH`. The command
 is saved with the machine, so do not write the secret itself in it. A Smolfile
-cannot name a command, and a credential binding cannot take its value from one.
+cannot name a command. For a variable bound with `--credential`, the command runs
+once per start, and `machine credentials refresh` runs it again.
 
 **Threat model:** this is defense-in-depth, not zero-knowledge. The target
 process sees plaintext in its own environment, and root inside the guest can

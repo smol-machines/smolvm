@@ -575,7 +575,7 @@ pub fn resolve_secret_ref_classified(
 }
 
 /// Resolve a single ref, returning the project-wide [`Error`] type.
-fn resolve_secret_ref(
+pub fn resolve_secret_ref(
     name: &str,
     r: &SecretRef,
     scope: ResolutionScope,
