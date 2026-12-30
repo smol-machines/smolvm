@@ -1946,6 +1946,17 @@ mod event_tests {
                 .collect();
             assert_eq!(ids, ["first", "second", "last"]);
         }
+        // The Docker CLI sends local midnight on 1970-01-01 in UTC+8 as negative seconds.
+        let response = request(
+            engine,
+            &[("since", "-28800.000000000".into()), ("until", "1".into())],
+        )
+        .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(event["Actor"]["ID"], "before");
     }
 }
 
@@ -2785,6 +2796,7 @@ mod prune_tests {
             "-inf",
             "NaN",
             "-1",
+            "-28800.000000000",
             "1d",
             "1 month",
             "1week",

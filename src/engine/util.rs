@@ -172,16 +172,21 @@ pub(crate) fn parse_time_filter(value: &str) -> Option<SystemTime> {
     }
     // Converting the whole timestamp to a float can round a cutoff up to the
     // next second. Keep the fractional part separate and exact.
-    if value.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        let (seconds, nanos) = match value.split_once('.') {
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    if unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let (seconds, nanos) = match unsigned.split_once('.') {
             Some((seconds, frac)) if (1..=9).contains(&frac.len()) => (
                 seconds,
                 frac.parse::<u32>().ok()? * 10_u32.pow(9 - frac.len() as u32),
             ),
             Some(_) => return None,
-            None => (value, 0),
+            None => (unsigned, 0),
         };
         let seconds = seconds.parse::<u64>().ok()?;
+        // Docker clients can send pre-epoch Unix timestamps for historical events.
+        if value.starts_with('-') {
+            return Some(UNIX_EPOCH);
+        }
         // Docker stores signed seconds from year 1. Reject dates that would wrap.
         if seconds > i64::MAX as u64 - UNIX_EPOCH_SECONDS {
             return None;
@@ -529,6 +534,9 @@ mod tests {
             );
         }
         assert!(parse_time_filter("-1h").unwrap() > SystemTime::now());
+        for value in ["-1", "-0", "-28800.000000000"] {
+            assert_eq!(parse_time_filter(value), Some(UNIX_EPOCH), "{value}");
+        }
         for date in ["2017-01-04T00:00:00", "2017-01-04T00:00:00Z", "1483488000"] {
             assert_eq!(
                 parse_time_filter(date),
@@ -539,7 +547,7 @@ mod tests {
             parse_time_filter("2017-01-04T08:00:00.123456789+08:00"),
             Some(UNIX_EPOCH + Duration::new(1_483_488_000, 123_456_789))
         );
-        for bad in ["", "NaN", "inf", "1e30", "yesterday"] {
+        for bad in ["", "NaN", "inf", "1e30", "yesterday", "-.", "-1.2.3"] {
             assert!(parse_time_filter(bad).is_none(), "{bad}");
         }
     }
