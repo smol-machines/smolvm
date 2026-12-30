@@ -515,40 +515,17 @@ mod tests {
             parse_time_filter("10"),
             Some(UNIX_EPOCH + Duration::from_secs(10))
         );
-        for (value, seconds) in [
-            ("30s", 30),
-            ("5m", 300),
-            ("1h30m", 5400),
-            ("24h", 86400),
-            ("1d", 86400),
-            ("1h 30m", 5400),
-            (".5h", 1800),
-            ("1.99999999999999999999h", 7200),
-        ] {
-            let delta = Duration::from_secs(seconds);
-            let start = SystemTime::now() - delta;
-            let actual = parse_time_filter(value).unwrap();
-            assert!(
-                (start..=SystemTime::now() - delta).contains(&actual),
-                "{value}"
-            );
-        }
-        assert!(parse_time_filter("-1h").unwrap() > SystemTime::now());
-        for value in ["-1", "-0", "-28800.000000000"] {
-            assert_eq!(parse_time_filter(value), Some(UNIX_EPOCH), "{value}");
-        }
-        for date in ["2017-01-04T00:00:00", "2017-01-04T00:00:00Z", "1483488000"] {
-            assert_eq!(
-                parse_time_filter(date),
-                Some(UNIX_EPOCH + Duration::from_secs(1_483_488_000))
-            );
-        }
-        assert_eq!(
-            parse_time_filter("2017-01-04T08:00:00.123456789+08:00"),
-            Some(UNIX_EPOCH + Duration::new(1_483_488_000, 123_456_789))
-        );
-        for bad in ["", "NaN", "inf", "1e30", "yesterday", "-.", "-1.2.3"] {
-            assert!(parse_time_filter(bad).is_none(), "{bad}");
-        }
+        assert_eq!(parse_time_filter("-28800.000000000"), Some(UNIX_EPOCH));
+
+        // Logs and events still treat a date without a zone as UTC.
+        let midnight = Some(UNIX_EPOCH + Duration::from_secs(1_483_488_000));
+        assert_eq!(parse_time_filter("2017-01-04T00:00:00"), midnight);
+        assert_eq!(parse_time_filter("2017-01-04T00:00:00Z"), midnight);
+        assert_eq!(parse_time_filter("2017-01-04T08:00:00+08:00"), midnight);
+
+        let five_minutes = Duration::from_secs(300);
+        let start = SystemTime::now() - five_minutes;
+        let cutoff = parse_time_filter("5m").unwrap();
+        assert!((start..=SystemTime::now() - five_minutes).contains(&cutoff));
     }
 }

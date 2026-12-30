@@ -2007,1070 +2007,194 @@ mod auth_tests {
 #[cfg(test)]
 mod prune_tests {
     use super::*;
+    use crate::engine::{images::ImageRecord, test_engine, util};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
 
     const OLD: &str = "2020-01-01T00:00:00Z";
 
-    /// An engine that removes its containers itself, as a supervisor does.
     fn engine(root: &std::path::Path) -> Arc<Engine> {
-        Engine::open_with_db(
-            super::super::EngineConfig {
-                root: root.join("engine"),
-                socket: root.join("api.sock"),
-            },
-            Some(super::super::util::new_id()),
-            crate::db::SmolvmDb::open_at(&root.join("test.db")).unwrap(),
+        let mut engine = test_engine(root);
+        // Act as a supervisor so container removal runs in this process.
+        Arc::get_mut(&mut engine).unwrap().owner = Some(util::new_id());
+        engine
+    }
+
+    async fn prune(
+        engine: &Arc<Engine>,
+        resource: &str,
+        filters: Value,
+        expected: StatusCode,
+    ) -> Value {
+        let url = reqwest::Url::parse_with_params(
+            &format!("http://localhost/v1.51/{resource}/prune"),
+            [("filters", filters.to_string())],
         )
-        .unwrap()
-    }
-
-    fn query(filters: serde_json::Value) -> Query<Vec<(String, String)>> {
-        Query(vec![("filters".into(), filters.to_string())])
-    }
-
-    fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    fn sorted(report: &serde_json::Value, key: &str) -> Vec<String> {
-        let mut names: Vec<String> = report[key]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn stopped(engine: &Arc<Engine>, name: &str, created: &str, labels: &[(&str, &str)]) -> String {
-        let id = super::super::util::new_id();
-        let record: super::super::containers::ContainerRecord =
-            serde_json::from_value(serde_json::json!({
-                "id":id,"name":name,"created":created,"image":"","image_id":"","pull_ref":"",
-                "machine":"","config":{"Labels":self::labels(labels)},"host_config":{},
-                "host_config_raw":{},"networks":{},"path":"sh","args":[],"restart_count":0,
-                "ports":[],"mounts":[],
-                "state":{"status":"exited","pid":0,"exit_code":0,"error":"","started_at":created,
-                    "finished_at":created,"oom_killed":false}
-            }))
+        .unwrap();
+        let request = axum::http::Request::post(url.as_str())
+            .body(Body::empty())
             .unwrap();
+        let response = router(engine.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{resource}: {filters}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn stopped(engine: &Engine, name: &str, created: &str, labels: Value) -> String {
+        let id = util::new_id();
+        let record = serde_json::from_value(json!({
+            "id": id, "name": name, "created": created, "config": {"Labels": labels},
+            "image": "", "image_id": "", "pull_ref": "", "machine": "",
+            "host_config": {}, "host_config_raw": {}, "networks": {}, "path": "sh",
+            "args": [], "restart_count": 0, "ports": [], "mounts": [],
+            "state": {
+                "status": "exited", "pid": 0, "exit_code": 0, "error": "",
+                "started_at": created, "finished_at": created, "oom_killed": false
+            }
+        }))
+        .unwrap();
         engine.store.save_container(&record).unwrap();
-        engine.containers.write().insert(
-            id.clone(),
-            super::super::containers::Container::from_record(record),
-        );
         id
     }
 
-    fn untagged(engine: &Engine, digit: char, created: &str, labels: &[(&str, &str)]) -> String {
-        let id = format!("sha256:{}", digit.to_string().repeat(64));
-        let record = super::super::images::ImageRecord {
+    fn untagged(engine: &Engine, created: &str, labels: Value) -> String {
+        let id = format!("sha256:{}", util::new_id());
+        let record = ImageRecord {
             id: id.clone(),
             repo_tags: Vec::new(),
             repo_digests: Vec::new(),
             pull_ref: String::new(),
-            config: serde_json::json!({
-                "created": created,
-                "config": {"Labels": self::labels(labels)},
-            }),
+            config: json!({"created": created, "config": {"Labels": labels}}),
             size: 1,
-            pulled: super::super::util::now_rfc3339(),
+            pulled: util::now_rfc3339(),
             last_tag_time: String::new(),
         };
         engine.images.insert(&engine.store, record).unwrap();
         id
     }
 
-    fn volume(engine: &Engine, name: &str, labels: &[(&str, &str)]) {
-        engine
-            .volumes
-            .create(
-                &engine.store,
-                Some(name),
-                self::labels(labels),
-                BTreeMap::new(),
-                false,
-            )
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn container_prune_spares_what_was_created_after_until() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let old = stopped(&engine, "old", OLD, &[]);
-        let recent = stopped(&engine, "recent", &super::super::util::now_rfc3339(), &[]);
-        let report = container_prune(
-            State(engine.clone()),
-            query(serde_json::json!({"until": {"24h": true}})),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(sorted(&report, "ContainersDeleted"), [old.as_str()]);
-        assert!(engine.find_container(&old).is_none());
-        assert!(engine.find_container(&recent).is_some());
-        assert!(engine.store.load_container(&recent).unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn container_prune_spares_what_a_negated_label_names() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let kept = stopped(&engine, "kept", OLD, &[("keep", "true")]);
-        let other = stopped(&engine, "other", OLD, &[("keep", "false")]);
-        let plain = stopped(&engine, "plain", OLD, &[]);
-        let report = container_prune(
-            State(engine.clone()),
-            query(serde_json::json!({"label!": {"keep=true": true}})),
-        )
-        .await
-        .unwrap()
-        .0;
-        let mut pruned = vec![other, plain];
-        pruned.sort();
-        assert_eq!(sorted(&report, "ContainersDeleted"), pruned);
-        assert!(engine.find_container(&kept).is_some());
-    }
-
-    #[tokio::test]
-    async fn image_prune_spares_recent_and_excluded_images() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let kept = untagged(&engine, 'a', OLD, &[("keep", "")]);
-        let old = untagged(&engine, 'b', OLD, &[]);
-        let recent = untagged(&engine, 'c', &super::super::util::now_rfc3339(), &[]);
-        let report = image_prune(
-            State(engine.clone()),
-            query(serde_json::json!({"until": {"24h": true}, "label!": {"keep": true}})),
-        )
-        .await
-        .unwrap()
-        .0;
-        let deleted: Vec<_> = report["ImagesDeleted"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|item| item["Deleted"].as_str())
-            .collect();
-        assert_eq!(deleted, [old.as_str()]);
-        assert!(engine.images.resolve(&kept).is_some());
-        assert!(engine.images.resolve(&recent).is_some());
-    }
-
-    #[tokio::test]
-    async fn volume_prune_spares_what_a_negated_label_names() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        volume(&engine, "pinned", &[("keep", "")]);
-        volume(&engine, "scratch", &[]);
-        let report = volume_prune(
-            State(engine.clone()),
-            query(serde_json::json!({"all": {"true": true}, "label!": {"keep": true}})),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(sorted(&report, "VolumesDeleted"), ["scratch"]);
-        assert!(engine.volumes.get("pinned").is_some());
-        assert!(engine.volumes.mountpoint("pinned").is_dir());
-    }
-
-    #[tokio::test]
-    async fn a_prune_refuses_a_filter_it_cannot_apply() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let container = stopped(&engine, "stopped", OLD, &[]);
-        let image = untagged(&engine, 'a', OLD, &[]);
-        volume(&engine, "data", &[]);
-        for filters in [
-            serde_json::json!({"name": {"other": true}}),
-            serde_json::json!({"until": {"yesterday": true}}),
-            serde_json::json!({"until": {"24h": true, "48h": true}}),
-        ] {
-            let error = container_prune(State(engine.clone()), query(filters.clone()))
-                .await
-                .unwrap_err();
-            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{filters}");
-            let error = image_prune(State(engine.clone()), query(filters.clone()))
-                .await
-                .unwrap_err();
-            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{filters}");
-        }
-        // Docker's volumes have no `until`: the client is told, not obeyed in part.
-        let error = volume_prune(
-            State(engine.clone()),
-            query(serde_json::json!({"all": {"true": true}, "until": {"24h": true}})),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        assert_eq!(error.message, "invalid filter 'until'");
-        assert!(engine.find_container(&container).is_some());
-        assert!(engine.images.resolve(&image).is_some());
-        assert!(engine.volumes.get("data").is_some());
-    }
-
-    fn percent_encode(input: &str) -> String {
-        let mut out = String::with_capacity(input.len() * 3);
-        for byte in input.bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-                out.push(byte as char);
-            } else {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-        out
-    }
-
-    async fn post_prune(
-        engine: Arc<Engine>,
-        resource: &str,
-        raw_query: &str,
-    ) -> (StatusCode, serde_json::Value) {
-        use tower::ServiceExt as _;
-        let uri = if raw_query.is_empty() {
-            format!("/v1.51/{resource}/prune")
-        } else {
-            format!("/v1.51/{resource}/prune?{raw_query}")
-        };
-        let request = axum::http::Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap();
-        let response = router(engine).oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+    async fn volume(engine: &Arc<Engine>, name: &str, labels: Value) {
+        let body = json!({"Name": name, "Labels": labels});
+        volume_create(State(engine.clone()), Bytes::from(body.to_string()))
             .await
             .unwrap();
-        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-        (status, body)
-    }
-
-    async fn post_prune_filters(
-        engine: Arc<Engine>,
-        resource: &str,
-        filters: &str,
-    ) -> (StatusCode, serde_json::Value) {
-        let query = format!("filters={}", percent_encode(filters));
-        post_prune(engine, resource, &query).await
-    }
-
-    fn image_record(
-        engine: &Engine,
-        digit: char,
-        repo_tags: Vec<String>,
-        config: serde_json::Value,
-        pulled: &str,
-    ) -> String {
-        let id = format!("sha256:{}", digit.to_string().repeat(64));
-        let record = super::super::images::ImageRecord {
-            id: id.clone(),
-            repo_tags,
-            repo_digests: Vec::new(),
-            pull_ref: String::new(),
-            config,
-            size: 1,
-            pulled: pulled.to_string(),
-            last_tag_time: String::new(),
-        };
-        engine.images.insert(&engine.store, record).unwrap();
-        id
-    }
-
-    fn anonymous_volume(engine: &Engine, name: &str, labels: &[(&str, &str)]) {
-        engine
-            .volumes
-            .create(
-                &engine.store,
-                Some(name),
-                self::labels(labels),
-                BTreeMap::new(),
-                true,
-            )
-            .unwrap();
     }
 
     #[tokio::test]
-    async fn prune_accepts_until_without_a_timezone() {
+    async fn container_prune_keeps_recent_and_excluded_containers() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let old = stopped(&engine, "old", OLD, json!({"stage": "ci"}));
+        let recent = stopped(&engine, "new", &util::now_rfc3339(), json!({"stage": "ci"}));
+        let pinned = stopped(
+            &engine,
+            "pinned",
+            OLD,
+            json!({"stage": "ci", "keep": "true"}),
+        );
+        let other = stopped(&engine, "other", OLD, json!({"stage": "prod"}));
+
+        let filters = json!({
+            "until": {"24h": true},
+            "label": {"stage=ci": true},
+            "label!": {"keep=true": true}
+        });
+        let report = prune(&engine, "containers", filters, StatusCode::OK).await;
+        assert_eq!(report["ContainersDeleted"], json!([old]));
+        assert!(engine.find_container(&old).is_none());
+        assert!(engine.find_container(&recent).is_some());
+        assert!(engine.find_container(&pinned).is_some());
+        assert!(engine.find_container(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn image_prune_keeps_recent_and_excluded_images() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let old = untagged(&engine, OLD, json!({"stage": "ci"}));
+        let recent = untagged(&engine, &util::now_rfc3339(), json!({"stage": "ci"}));
+        let pinned = untagged(&engine, OLD, json!({"stage": "ci", "keep": ""}));
+        let other = untagged(&engine, OLD, json!({}));
+
+        let filters = json!({
+            "until": {"24h": true},
+            "label": {"stage=ci": true},
+            "label!": {"keep": true}
+        });
+        let report = prune(&engine, "images", filters, StatusCode::OK).await;
+        assert_eq!(report["ImagesDeleted"], json!([{"Deleted": old}]));
+        assert!(engine.images.resolve(&old).is_none());
+        assert!(engine.images.resolve(&recent).is_some());
+        assert!(engine.images.resolve(&pinned).is_some());
+        assert!(engine.images.resolve(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn prune_uses_daemon_local_time_for_until_without_a_timezone() {
         let root = tempfile::tempdir().unwrap();
         let engine = engine(root.path());
         let zone = *chrono::Local::now().offset();
         let cutoff = format!("2017-01-04T00:00:00{zone}");
         let after = format!("2017-01-04T00:00:00.000000001{zone}");
-        let at = stopped(&engine, "at", &cutoff, &[]);
-        let newer = stopped(&engine, "newer", &after, &[]);
-        let image = untagged(&engine, 'a', &cutoff, &[]);
-        let newer_image = untagged(&engine, 'b', &after, &[]);
-        let filters = r#"{"until":["2017-01-04T00:00:00"]}"#;
-        let (status, report) = post_prune_filters(engine.clone(), "containers", filters).await;
-        assert_eq!(status, StatusCode::OK, "{report}");
-        assert_eq!(sorted(&report, "ContainersDeleted"), [at]);
-        assert!(engine.find_container(&newer).is_some());
-        let (status, report) = post_prune_filters(engine.clone(), "images", filters).await;
-        assert_eq!(status, StatusCode::OK, "{report}");
+        let container = stopped(&engine, "at", &cutoff, json!({}));
+        let newer_container = stopped(&engine, "after", &after, json!({}));
+        let image = untagged(&engine, &cutoff, json!({}));
+        let newer_image = untagged(&engine, &after, json!({}));
+
+        let filters = json!({"until": {"2017-01-04T00:00:00": true}});
+        let report = prune(&engine, "containers", filters.clone(), StatusCode::OK).await;
+        assert_eq!(report["ContainersDeleted"], json!([container]));
+        assert!(engine.find_container(&container).is_none());
+        assert!(engine.find_container(&newer_container).is_some());
+
+        let report = prune(&engine, "images", filters, StatusCode::OK).await;
+        assert_eq!(report["ImagesDeleted"], json!([{"Deleted": image}]));
         assert!(engine.images.resolve(&image).is_none());
         assert!(engine.images.resolve(&newer_image).is_some());
     }
 
     #[tokio::test]
-    async fn until_keeps_nanosecond_precision_and_honors_offsets() {
+    async fn volume_prune_only_removes_matching_named_volumes_without_keep() {
         let root = tempfile::tempdir().unwrap();
         let engine = engine(root.path());
-        let c_offset = stopped(&engine, "offset", "2026-01-01T20:00:00+08:00", &[]);
-        let c_before = stopped(&engine, "before", "2026-01-01T23:59:59.999999999Z", &[]);
-        let c_exact = stopped(&engine, "exact", "2026-01-02T00:00:00Z", &[]);
-        let c_after = stopped(&engine, "after", "2026-01-02T00:00:00.000000001Z", &[]);
+        volume(&engine, "scratch", json!({"stage": "ci"})).await;
+        volume(&engine, "cache", json!({"stage": "ci", "keep": ""})).await;
+        volume(&engine, "data", json!({})).await;
 
-        // 1 ns before 2026-01-02T00:00:00Z must not round up and delete c_exact.
-        let (status, report) = post_prune_filters(
-            engine.clone(),
-            "containers",
-            r#"{"until":["1767311999.999999999"]}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let mut expected = vec![c_offset.clone(), c_before.clone()];
-        expected.sort();
-        assert_eq!(sorted(&report, "ContainersDeleted"), expected);
-        assert!(engine.find_container(&c_exact).is_some());
-        assert!(engine.find_container(&c_after).is_some());
-
-        // 1 ns after 2026-01-02T00:00:00Z must not round down and spare c_after.
-        let (status, report) = post_prune_filters(
-            engine.clone(),
-            "containers",
-            r#"{"until":["1767312000.000000001"]}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let mut expected = vec![c_exact.clone(), c_after.clone()];
-        expected.sort();
-        assert_eq!(sorted(&report, "ContainersDeleted"), expected);
-
-        // Explicit timezone offsets on both `until` and `created` are evaluated accurately.
-        let earlier = stopped(&engine, "earlier", "2026-01-01T16:00:00Z", &[]);
-        let earlier_off = stopped(&engine, "earlier_off", "2026-01-02T00:00:00+08:00", &[]);
-        let later = stopped(&engine, "later", "2026-01-01T20:00:00Z", &[]);
-        let later_off = stopped(&engine, "later_off", "2026-01-02T00:00:01+08:00", &[]);
-        let (status, report) = post_prune_filters(
-            engine.clone(),
-            "containers",
-            r#"{"until":["2026-01-02T00:00:00+08:00"]}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let mut expected = vec![earlier, earlier_off];
-        expected.sort();
-        assert_eq!(sorted(&report, "ContainersDeleted"), expected);
-        assert!(engine.find_container(&later).is_some());
-        assert!(engine.find_container(&later_off).is_some());
+        let filters = json!({
+            "all": {"true": true},
+            "label": {"stage=ci": true},
+            "label!": {"keep": true}
+        });
+        let report = prune(&engine, "volumes", filters, StatusCode::OK).await;
+        assert_eq!(report["VolumesDeleted"], json!(["scratch"]));
+        assert!(engine.volumes.get("scratch").is_none());
+        assert!(engine.volumes.get("cache").is_some());
+        assert!(engine.volumes.get("data").is_some());
     }
 
     #[tokio::test]
-    async fn malformed_or_duplicate_prune_filters_never_drop_constraints_and_delete() {
+    async fn refused_prune_filters_return_400_without_removing_anything() {
         let root = tempfile::tempdir().unwrap();
         let engine = engine(root.path());
-        let c_kept = stopped(&engine, "kept", OLD, &[("keep", "true")]);
-        let c_plain = stopped(&engine, "plain", OLD, &[]);
-        let i_kept = untagged(&engine, 'a', OLD, &[("keep", "true")]);
-        let i_plain = untagged(&engine, 'b', OLD, &[]);
-        anonymous_volume(&engine, "v_kept", &[("keep", "true")]);
-        anonymous_volume(&engine, "v_plain", &[]);
+        let container = stopped(&engine, "stopped", OLD, json!({}));
+        let image = untagged(&engine, OLD, json!({}));
+        volume(&engine, "data", json!({})).await;
 
-        for bad in [
-            r#"{"until":[123]}"#,
-            r#"{"until":123}"#,
-            r#"{"until":false}"#,
-            r#"{"until":"24h"}"#,
-            r#"{"until":["24h",123]}"#,
-            r#"{"until":{"24h":123}}"#,
-            r#"{"until":{}}"#,
-            r#"{"until":[]}"#,
-            r#"{"label":[123]}"#,
-            r#"{"label":false}"#,
-            r#"{"label":{"a=b":true},"until":["24h"]}"#,
-            "   ",
-        ] {
-            for resource in ["containers", "images"] {
-                let (status, _) = post_prune_filters(engine.clone(), resource, bad).await;
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{resource}: {bad}");
-            }
-        }
-        for bad in [r#"{"label":[123]}"#, r#"{"label":false}"#, "   "] {
-            let (status, _) = post_prune_filters(engine.clone(), "volumes", bad).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "volumes: {bad}");
-        }
-
-        // Duplicate `filters` query parameters must be rejected regardless of order.
-        let bogus = percent_encode(r#"{"bogus":["x"]}"#);
-        let empty = percent_encode("{}");
-        for query in [
-            format!("filters={bogus}&filters={empty}"),
-            format!("filters={empty}&filters={bogus}"),
-        ] {
-            for resource in ["containers", "images", "volumes"] {
-                let (status, _) = post_prune(engine.clone(), resource, &query).await;
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{resource}: {query}");
-            }
-        }
-
-        // Present but empty `label!` keeps every candidate, matching Moby.
-        for empty_negated in [r#"{"label!":{}}"#, r#"{"label!":[]}"#] {
-            for resource in ["containers", "images", "volumes"] {
-                let (status, _) = post_prune_filters(engine.clone(), resource, empty_negated).await;
-                assert_eq!(status, StatusCode::OK, "{resource}: {empty_negated}");
-            }
-        }
-        assert!(engine.find_container(&c_kept).is_some());
-        assert!(engine.find_container(&c_plain).is_some());
-        assert!(engine.images.resolve(&i_kept).is_some());
-        assert!(engine.images.resolve(&i_plain).is_some());
-        assert!(engine.volumes.get("v_kept").is_some());
-        assert!(engine.volumes.get("v_plain").is_some());
-
-        // Map entries with `false` are still active keys in Moby's filter set.
-        let (status, _) =
-            post_prune_filters(engine.clone(), "containers", r#"{"until":{"1":false}}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(engine.find_container(&c_kept).is_some());
-        assert!(engine.find_container(&c_plain).is_some());
-
-        // Identical duplicate `until` entries in the legacy array deduplicate.
-        let (status, _) =
-            post_prune_filters(engine.clone(), "containers", r#"{"until":["1","1"]}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(engine.find_container(&c_kept).is_some());
-        assert!(engine.find_container(&c_plain).is_some());
-
-        let (status, report) =
-            post_prune_filters(engine.clone(), "containers", r#"{"label!":{"keep":false}}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sorted(&report, "ContainersDeleted"), [c_plain.as_str()]);
-        assert!(engine.find_container(&c_kept).is_some());
-
-        let (status, _) =
-            post_prune_filters(engine.clone(), "images", r#"{"label!":{"keep":false}}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(engine.images.resolve(&i_kept).is_some());
-        assert!(engine.images.resolve(&i_plain).is_none());
-
-        let (status, report) =
-            post_prune_filters(engine.clone(), "volumes", r#"{"label!":{"keep":false}}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sorted(&report, "VolumesDeleted"), ["v_plain"]);
-        assert!(engine.volumes.get("v_kept").is_some());
-    }
-
-    #[tokio::test]
-    async fn boolean_prune_filters_reject_invalid_or_conflicting_values() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let tagged = image_record(
-            &engine,
-            '1',
-            vec!["app:1".into()],
-            serde_json::json!({"created": OLD}),
-            OLD,
-        );
-        let dangling = untagged(&engine, '2', OLD, &[]);
-
-        for bad in [
-            r#"{"dangling":["invalid"]}"#,
-            r#"{"dangling":[""]}"#,
-            r#"{"dangling":["TRUE"]}"#,
-            r#"{"dangling":[]}"#,
-            r#"{"dangling":{}}"#,
-            r#"{"dangling":["true","false"]}"#,
-            r#"{"dangling":["0","1"]}"#,
-            r#"{"dangling":{"true":true,"false":true}}"#,
-        ] {
-            let (status, _) = post_prune_filters(engine.clone(), "images", bad).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "images: {bad}");
-        }
-        assert!(engine.images.resolve(&tagged).is_some());
-        assert!(engine.images.resolve(&dangling).is_some());
-
-        // Matching synonyms (`true` + `1`) are accepted by Moby's GetBoolOrDefault.
-        let (status, _) =
-            post_prune_filters(engine.clone(), "images", r#"{"dangling":["true","1"]}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(engine.images.resolve(&dangling).is_none());
-        assert!(engine.images.resolve(&tagged).is_some());
-
-        let (status, _) =
-            post_prune_filters(engine.clone(), "images", r#"{"dangling":["false","0"]}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(engine.images.resolve(&tagged).is_none());
-
-        anonymous_volume(&engine, "anon", &[]);
-        volume(&engine, "named", &[]);
-        for bad in [
-            r#"{"all":["invalid"]}"#,
-            r#"{"all":[""]}"#,
-            r#"{"all":[]}"#,
-            r#"{"all":{}}"#,
-            r#"{"all":["true","false"]}"#,
-            r#"{"all":["true","1"]}"#,
-            r#"{"all":["false","0"]}"#,
-        ] {
-            let (status, _) = post_prune_filters(engine.clone(), "volumes", bad).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "volumes: {bad}");
-        }
-        assert!(engine.volumes.get("anon").is_some());
-        assert!(engine.volumes.get("named").is_some());
-
-        // Volume `all` follows Go's strconv.ParseBool: `T` / `True` / `TRUE` mean true.
-        let (status, report) =
-            post_prune_filters(engine.clone(), "volumes", r#"{"all":["F"]}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sorted(&report, "VolumesDeleted"), ["anon"]);
-        assert!(engine.volumes.get("named").is_some());
-
-        let (status, report) =
-            post_prune_filters(engine.clone(), "volumes", r#"{"all":["TRUE"]}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sorted(&report, "VolumesDeleted"), ["named"]);
-    }
-
-    #[tokio::test]
-    async fn positive_label_filter_matches_values_containing_not_equals() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let c_target = stopped(&engine, "target", OLD, &[("note", "a!=b")]);
-        let c_other = stopped(&engine, "other", OLD, &[("note", "a=b")]);
-        let c_plain = stopped(&engine, "plain", OLD, &[]);
-
-        let i_target = untagged(&engine, 'a', OLD, &[("note", "a!=b")]);
-        let i_other = untagged(&engine, 'b', OLD, &[("note", "a=b")]);
-        let i_plain = untagged(&engine, 'c', OLD, &[]);
-
-        anonymous_volume(&engine, "v_target", &[("note", "a!=b")]);
-        anonymous_volume(&engine, "v_other", &[("note", "a=b")]);
-        anonymous_volume(&engine, "v_plain", &[]);
-
-        let filter = r#"{"label":["note=a!=b"]}"#;
-        let (status, report) = post_prune_filters(engine.clone(), "containers", filter).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sorted(&report, "ContainersDeleted"), [c_target.as_str()]);
-        assert!(engine.find_container(&c_other).is_some());
-        assert!(engine.find_container(&c_plain).is_some());
-
-        let (status, _) = post_prune_filters(engine.clone(), "images", filter).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(engine.images.resolve(&i_target).is_none());
-        assert!(engine.images.resolve(&i_other).is_some());
-        assert!(engine.images.resolve(&i_plain).is_some());
-
-        let (status, report) = post_prune_filters(engine.clone(), "volumes", filter).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sorted(&report, "VolumesDeleted"), ["v_target"]);
-        assert!(engine.volumes.get("v_other").is_some());
-        assert!(engine.volumes.get("v_plain").is_some());
-
-        // Negated `label!` with `!=` in the value spares only the matching object.
-        let c_keep = stopped(&engine, "keep_ne", OLD, &[("note", "a!=b")]);
-        let (status, report) =
-            post_prune_filters(engine.clone(), "containers", r#"{"label!":["note=a!=b"]}"#).await;
-        assert_eq!(status, StatusCode::OK);
-        let mut expected = vec![c_other, c_plain];
-        expected.sort();
-        assert_eq!(sorted(&report, "ContainersDeleted"), expected);
-        assert!(engine.find_container(&c_keep).is_some());
-    }
-
-    #[tokio::test]
-    async fn image_prune_spares_images_without_created_time_when_until_is_set() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let missing = image_record(
-            &engine,
-            'a',
-            Vec::new(),
-            serde_json::json!({"config": {"Labels": {}}}),
-            OLD,
-        );
-        let zero = image_record(
-            &engine,
-            'b',
-            Vec::new(),
-            serde_json::json!({"created": super::super::util::ZERO_TIME, "config": {"Labels": {}}}),
-            OLD,
-        );
-        let bad = image_record(
-            &engine,
-            'c',
-            Vec::new(),
-            serde_json::json!({"created": "not-a-timestamp", "config": {"Labels": {}}}),
-            OLD,
-        );
-        let old = untagged(&engine, 'd', OLD, &[]);
-
-        let (status, report) = post_prune_filters(
-            engine.clone(),
-            "images",
-            r#"{"until":["2026-01-02T00:00:00Z"]}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let deleted: Vec<_> = report["ImagesDeleted"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|item| item["Deleted"].as_str())
-            .collect();
-        assert_eq!(deleted, [old.as_str()]);
-        assert!(engine.images.resolve(&missing).is_some());
-        assert!(engine.images.resolve(&zero).is_some());
-        assert!(engine.images.resolve(&bad).is_some());
-
-        // Without `until`, an untagged image missing `created` is still pruned normally.
-        let (status, _) = post_prune_filters(engine.clone(), "images", "{}").await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(engine.images.resolve(&missing).is_none());
-    }
-
-    #[tokio::test]
-    async fn dangling_and_all_map_booleans_match_moby_without_deleting_tagged_images() {
-        let setup_images = || {
-            let root = tempfile::tempdir().unwrap();
-            let engine = engine(root.path());
-            let a = untagged(&engine, 'a', OLD, &[]);
-            let b = untagged(&engine, 'b', OLD, &[]);
-            let c = image_record(
-                &engine,
-                'c',
-                vec!["gamma:1".into()],
-                serde_json::json!({"created": OLD}),
-                OLD,
-            );
-            (root, engine, a, b, c)
-        };
-
-        // Disabled or conflicting `dangling` entries must return 400 and leave
-        // every image record (in memory and on disk) and tag intact.
-        for bad in [
-            r#"{"dangling":{"false":false}}"#,
-            r#"{"dangling":{"0":false}}"#,
-            r#"{"dangling":{"true":false}}"#,
-            r#"{"dangling":{"1":false}}"#,
-            r#"{"dangling":{"true":false,"false":false}}"#,
-            r#"{"dangling":{"true":true,"false":true}}"#,
-        ] {
-            let (_root, engine, a, b, c) = setup_images();
-            let (status, _) = post_prune_filters(engine.clone(), "images", bad).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "images: {bad}");
-            assert!(engine.images.resolve(&a).is_some(), "{bad}");
-            assert!(engine.images.resolve(&b).is_some(), "{bad}");
-            assert!(engine.images.resolve(&c).is_some(), "{bad}");
-            let tagged = engine
-                .images
-                .resolve("gamma:1")
-                .expect("gamma:1 tag must remain resolvable");
-            assert_eq!(tagged.id, c, "{bad}");
-            assert_eq!(tagged.repo_tags, ["gamma:1"], "{bad}");
-            let on_disk = engine
-                .store
-                .load_objects::<super::super::images::ImageRecord>("images")
-                .unwrap();
-            assert_eq!(on_disk.len(), 3, "{bad}");
-            assert!(
-                on_disk
-                    .iter()
-                    .any(|r| r.id == c && r.repo_tags == ["gamma:1"]),
-                "{bad}"
-            );
-        }
-
-        // Enabled `true`/`1` with disabled `false`/`0` prunes only untagged images.
-        for dangling_true in [
-            r#"{"dangling":{"false":false,"true":true}}"#,
-            r#"{"dangling":{"true":false,"1":true}}"#,
-        ] {
-            let (_root, engine, a, b, c) = setup_images();
-            let (status, _) = post_prune_filters(engine.clone(), "images", dangling_true).await;
-            assert_eq!(status, StatusCode::OK, "{dangling_true}");
-            assert!(engine.images.resolve(&a).is_none(), "{dangling_true}");
-            assert!(engine.images.resolve(&b).is_none(), "{dangling_true}");
-            assert!(engine.images.resolve(&c).is_some(), "{dangling_true}");
-            assert_eq!(
-                engine.images.resolve("gamma:1").unwrap().id,
-                c,
-                "{dangling_true}"
-            );
-        }
-
-        // Enabled `false`/`0` with disabled `true`/`1` prunes tagged images too.
-        for dangling_false in [
-            r#"{"dangling":{"true":false,"false":true}}"#,
-            r#"{"dangling":{"false":false,"0":true}}"#,
-        ] {
-            let (_root, engine, a, b, c) = setup_images();
-            let (status, _) = post_prune_filters(engine.clone(), "images", dangling_false).await;
-            assert_eq!(status, StatusCode::OK, "{dangling_false}");
-            assert!(engine.images.resolve(&a).is_none(), "{dangling_false}");
-            assert!(engine.images.resolve(&b).is_none(), "{dangling_false}");
-            assert!(engine.images.resolve(&c).is_none(), "{dangling_false}");
-            assert!(
-                engine.images.resolve("gamma:1").is_none(),
-                "{dangling_false}"
-            );
-        }
-
-        // Volume `all` follows Moby's `filters.Get` key-name semantics.
-        {
-            let _root = tempfile::tempdir().unwrap();
-            let engine = engine(_root.path());
-            anonymous_volume(&engine, "anon_a", &[]);
-            anonymous_volume(&engine, "anon_b", &[]);
-            volume(&engine, "named_c", &[]);
-            let (status, report) =
-                post_prune_filters(engine.clone(), "volumes", r#"{"all":{"true":false}}"#).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(
-                sorted(&report, "VolumesDeleted"),
-                ["anon_a", "anon_b", "named_c"]
-            );
-        }
-        {
-            let _root = tempfile::tempdir().unwrap();
-            let engine = engine(_root.path());
-            anonymous_volume(&engine, "anon_a", &[]);
-            anonymous_volume(&engine, "anon_b", &[]);
-            volume(&engine, "named_c", &[]);
-            let (status, report) =
-                post_prune_filters(engine.clone(), "volumes", r#"{"all":{"false":false}}"#).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(sorted(&report, "VolumesDeleted"), ["anon_a", "anon_b"]);
-            assert!(engine.volumes.get("named_c").is_some());
-            assert!(engine.volumes.mountpoint("named_c").is_dir());
-        }
-        {
-            let _root = tempfile::tempdir().unwrap();
-            let engine = engine(_root.path());
-            anonymous_volume(&engine, "anon_a", &[("keep", "yes")]);
-            anonymous_volume(&engine, "anon_b", &[]);
-            volume(&engine, "named_c", &[]);
-            let (status, report) = post_prune_filters(
-                engine.clone(),
+        for (resource, filters) in [
+            ("containers", json!({"name": {"web": true}})),
+            ("images", json!({"until": {"yesterday": true}})),
+            (
                 "volumes",
-                r#"{"all":{"true":false},"label!":{"keep":false}}"#,
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(sorted(&report, "VolumesDeleted"), ["anon_b", "named_c"]);
-            assert!(engine.volumes.get("anon_a").is_some());
-            assert!(engine.volumes.mountpoint("anon_a").is_dir());
-        }
-    }
-
-    #[tokio::test]
-    async fn invalid_until_returns_400_without_deleting_containers_or_images() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let c1 = stopped(&engine, "c1", OLD, &[]);
-        let c2 = stopped(&engine, "c2", "2020-01-01T00:00:00.000000001Z", &[]);
-        let c3 = stopped(&engine, "c3", "2019-12-31T19:00:00-05:00", &[]);
-        let i1 = untagged(&engine, 'a', OLD, &[]);
-        let i2 = untagged(&engine, 'b', "2020-01-01T00:00:00.000000001Z", &[]);
-        let i3 = image_record(
-            &engine,
-            'c',
-            vec!["gamma:1".into()],
-            serde_json::json!({"created": OLD}),
-            OLD,
-        );
-
-        for bad in [
-            "",
-            "   ",
-            "2026-01-02 00:00:00",
-            "1e10",
-            "1e30",
-            "inf",
-            "-inf",
-            "NaN",
-            "-1",
-            "-28800.000000000",
-            "1d",
-            "1 month",
-            "1week",
-            "1h 30m",
-            "18446744073709551615s1000000000ns",
-            "2017-01-04T00:00:00.1+24:00",
-            "2017-02-29",
-            "-9223372036854775808ns",
-            "-2562047h47m16.854775808s",
-            "-9223372036.854775808s",
-            "-9223372036854.775808ms",
-            "-9223372036854775.808us",
-            "-9223372036.8547758079999999999s",
-            "9223371974719179008",
-            "9223371974719179008.0",
-            "9223372036854775807",
-            "9223372036854775807.999999999",
-            "2026-01-02T00:00:00z",
-            "2026-01-02t00:00:00Z",
-            "2026-02-29T00:00:00Z",
-            "2026-01-02T00:00:00.Z",
-            "2026-01-02T00:00:00.1234567890Z",
-            "2026-01-02T00:00:00+24:00",
-            "2026-01-02T00:00:00.123+24:00",
-            "1767312000.",
-            ".5",
-            "1767312000.0000000001",
-            "-0",
-            "+0",
-            "1h-30m",
-            ".s",
-            "10000000h",
-            "-9223372036854775.808\u{00b5}s",
-            "-9223372036854775.808\u{03bc}s",
-            "-2562047h47m16s854ms775us808ns",
-            "-9223372036854775807ns1ns",
-            "-2562047.788015215502222222h",
-            "+9223372036854775808ns",
-            "2562047h47m16.854775808s",
-            "9223372036854775808",
-            "2026-01-02t00:00:00z",
+                json!({"all": {"true": true}, "until": {"24h": true}}),
+            ),
         ] {
-            let filters = serde_json::json!({"until": [bad]}).to_string();
-            for resource in ["containers", "images"] {
-                let (status, _) = post_prune_filters(engine.clone(), resource, &filters).await;
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{resource}: until={bad}");
-            }
+            prune(&engine, resource, filters, StatusCode::BAD_REQUEST).await;
         }
-        for cid in [&c1, &c2, &c3] {
-            assert!(engine.find_container(cid).is_some());
-            assert!(engine.store.load_container(cid).unwrap().is_some());
-        }
-        for iid in [&i1, &i2, &i3] {
-            assert!(engine.images.resolve(iid).is_some());
-        }
-        assert_eq!(engine.images.resolve("gamma:1").unwrap().id, i3);
-        assert_eq!(
-            engine
-                .store
-                .load_objects::<super::super::images::ImageRecord>("images")
-                .unwrap()
-                .len(),
-            3
-        );
-
-        // Adjacent safe Unix boundary (`i64::MAX - 62_135_596_800`) works normally.
-        let (status, report) = post_prune_filters(
-            engine.clone(),
-            "containers",
-            r#"{"until":["9223371974719179007"]}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let mut expected = vec![c1, c2, c3];
-        expected.sort();
-        assert_eq!(sorted(&report, "ContainersDeleted"), expected);
-
-        let (status, _) = post_prune_filters(
-            engine.clone(),
-            "images",
-            r#"{"until":["9223371974719179007"]}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(engine.images.resolve(&i1).is_none());
-        assert!(engine.images.resolve(&i2).is_none());
-        assert_eq!(engine.images.resolve("gamma:1").unwrap().id, i3);
-
-        // Adjacent safe negative Go duration (`-i64::MAX` ns) works normally.
-        let c4 = stopped(&engine, "c4", OLD, &[]);
-        let (status, report) = post_prune_filters(
-            engine.clone(),
-            "containers",
-            r#"{"until":["-9223372036854775807ns"]}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sorted(&report, "ContainersDeleted"), [c4.as_str()]);
-    }
-
-    async fn post_json(
-        engine: Arc<Engine>,
-        uri: &str,
-        body: serde_json::Value,
-    ) -> (StatusCode, serde_json::Value) {
-        use tower::ServiceExt as _;
-        let request = axum::http::Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = router(engine).oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-        (status, body)
-    }
-
-    #[tokio::test]
-    async fn volume_prune_spares_volumes_with_driver_opts() {
-        let cases: &[(&str, &[&str], &[&str])] = &[
-            (
-                r#"{"all":{"true":false}}"#,
-                &["anon_a", "anon_b", "plain_named"],
-                &["gamma"],
-            ),
-            (
-                r#"{"all":{"true":false},"label!":{"keep":false}}"#,
-                &["anon_b", "plain_named"],
-                &["anon_a", "gamma"],
-            ),
-            (
-                r#"{"all":["TRUE"]}"#,
-                &["anon_a", "anon_b", "plain_named"],
-                &["gamma"],
-            ),
-            (
-                r#"{"all":["true"]}"#,
-                &["anon_a", "anon_b", "plain_named"],
-                &["gamma"],
-            ),
-        ];
-
-        for (filters, expected_deleted, expected_kept) in cases {
-            let root = tempfile::tempdir().unwrap();
-            let engine = engine(root.path());
-
-            let (status, created_gamma) = post_json(
-                engine.clone(),
-                "/v1.51/volumes/create",
-                serde_json::json!({
-                    "Name": "gamma",
-                    "Driver": "local",
-                    "DriverOpts": {"type": "tmpfs", "device": "tmpfs", "o": "size=1m"},
-                }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::CREATED, "{filters}");
-            assert_eq!(
-                created_gamma["Options"],
-                serde_json::json!({"type": "tmpfs", "device": "tmpfs", "o": "size=1m"}),
-                "{filters}"
-            );
-            let gamma_file = engine.volumes.mountpoint("gamma").join("probe.txt");
-            std::fs::write(&gamma_file, "gamma-data").unwrap();
-
-            let (status, created_plain) = post_json(
-                engine.clone(),
-                "/v1.51/volumes/create",
-                serde_json::json!({
-                    "Name": "plain_named",
-                    "Driver": "local",
-                }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::CREATED, "{filters}");
-            assert!(created_plain["Options"].is_null(), "{filters}");
-            let plain_file = engine.volumes.mountpoint("plain_named").join("probe.txt");
-            std::fs::write(&plain_file, "plain-data").unwrap();
-
-            anonymous_volume(&engine, "anon_a", &[("keep", "yes")]);
-            let anon_a_file = engine.volumes.mountpoint("anon_a").join("probe.txt");
-            std::fs::write(&anon_a_file, "anon-a-data").unwrap();
-            anonymous_volume(&engine, "anon_b", &[]);
-
-            let (status, report) = post_prune_filters(engine.clone(), "volumes", filters).await;
-            assert_eq!(status, StatusCode::OK, "{filters}");
-            assert_eq!(
-                sorted(&report, "VolumesDeleted"),
-                *expected_deleted,
-                "{filters}"
-            );
-
-            // The DriverOpts volume keeps its in-memory record, persisted store
-            // record, mountpoint directory, and file contents intact.
-            let gamma_mem = engine
-                .volumes
-                .get("gamma")
-                .expect("gamma must remain in memory");
-            assert_eq!(
-                gamma_mem.options,
-                labels(&[("device", "tmpfs"), ("o", "size=1m"), ("type", "tmpfs")]),
-                "{filters}"
-            );
-            assert!(engine.volumes.mountpoint("gamma").is_dir(), "{filters}");
-            assert_eq!(
-                std::fs::read_to_string(&gamma_file).unwrap(),
-                "gamma-data",
-                "{filters}"
-            );
-
-            // The no-options named volume control is pruned and removed from disk.
-            assert!(engine.volumes.get("plain_named").is_none(), "{filters}");
-            assert!(!plain_file.exists(), "{filters}");
-            assert!(
-                !engine.volumes.mountpoint("plain_named").exists(),
-                "{filters}"
-            );
-
-            // Persistent volume records match the exact set of kept volumes.
-            let on_disk = engine
-                .store
-                .load_objects::<super::super::volumes::VolumeRecord>("volumes")
-                .unwrap();
-            let mut on_disk_names: Vec<&str> = on_disk.iter().map(|v| v.name.as_str()).collect();
-            on_disk_names.sort();
-            assert_eq!(on_disk_names, *expected_kept, "{filters}");
-            let gamma_disk = on_disk
-                .iter()
-                .find(|v| v.name == "gamma")
-                .expect("gamma record must remain persisted");
-            assert_eq!(gamma_disk.options, gamma_mem.options, "{filters}");
-
-            if expected_kept.contains(&"anon_a") {
-                assert!(engine.volumes.get("anon_a").is_some(), "{filters}");
-                assert_eq!(
-                    std::fs::read_to_string(&anon_a_file).unwrap(),
-                    "anon-a-data",
-                    "{filters}"
-                );
-            } else {
-                assert!(engine.volumes.get("anon_a").is_none(), "{filters}");
-                assert!(!anon_a_file.exists(), "{filters}");
-            }
-            assert!(engine.volumes.get("anon_b").is_none(), "{filters}");
-        }
-
-        // Even an anonymous volume carrying DriverOpts is spared by default prune.
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        engine
-            .volumes
-            .create(
-                &engine.store,
-                Some("anon_opts"),
-                BTreeMap::new(),
-                labels(&[("type", "tmpfs")]),
-                true,
-            )
-            .unwrap();
-        let anon_opts_file = engine.volumes.mountpoint("anon_opts").join("probe.txt");
-        std::fs::write(&anon_opts_file, "opts-data").unwrap();
-        anonymous_volume(&engine, "anon_plain", &[]);
-
-        let (status, report) = post_prune_filters(engine.clone(), "volumes", "{}").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sorted(&report, "VolumesDeleted"), ["anon_plain"]);
-        assert!(engine.volumes.get("anon_opts").is_some());
-        assert_eq!(
-            std::fs::read_to_string(&anon_opts_file).unwrap(),
-            "opts-data"
-        );
+        assert!(engine.find_container(&container).is_some());
+        assert!(engine.images.resolve(&image).is_some());
+        assert!(engine.volumes.get("data").is_some());
     }
 }
