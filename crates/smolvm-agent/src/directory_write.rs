@@ -13,7 +13,8 @@ use std::{
 };
 
 pub(crate) struct Session {
-    archive: tempfile::NamedTempFile,
+    /// Unnamed, so nothing is left on the disk if the machine dies.
+    archive: File,
     root: IoRoot,
     destination: String,
     received: u64,
@@ -26,9 +27,7 @@ impl Session {
     ) -> Result<Self, AgentResponse> {
         let destination = crate::normalize_guest_path(destination)?;
         let root = IoRoot::resolve(target)?;
-        let archive = tempfile::Builder::new()
-            .prefix(".smol-directory-upload-")
-            .tempfile_in(crate::storage::archive_scratch_dir())
+        let archive = tempfile::tempfile_in(crate::storage::archive_scratch_dir())
             .map_err(|e| AgentResponse::error(e.to_string(), error_codes::FILE_IO_FAILED))?;
         Ok(Self {
             archive,
@@ -49,7 +48,8 @@ impl Session {
 
     pub(crate) fn finish(mut self, client: Option<RawFd>) -> Result<(), String> {
         self.archive.flush().map_err(|e| e.to_string())?;
-        let file = self.archive.reopen().map_err(|e| e.to_string())?;
+        self.archive.rewind().map_err(|e| e.to_string())?;
+        let file = self.archive;
         let owner = crate::workload_owner(&self.root);
         match self.root.namespace() {
             GuestNs::Container(namespace) => {
@@ -364,16 +364,15 @@ mod tests {
     }
 
     #[test]
-    fn dropped_upload_removes_staging_without_touching_destination() {
+    fn an_unfinished_upload_has_no_staging_name_and_leaves_the_destination_alone() {
+        use std::os::unix::fs::MetadataExt as _;
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("chosen");
         let mut session =
             Session::begin(destination.to_str().unwrap(), Some(&WorkloadTarget::Vm)).unwrap();
-        let staging = session.archive.path().to_path_buf();
         session.write(b"partial archive").unwrap();
-        assert!(staging.exists());
+        assert_eq!(session.archive.metadata().unwrap().nlink(), 0);
         drop(session);
-        assert!(!staging.exists());
         assert!(!destination.exists());
     }
 

@@ -53,6 +53,7 @@ fn ensure_storage_mounted() -> bool {
             // Before anything reads /workspace: a pack made with
             // --include-workspace seeds it onto this (fresh) storage disk.
             storage::seed_workspace_from_pack();
+            storage::remove_interrupted_uploads();
         } else {
             boot_log(
                 "ERROR",
@@ -3520,6 +3521,7 @@ fn create_staging_file(
         ));
         match std::fs::OpenOptions::new()
             .create_new(true)
+            .read(true)
             .write(true)
             .open(&path)
         {
@@ -3961,8 +3963,9 @@ struct WriteSession {
     /// VM namespace (`None` when a running container was already selected at
     /// `FileWriteBegin`).
     target: Option<std::path::PathBuf>,
-    /// Staging file we append to; renamed to `target` or piped into the
-    /// container on done.
+    /// Staging file we append to; renamed to `target` on done. Empty when the
+    /// upload is staged on the scratch disk to be piped into the container:
+    /// that file has no name, so nothing is left if the machine dies.
     tmp_path: std::path::PathBuf,
     /// Handle we keep open for the lifetime of the session.
     tmp_file: std::fs::File,
@@ -3996,17 +3999,19 @@ impl WriteSession {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let dir = match &target {
+        let (tmp_path, tmp_file) = match &target {
             Some(target) => {
                 let parent = target.parent().unwrap_or(std::path::Path::new(""));
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
                 }
-                parent.to_path_buf()
+                create_staging_file(parent, &file_name)?
             }
-            None => storage::archive_scratch_dir(),
+            None => (
+                std::path::PathBuf::new(),
+                tempfile::tempfile_in(storage::archive_scratch_dir())?,
+            ),
         };
-        let (tmp_path, tmp_file) = create_staging_file(&dir, &file_name)?;
         Ok(Self {
             guest_path,
             target,
@@ -4041,6 +4046,21 @@ impl WriteSession {
             ));
         }
         self.bytes_written = new_total;
+        Ok(())
+    }
+
+    /// Copy an unnamed scratch upload into a named staging file in `target`'s
+    /// directory.
+    fn restage_beside(&mut self, target: &std::path::Path) -> std::io::Result<()> {
+        let file_name = target.file_name().unwrap_or_default().to_string_lossy();
+        let dir = target.parent().unwrap_or(std::path::Path::new(""));
+        std::io::Seek::rewind(&mut self.tmp_file)?;
+        let (path, mut file) = create_staging_file(dir, &file_name)?;
+        // Named from here on, so Drop removes it if the copy fails.
+        self.tmp_path = path;
+        std::io::copy(&mut self.tmp_file, &mut file)?;
+        file.sync_all()?;
+        self.tmp_file = file;
         Ok(())
     }
 
@@ -4088,19 +4108,16 @@ impl WriteSession {
         // container's mount namespace. The staged bytes are piped, never
         // re-buffered.
         if let nsfile::GuestNs::Container(ns) = self.root.namespace() {
-            let mut staged = match std::fs::File::open(&self.tmp_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    return AgentResponse::error(
-                        format!("failed to reopen staging file: {}", e),
-                        error_codes::FILE_IO_FAILED,
-                    );
-                }
-            };
+            if let Err(e) = std::io::Seek::rewind(&mut self.tmp_file) {
+                return AgentResponse::error(
+                    format!("failed to rewind staging file: {}", e),
+                    error_codes::FILE_IO_FAILED,
+                );
+            }
             // Session Drop still cleans the staging file.
             return match ns.write_reader(
                 &self.guest_path,
-                &mut staged,
+                &mut self.tmp_file,
                 self.mode,
                 self.uid,
                 self.gid,
@@ -4133,6 +4150,16 @@ impl WriteSession {
         };
         if let Err(resp) = ensure_parent_dir(&target) {
             return resp;
+        }
+        // The container this was staged for has stopped: give the upload a
+        // named copy beside the target to rename.
+        if self.tmp_path.as_os_str().is_empty() {
+            if let Err(e) = self.restage_beside(&target) {
+                return AgentResponse::error(
+                    format!("failed to stage {}: {}", target.display(), e),
+                    error_codes::FILE_IO_FAILED,
+                );
+            }
         }
         // Disarm Drop before rename; if the rename fails we'll
         // re-arm below by restoring the path.
@@ -12315,7 +12342,7 @@ mod tests {
         // When a workload container is running, WriteSession::open is called
         // with `target: None` so incoming chunks stage on scratch rather than
         // creating directories or resolving symlinks in the agent's namespace.
-        let session = WriteSession::open(
+        let mut session = WriteSession::open(
             "/mnt/ram/large.bin".into(),
             None,
             Some(0o644),
@@ -12331,13 +12358,22 @@ mod tests {
             !merged.join("mnt").exists(),
             "container-targeted staging must not create parent dirs in the VM overlay"
         );
-        let tmp_path = session.tmp_path.clone();
-        assert!(tmp_path.exists());
-        drop(session);
         assert!(
-            !tmp_path.exists(),
-            "Drop must clean up scratch staging file"
+            session.tmp_path.as_os_str().is_empty(),
+            "a scratch upload must have no name to leave behind"
         );
+
+        // With no container left to pipe into, the upload still lands whole.
+        session.write_chunk(b"0123456789abcdef").unwrap();
+        let resp = session.finalize();
+        assert!(matches!(resp, AgentResponse::Ok { .. }), "{resp:?}");
+        drop(session);
+        let dir = merged.join("mnt/ram");
+        assert_eq!(
+            std::fs::read(dir.join("large.bin")).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(staging_files_in(&dir).is_empty());
     }
 
     #[test]
