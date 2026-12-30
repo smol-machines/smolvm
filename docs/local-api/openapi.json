@@ -1045,6 +1045,9 @@
           "404": {
             "description": "Machine not found"
           },
+          "409": {
+            "description": "The machine's disk is full"
+          },
           "500": {
             "description": "Write failed"
           }
