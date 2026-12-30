@@ -97,10 +97,11 @@ struct Launch {
     storage: PathBuf,
     roots: Vec<PathBuf>,
     child: Option<ProcessIdentity>,
-    /// This boot is the CLI `machine start` that will run the machine's
-    /// unfinished `--init` commands. Boot admission records the child as the
-    /// CLI init owner before the VM comes up.
-    #[serde(default)]
+    /// Development-only read compatibility for tickets written by the branch
+    /// that first carried this marker. It is intentionally never serialized:
+    /// released smolvm versions deny unknown fields in this admission row.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
     cli_init: bool,
     #[serde(default, skip_serializing_if = "Purpose::is_boot")]
     purpose: Purpose,
@@ -452,26 +453,7 @@ impl SmolvmDb {
         exclusive_paths: &[PathBuf],
     ) -> Result<LaunchReservation> {
         let review = LaunchReview::capture(self, provisional.as_ref().map(|r| r.name.as_str()))?;
-        self.reserve_reviewed_vm_launch(
-            &review,
-            provisional,
-            storage,
-            roots,
-            exclusive_paths,
-            false,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reserve_vm_launch_for_cli_init(
-        &self,
-        provisional: Option<VmRecord>,
-        storage: &Path,
-        roots: &[PathBuf],
-        exclusive_paths: &[PathBuf],
-    ) -> Result<LaunchReservation> {
-        let review = LaunchReview::capture(self, provisional.as_ref().map(|r| r.name.as_str()))?;
-        self.reserve_reviewed_vm_launch(&review, provisional, storage, roots, exclusive_paths, true)
+        self.reserve_reviewed_vm_launch(&review, provisional, storage, roots, exclusive_paths)
     }
 
     pub(crate) fn reserve_reviewed_vm_launch(
@@ -481,7 +463,6 @@ impl SmolvmDb {
         storage: &Path,
         roots: &[PathBuf],
         exclusive_paths: &[PathBuf],
-        cli_init: bool,
     ) -> Result<LaunchReservation> {
         let name = provisional.as_ref().map(|record| record.name.as_str());
         review.check_name(name)?;
@@ -582,7 +563,7 @@ impl SmolvmDb {
                 storage,
                 roots,
                 child: None,
-                cli_init,
+                cli_init: false,
                 purpose: Purpose::Boot,
                 exclusive_paths,
             };
@@ -705,8 +686,16 @@ impl SmolvmDb {
         })
     }
 
-    /// Called only by the mandatory owned-boot entry point, before VM setup.
+    /// Called by tests and non-CLI boot paths that do not run unfinished init.
+    #[cfg(test)]
     pub(crate) fn admit_vm_boot(&self, token: &str) -> Result<()> {
+        self.admit_vm_boot_with_cli_init(token, false)
+    }
+
+    /// Called only by the mandatory owned-boot entry point, before VM setup.
+    /// The CLI-init marker travels in the transient boot config, not in the
+    /// persisted admission row, so older releases can still read that row.
+    pub(crate) fn admit_vm_boot_with_cli_init(&self, token: &str, cli_init: bool) -> Result<()> {
         // A transfer's exclusive gate and this transaction establish one order
         // for revoking pending tickets versus registering an executing helper.
         let _gate = self.transfer_gate(false)?;
@@ -752,7 +741,7 @@ impl SmolvmDb {
                 // admitted, before the VM finishes coming up. Recording it here
                 // means an interruption during boot leaves the same ownership a
                 // later start can recognize as an orphaned CLI init.
-                if launch.cli_init && !record.init.is_empty() && !record.init_completed {
+                if cli_init && !record.init.is_empty() && !record.init_completed {
                     record.cli_init_owner = Some((child.pid, child.start));
                 }
                 record.engine_build = Some(crate::ENGINE_BUILD.to_owned());

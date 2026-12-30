@@ -65,7 +65,7 @@ fn stale_settings_cannot_prepare_boot_or_update_an_identical_replacement() {
         .reserve_reviewed_vm_preparation(&review, Some("web"), &disk, &[])
         .is_err());
     assert!(db
-        .reserve_reviewed_vm_launch(&review, Some(record.clone()), &disk, &[], &[], false)
+        .reserve_reviewed_vm_launch(&review, Some(record.clone()), &disk, &[], &[])
         .is_err());
     assert!(db
         .update_reviewed_vm(&review, "web", |_| panic!("must not touch replacement"))
@@ -84,7 +84,7 @@ fn stale_settings_cannot_prepare_boot_or_update_an_identical_replacement() {
         .unwrap();
     drop(preparation);
     let ticket = db
-        .reserve_reviewed_vm_launch(&current, Some(record), &disk, &[], &[], false)
+        .reserve_reviewed_vm_launch(&current, Some(record), &disk, &[], &[])
         .unwrap();
     ticket.review().unwrap().validate(&db).unwrap();
 }
@@ -95,7 +95,7 @@ fn deleted_or_previously_absent_reviews_cannot_adopt_a_new_machine() {
     let existing = LaunchReview::from_record(&record).unwrap();
     db.remove_vm("web").unwrap();
     assert!(db
-        .reserve_reviewed_vm_launch(&existing, Some(record.clone()), &disk, &[], &[], false)
+        .reserve_reviewed_vm_launch(&existing, Some(record.clone()), &disk, &[], &[])
         .is_err());
     assert!(db.get_vm("web").unwrap().is_none());
     let absent = LaunchReview::capture(&db, Some("web")).unwrap();
@@ -104,11 +104,11 @@ fn deleted_or_previously_absent_reviews_cannot_adopt_a_new_machine() {
         .reserve_reviewed_vm_preparation(&absent, Some("web"), &disk, &[])
         .is_err());
     assert!(db
-        .reserve_reviewed_vm_launch(&absent, Some(record.clone()), &disk, &[], &[], false)
+        .reserve_reviewed_vm_launch(&absent, Some(record.clone()), &disk, &[], &[])
         .is_err());
     db.remove_vm("web").unwrap();
     let ticket = db
-        .reserve_reviewed_vm_launch(&absent, Some(record), &disk, &[], &[], false)
+        .reserve_reviewed_vm_launch(&absent, Some(record), &disk, &[], &[])
         .unwrap();
     assert!(absent.validate(&db).is_err());
     ticket.review().unwrap().validate(&db).unwrap();
@@ -137,7 +137,7 @@ fn a_review_cannot_cross_databases_even_with_copied_row_identities() {
         .unwrap();
     let review = LaunchReview::from_record(&record).unwrap();
     assert!(other
-        .reserve_reviewed_vm_launch(&review, Some(record), &disk, &[], &[], false)
+        .reserve_reviewed_vm_launch(&review, Some(record), &disk, &[], &[])
         .is_err());
     review.validate(&db).unwrap();
 }

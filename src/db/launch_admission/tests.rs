@@ -729,12 +729,44 @@ fn boot_admission_records_the_vm_process_as_cli_init_owner() {
     let (_root, db, storage, mut record) = fixture();
     record.init = vec!["touch /root/setup-done".to_string()];
     let launch = db
-        .reserve_vm_launch_for_cli_init(Some(record), &storage, &[], &[])
+        .reserve_vm_launch(Some(record), &storage, &[], &[])
         .unwrap();
-    db.admit_vm_boot(&launch.ticket.token).unwrap();
+    db.admit_vm_boot_with_cli_init(&launch.ticket.token, true)
+        .unwrap();
     let stored = db.get_vm("web").unwrap().unwrap();
     assert_eq!(stored.cli_init_owner, stored.pid.zip(stored.pid_start_time));
     assert!(stored.cli_init_owner.is_some());
+}
+
+#[test]
+fn cli_init_marker_is_not_persisted_in_the_shared_admission_row() {
+    let (_root, db, storage, record) = fixture();
+    let launch = db
+        .reserve_vm_launch(Some(record), &storage, &[], &[])
+        .unwrap();
+    db.admit_vm_boot_with_cli_init(&launch.ticket.token, true)
+        .unwrap();
+
+    let data = db
+        .with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT data FROM vm_launch_admission WHERE token = ?1",
+                [&launch.ticket.token],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .db_err("read boot admission row")
+        })
+        .unwrap();
+    let json = String::from_utf8(data.clone()).unwrap();
+    assert!(!json.contains("cli_init"));
+    assert!(!decode(&data).unwrap().cli_init);
+
+    // Rows written by the intermediate branch build remain readable by the
+    // fixed build, even though the marker is no longer written.
+    let mut legacy: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    legacy["cli_init"] = serde_json::Value::Bool(true);
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    assert!(decode(&legacy).unwrap().cli_init);
 }
 
 #[test]
@@ -746,9 +778,10 @@ fn boot_admission_with_completed_or_absent_init_does_not_claim_cli_init_owner() 
     record.init = vec!["touch /root/setup-done".to_string()];
     record.init_completed = true;
     let launch = db
-        .reserve_vm_launch_for_cli_init(Some(record), &storage, &[], &[])
+        .reserve_vm_launch(Some(record), &storage, &[], &[])
         .unwrap();
-    db.admit_vm_boot(&launch.ticket.token).unwrap();
+    db.admit_vm_boot_with_cli_init(&launch.ticket.token, true)
+        .unwrap();
     assert_eq!(db.get_vm("web").unwrap().unwrap().cli_init_owner, None);
     drop(launch);
 

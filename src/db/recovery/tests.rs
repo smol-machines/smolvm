@@ -239,7 +239,7 @@ fn recovery_reviews_competing_owners_of_disks_outside_the_runtime_directory() {
             fs::write(&disk, b"external disk").unwrap();
             let review = LaunchReview::from_record(&record).unwrap();
             let launch = db
-                .reserve_reviewed_vm_launch(&review, Some(record.clone()), &disk, &[], &[], false)
+                .reserve_reviewed_vm_launch(&review, Some(record.clone()), &disk, &[], &[])
                 .unwrap();
             // Register this isolated test process without starting a VMM. The
             // reservation's file ownership is the same as an admitted helper's.
@@ -302,7 +302,7 @@ fn another_machine_sharing_a_folder_that_contains_the_runtime_does_not_block_con
                 .starts_with(home.canonicalize().unwrap()));
             let review = LaunchReview::from_record(&sharer).unwrap();
             let launch = db
-                .reserve_reviewed_vm_launch(&review, Some(sharer), &disk, &[home], &[], false)
+                .reserve_reviewed_vm_launch(&review, Some(sharer), &disk, &[home], &[])
                 .unwrap();
             db.admit_vm_boot(&launch.ticket.token).unwrap();
 

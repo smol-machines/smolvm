@@ -4683,7 +4683,6 @@ impl AgentManager {
                 .map(|mount| mount.source.clone())
                 .collect::<Vec<_>>(),
             &exclusive_paths,
-            features.cli_init,
         )?;
         *self.launch_review.lock().unwrap_or_else(|e| e.into_inner()) = launch.review()?;
         if let Some(snapshot) = features.snapshot_dir.as_deref() {
@@ -5076,6 +5075,7 @@ impl AgentManager {
         // Write boot config to a file the subprocess will read
         let config = BootConfig {
             startup_ticket: Some(launch.ticket.clone()),
+            cli_init: features.cli_init,
             rootfs_path: self.rootfs_path(),
             storage_disk_path: self.storage_disk.path().to_path_buf(),
             overlay_disk_path: self.overlay_disk.path().to_path_buf(),
