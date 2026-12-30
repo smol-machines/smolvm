@@ -100,10 +100,10 @@ impl Filters {
 
 /// One label filter against a label set.
 pub(crate) fn label_matches(filter: &str, labels: &BTreeMap<String, String>) -> bool {
-    if let Some((k, v)) = filter.split_once("!=") {
-        return labels.get(k).map(|have| have != v).unwrap_or(true);
+    match filter.split_once("!=") {
+        Some((k, v)) if !k.contains('=') => labels.get(k).is_none_or(|have| have != v),
+        _ => carries(filter, labels),
     }
-    carries(filter, labels)
 }
 
 /// Whether `labels` has the `key`, or the `key=value`, that `filter` names.
@@ -336,6 +336,32 @@ mod tests {
         labels.insert("com.docker.compose.oneoff".into(), "False".into());
         assert!(f.labels_match("label", &labels));
         assert!(label_matches("x!=1", &labels));
+    }
+
+    #[test]
+    fn label_value_with_a_literal_not_equal_requires_the_key() {
+        let f = Filters::parse(Some(r#"{"label":{"rule=env!=prod":true}}"#)).unwrap();
+        let labels = BTreeMap::from([("rule".into(), "env!=prod".into())]);
+
+        assert!(f.labels_match("label", &labels));
+        assert!(!f.labels_match("label", &BTreeMap::new()));
+    }
+
+    #[test]
+    fn label_filter_compares_the_entire_value_after_the_first_equals() {
+        let f = Filters::parse(Some(r#"{"label":["rule=!=prod"]}"#)).unwrap();
+        let labels = BTreeMap::from([("rule".into(), "prod".into())]);
+
+        assert!(!f.labels_match("label", &labels));
+    }
+
+    #[test]
+    fn negated_label_filter_can_also_contain_a_literal_not_equal() {
+        let labels = BTreeMap::from([("rule".into(), "env!=prod".into())]);
+
+        assert!(!label_matches("rule!=env!=prod", &labels));
+        assert!(label_matches("rule!=env!=dev", &labels));
+        assert!(label_matches("rule!=env!=prod", &BTreeMap::new()));
     }
 
     #[test]
