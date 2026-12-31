@@ -146,6 +146,43 @@ pub(super) fn restart(record: &smolvm::config::VmRecord) -> Result<(PathBuf, u32
     Ok((bundle, budget_gib(mib)?))
 }
 
+/// Have the guest move its CUDA processes' memory off the GPU (`save`) or back
+/// (`restore`). A running machine only gives up the device once nothing in it
+/// holds GPU memory.
+pub(super) fn move_state(
+    runtime: &smolvm::embedded::EmbeddedRuntime,
+    name: &str,
+    action: &str,
+) -> Result<()> {
+    let command = ["init", "gpu-state", action]
+        .iter()
+        .enumerate()
+        .map(|(i, part)| match i {
+            0 | 1 => format!("/opt/smolvm-nvidia/{part}"),
+            _ => (*part).to_owned(),
+        })
+        .collect();
+    let options = smolvm::embedded::ExecOptions {
+        user: Some("0:0".into()),
+        workdir: Some("/".into()),
+        timeout: Some(std::time::Duration::from_secs(600)),
+        ..Default::default()
+    };
+    runtime.connect_machine(name)?;
+    let (code, _, stderr) = runtime.exec_with_options(name, command, options)?;
+    match code {
+        0 => Ok(()),
+        // An image without glibc cannot load the driver either, and a machine
+        // started by an older release has no helper: the pause itself then
+        // refuses a GPU that is still in use.
+        127 => Ok(()),
+        _ => Err(Error::agent(
+            &format!("{action} GPU memory"),
+            String::from_utf8_lossy(&stderr).trim().to_owned(),
+        )),
+    }
+}
+
 pub(super) fn prepare(
     cmd: &RunCmd,
     params: &mut super::vm_common::CreateVmParams,

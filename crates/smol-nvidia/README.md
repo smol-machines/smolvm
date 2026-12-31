@@ -71,20 +71,22 @@ buffer can use the remaining pin budget. Every page counts toward the
 budget, including partial pages. Rebuild the guest kernel, broker and
 VMM together.
 
-### Cooperative pause on a single R620 GPU
+### Pause on a single R620 GPU
 
-Protocol 31 supports pausing a trusted CUDA VM on Linux x86-64 and
-resuming it on the same host. The application must coordinate the pause.
-Reserve enough guest RAM for a copy of the GPU allocations.
+`smolvm machine pause --name NAME` saves a trusted CUDA VM on Linux x86-64
+and `smolvm machine resume --cuda --name NAME` continues it on the same
+host, with the original driver bundle and memory budget. Applications need no
+changes. Give the VM enough RAM for a copy of its GPU allocations.
 
-1. In the guest, synchronize work, call `cuCheckpointProcessLock` and
-   `cuCheckpointProcessCheckpoint`, then wait for a resume signal.
-   All GPU clients must release their handles before the VM can pause.
-2. Run `smolvm machine pause --name NAME` on the host.
-3. Run `smolvm machine resume --cuda --name NAME` with the original
-   driver bundle and memory budget, then signal the guest.
-4. In the guest, call `cuCheckpointProcessRestore` and
-   `cuCheckpointProcessUnlock` before continuing CUDA work.
+Pausing runs `gpu-state save` from the bundle in the guest. It waits for
+submitted work, then moves the memory of each CUDA process into guest RAM
+with NVIDIA's checkpoint API. Resuming runs `gpu-state restore`. If anything
+still holds the device, the pause is refused and the processes get their GPU
+memory back. A failed restore can be retried by resuming again.
+
+An application can also save itself with `cuCheckpointProcessLock` and
+`cuCheckpointProcessCheckpoint`. Such a process stays saved after a resume
+until it restores itself.
 
 See `tests/cuda-device/checkpoint.c` for the handshake. GPU VM branching,
 portable export and migration remain unsupported.

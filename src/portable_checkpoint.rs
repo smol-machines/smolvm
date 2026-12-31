@@ -2415,7 +2415,7 @@ fn validated_capture_source(
         let reply = crate::agent::fork::control_socket_cmd(&socket, "NVIDIA_PAUSE_READY")?;
         if reply.trim() != "OK idle" {
             return Err(Error::agent_conflict("pause machine",
-                "virtual GPU busy or unsupported. Checkpoint CUDA in the guest and close all GPU handles before pausing"));
+                "virtual GPU busy or unsupported. Something in the machine still holds the GPU, for example a monitoring tool. Close it, then pause again"));
         }
     } else {
         vm.require_snapshot_capable_device()?;

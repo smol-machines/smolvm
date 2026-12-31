@@ -27,6 +27,8 @@ host_cc=(cc)
 if [[ -n ${LINUX_GLIBC:-} ]]; then
     host_cc=(zig cc -target "x86_64-linux-gnu.$LINUX_GLIBC")
 fi
+# Runs inside the guest image, next to the driver library, which needs glibc too.
+"${host_cc[@]}" -O2 -s -Wall -Wextra -Werror native/gpu-state.c -ldl -o "$dest/gpu-state"
 for major in 570 620; do
     "${host_cc[@]}" -O2 -s -Wall -Wextra -Werror -DSMOLNV_SUPERVISED \
         -DSMOLNV_DRIVER_MAJOR="$major" native/broker.c -o "$dest/broker-$major"

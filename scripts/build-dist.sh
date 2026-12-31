@@ -776,7 +776,7 @@ rm -f "smolvm-*.tar.gz"
 if [[ "$(uname -s)" == "Linux" && -n "${LINUX_GLIBC:-}" ]]; then
     floor_files=("$DIST_DIR/smolvm-bin")
     if [[ "$PLATFORM" == linux-x86_64 ]]; then
-        floor_files+=("$DIST_DIR/lib/nvidia/libkrun.so.2" "$DIST_DIR/lib/libkrunfw.so.5" "$DIST_DIR"/lib/nvidia/broker-*)
+        floor_files+=("$DIST_DIR/lib/nvidia/libkrun.so.2" "$DIST_DIR/lib/libkrunfw.so.5" "$DIST_DIR"/lib/nvidia/broker-* "$DIST_DIR/lib/nvidia/gpu-state")
     fi
     for f in "$DIST_DIR/containerd-shim-smolvm-v2" "$DIST_DIR/smol-bin" "$DIST_DIR"/lib/libkrun.so* \
         "$DIST_DIR"/lib/libvirglrenderer.so* "$DIST_DIR"/lib/libepoxy.so* "$DIST_DIR/lib/virgl_render_server"; do

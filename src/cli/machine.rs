@@ -8065,7 +8065,28 @@ pub struct PauseCmd {
 
 impl PauseCmd {
     pub fn run(self) -> smolvm::Result<()> {
-        smolvm::embedded::EmbeddedRuntime::new()?.pause_machine(&self.name)?;
+        let runtime = smolvm::embedded::EmbeddedRuntime::new()?;
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        let gpu = smolvm::db::SmolvmDb::open()?
+            .get_vm(&self.name)?
+            .is_some_and(|r| {
+                r.has_virtual_nvidia_device()
+                    && r.paused_checkpoint.is_none()
+                    && r.is_process_alive()
+            });
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        if gpu {
+            super::cuda_device::move_state(&runtime, &self.name, "save")?;
+        }
+        let paused = runtime.pause_machine(&self.name);
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        if gpu && paused.is_err() {
+            // The machine keeps running, so its processes need the GPU back.
+            if let Err(error) = super::cuda_device::move_state(&runtime, &self.name, "restore") {
+                eprintln!("Warning: {error}");
+            }
+        }
+        paused?;
         // The kept resume inputs publish on a thread of this process; without
         // waiting, the process exits first and every resume extracts.
         smolvm::portable_checkpoint::wait_for_kept_resume_publication();
@@ -8114,7 +8135,8 @@ impl ResumeCmd {
         let paused = smolvm::db::SmolvmDb::open()?
             .get_vm(&self.name)?
             .filter(|record| record.paused_checkpoint.is_some());
-        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
+        let runtime = smolvm::embedded::EmbeddedRuntime::new()?;
+        runtime.resume_machine_with(
             &self.name,
             smolvm::embedded::ResumeOptions {
                 #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
@@ -8132,6 +8154,12 @@ impl ResumeCmd {
                 ..Default::default()
             },
         )?;
+        // Also after a machine that was already running, so that repeating the
+        // command finishes a restore that failed or was interrupted.
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        if self.cuda {
+            super::cuda_device::move_state(&runtime, &self.name, "restore")?;
+        }
         if let Some(record) = paused {
             println!("Machine '{}' resumed", self.name);
             super::machine_credentials::warn_unset(&self.name, &record);

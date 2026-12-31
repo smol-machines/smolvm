@@ -13,7 +13,7 @@ source ./driver.sh
 resolve_nvidia_driver
 # Never reuse a broker across incompatible builds. The versioned directory
 # stays immutable while a running VM has its guest subtree mounted.
-key=$(sha256sum device-init "broker-$NVIDIA_DRIVER_MAJOR" build-device.sh | sha256sum)
+key=$(sha256sum device-init gpu-state "broker-$NVIDIA_DRIVER_MAJOR" build-device.sh | sha256sum)
 key="$NVIDIA_DRIVER_VERSION-${key%% *}"
 mkdir -p -- "$cache"
 if [[ ! -d $cache/$key ]]; then
