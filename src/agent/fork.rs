@@ -4674,6 +4674,56 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
 /// `vm_exec` errors or exits non-zero transiently.
 const REJUVENATE_ATTEMPTS: usize = 3;
 
+/// The marker a failed re-mint leaves when the machine's own disk has no room.
+const REJUVENATE_DISK_FULL: &str = "disk-full";
+
+/// What a branch or restore of a machine with a full disk is told. The control
+/// plane recognises it by its first words.
+const MACHINE_DISK_FULL: &str = "the machine's disk is full, so its copy could not be given an \
+     identity of its own; free some space in the machine and try again";
+
+/// Shell that names a full disk as the reason a re-mint failed. A shell builtin
+/// whose write fails exits 1 and says nothing, so on failure this writes one
+/// block where the identity files live and leaves [`REJUVENATE_DISK_FULL`] when
+/// the disk refuses it. The script's exit status is kept.
+fn rejuvenation_full_disk_trap(root: &str) -> String {
+    format!(
+        "trap 'S=$?; if [ \"$S\" -ne 0 ]; then \
+             W=$(dd if=/dev/zero of={root}/etc/.smolvm-space bs=4096 count=1 2>&1) || true; \
+             rm -f {root}/etc/.smolvm-space; \
+             case \"$W\" in *\"No space left\"*) echo rejuvenate-stage={REJUVENATE_DISK_FULL} >&2 ;; esac; \
+         fi; exit \"$S\"' EXIT; "
+    )
+}
+
+/// Why one re-mint attempt failed.
+#[derive(Debug, PartialEq, Eq)]
+enum RejuvenateError {
+    /// The machine's own disk is full, which another attempt does not change.
+    DiskFull,
+    Failed(String),
+}
+
+impl std::fmt::Display for RejuvenateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DiskFull => f.write_str(MACHINE_DISK_FULL),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// The failure behind a re-mint that exited `code`, from what it reported.
+fn rejuvenation_exit_error(code: i32, stderr: &[u8]) -> RejuvenateError {
+    if stage_reported(stderr, REJUVENATE_DISK_FULL) {
+        return RejuvenateError::DiskFull;
+    }
+    RejuvenateError::Failed(format!(
+        "re-mint script exited {code}: {}",
+        String::from_utf8_lossy(stderr).trim()
+    ))
+}
+
 /// How long one re-mint may run. The agent enforces it: a VM exec runs in its
 /// own session and the whole group is killed at the deadline.
 ///
@@ -4985,8 +5035,10 @@ fn build_rejuvenation_script(
              fi; "
         )
     };
+    let full_disk_trap = rejuvenation_full_disk_trap(&root);
     format!(
         "set -e; \
+         {full_disk_trap}\
          echo 'rejuvenate-stage=overlay' >&2; \
          {require_root}\
          echo 'rejuvenate-stage=clock' >&2; \
@@ -5096,7 +5148,10 @@ pub fn rejuvenate_clone_with(clone: &str, record: &VmRecord, keep_machine_id: bo
                     error = %e,
                     "clone rejuvenation attempt failed"
                 );
-                last_err = e;
+                if e == RejuvenateError::DiskFull {
+                    return Err(Error::agent_conflict("rejuvenate clone", e.to_string()));
+                }
+                last_err = e.to_string();
                 if attempt < REJUVENATE_ATTEMPTS {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
@@ -5159,9 +5214,9 @@ fn rejuvenate_once(
     seed: &str,
     record: &VmRecord,
     keep_machine_id: bool,
-) -> std::result::Result<(), String> {
-    let mut client =
-        AgentClient::connect_with_retry(sock).map_err(|e| format!("agent connect: {e}"))?;
+) -> std::result::Result<(), RejuvenateError> {
+    let mut client = AgentClient::connect_with_retry(sock)
+        .map_err(|e| RejuvenateError::Failed(format!("agent connect: {e}")))?;
     // Capture after connection backoff and rebuild on every outer attempt. This
     // keeps the Linux/KVM correction within the exec round-trip of host time
     // instead of reusing an epoch made stale by retries. Other hosts pass zero:
@@ -5196,11 +5251,8 @@ fn rejuvenate_once(
             }
             Ok(())
         }
-        Ok((code, _, stderr)) => Err(format!(
-            "re-mint script exited {code}: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        )),
-        Err(e) => Err(format!("exec: {e}")),
+        Ok((code, _, stderr)) => Err(rejuvenation_exit_error(code, &stderr)),
+        Err(e) => Err(RejuvenateError::Failed(format!("exec: {e}"))),
     }
 }
 
@@ -7750,6 +7802,53 @@ tmpfs /tmp tmpfs rw 0 0
         assert!(!script.contains("timeout"), "{script}");
         assert!(!script.contains("nohup"), "{script}");
         assert!(!script.contains(" & "), "{script}");
+    }
+
+    /// A write that fails for want of space ends the script with exit 1 and no
+    /// reason; the machine's owner has to be told which it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_re_mint_that_fails_on_a_full_disk_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = |dd: &str, body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("etc")).unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::write(bin.join("dd"), format!("#!/bin/sh\n{dd}\n")).unwrap();
+            std::fs::set_permissions(bin.join("dd"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let trap = rejuvenation_full_disk_trap(dir.path().to_str().unwrap());
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("set -e; {trap}{body}")])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            let left = dir.path().join("etc/.smolvm-space").exists();
+            assert!(!left, "nothing is left behind");
+            (out.status.code().unwrap(), out.stderr)
+        };
+        let full = "echo 'dd: error writing: No space left on device' >&2; exit 1";
+
+        let (code, said) = run(full, "false; true");
+        assert_eq!(code, 1);
+        assert_eq!(
+            rejuvenation_exit_error(code, &said),
+            RejuvenateError::DiskFull
+        );
+        // Another failure keeps its own status and reason.
+        let (code, said) = run("exit 0", "echo 'no ssh-keygen' >&2; exit 42");
+        assert_eq!(
+            rejuvenation_exit_error(code, &said),
+            RejuvenateError::Failed("re-mint script exited 42: no ssh-keygen".into())
+        );
+        // A re-mint that worked is not probed.
+        let (code, said) = run(full, "true");
+        assert_eq!((code, said.as_slice()), (0, &b""[..]));
+
+        let script =
+            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &image_record(), false);
+        assert!(script.contains("/merged/etc/.smolvm-space"), "{script}");
     }
 
     #[test]
