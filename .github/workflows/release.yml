@@ -150,7 +150,7 @@ jobs:
           # driver and its closure RUNPATH=$ORIGIN so nothing in the bundle
           # has to be exposed to workloads through LD_LIBRARY_PATH.
           sudo apt-get update
-          sudo apt-get install -y patchelf make patch pkg-config python3
+          sudo apt-get install -y patchelf make patch pkg-config python3 cpio
           chmod +x /tmp/agent/smolvm-agent
           AGENT_BINARY=/tmp/agent/smolvm-agent \
             ./scripts/build-agent-rootfs.sh --arch ${{ matrix.arch }} --no-build-agent
