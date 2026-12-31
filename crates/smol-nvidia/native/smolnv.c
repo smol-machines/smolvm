@@ -3261,10 +3261,10 @@ static int uvm_command(struct session *s, u32 op, void __user *arg)
 				    notifier_slot(i) ||
 				    !target.memory || owner->objects->local[i] != target.memory)
 					continue;
-				if (checkpoint_base(i)) {
+				if (checkpoint_mapped(i)) {
 					if (region.attr.mapping != 2 ||
 					    region.attr.caching != (i == CP_SIGNAL ? 2 : 1) ||
-					    region.base != checkpoint_base(i))
+					    !checkpoint_address(i, region.base))
 						break;
 				} else if (region.attr.mapping == 2 || region.attr.caching) {
 					break;

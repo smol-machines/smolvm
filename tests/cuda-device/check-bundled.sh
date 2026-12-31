@@ -43,6 +43,10 @@ if [[ $(nvidia-smi --query-gpu=driver_version --format=csv,noheader) == 620.* ]]
         -lcuda -o "$root/bin/checkpoint"
     timeout 45 "$root/bin/checkpoint"
     timeout 60 "$dist/smolvm" machine run "${common[@]}" -- /bin/checkpoint
+    # Programs linked at a fixed address occupy part of CUDA's usual range.
+    cc -O2 -no-pie -I"${CUDA_HOME:-/opt/cuda}/include" "$(dirname "$0")/checkpoint.c" \
+        -lcuda -o "$root/bin/checkpoint-fixed"
+    timeout 60 "$dist/smolvm" machine run "${common[@]}" -- /bin/checkpoint-fixed
     # Resume needs an archive for the image layers and a fresh GPU grant.
     mkdir "$work/sync" "$work/archive"
     tar -C "$root" -cf "$work/archive/layer.tar" .

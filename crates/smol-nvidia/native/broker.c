@@ -1341,9 +1341,10 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
           return -1;
         length = span.length;
       }
-      unsigned cp_base = checkpoint_base(slot);
-      if (cp_base ? (tag != RANGE_MAP || base != cp_base || length != checkpoint_bytes(slot))
-                  : base < (1ULL << 32))
+      bool checkpoint = checkpoint_mapped(slot);
+      if (checkpoint ? (tag != RANGE_MAP || !checkpoint_address(slot, base) ||
+                        length != checkpoint_bytes(slot))
+                     : base < (1ULL << 32))
         return -1;
       bool pool = slot < PIN_FIRST && owner->objects->pooled[slot];
       unsigned next = position(&s->ranges, base + 1);
@@ -1374,7 +1375,7 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
       // rely on a later request to repeat the registration permission.
       bool read_only = tag == RANGE_MAP_READ_ONLY ||
                        (pinned_slot(slot) && owner->objects->pin_read_only[slot - PIN_FIRST]);
-      if (cp_base) {
+      if (checkpoint) {
         req.attributes[0].mapping = 2;
         req.attributes[0].caching = slot == CP_SIGNAL ? 2 : 1;
       } else {

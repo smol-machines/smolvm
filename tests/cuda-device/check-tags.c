@@ -63,14 +63,18 @@ int main(void) {
         charged_slot(slot) != (slot == CP_FIFO || slot == CP_USERD) ||
         window_flags(index) != (slot == CP_SIGNAL ? 0xc8000U : LOCAL_CPU_FLAGS))
       return 1;
+    // CUDA's usual first address, and where a program at 0x400000 moves it.
     if (slot != CP_NOTIFY &&
-        (!checkpoint_range(checkpoint_base(slot), profile[16]) ||
-         checkpoint_range(checkpoint_base(slot), profile[16] + 4096) ||
-         checkpoint_range(checkpoint_base(slot) + 1, profile[16])))
+        (!checkpoint_address(slot, 0x200000) || !checkpoint_address(slot, 0xa00000) ||
+         !checkpoint_range(0xa00000, profile[16]) ||
+         checkpoint_range(0xa00000, profile[16] + 4096) ||
+         checkpoint_address(slot, 0) || checkpoint_address(slot, 0xa00001) ||
+         checkpoint_address(slot, 0x100000000ULL) ||
+         checkpoint_address(slot, 0x201000) == (profile[16] == LOCAL_BYTES)))
       return 1;
   }
-  if (checkpoint_range(0, 4096) || checkpoint_range(0x10000, 4096) ||
-      checkpoint_range(0x100200000ULL, LOCAL_BYTES))
+  if (checkpoint_mapped(CP_NOTIFY) || checkpoint_mapped(CP_END) ||
+      checkpoint_range(0, 4096) || checkpoint_range(0x100200000ULL, LOCAL_BYTES))
     return 1;
   _Static_assert(PIN_RUN_BYTES == 13 &&
                  PIN_RUN_BYTES <= sizeof(((struct memory_box *)0)->request),
