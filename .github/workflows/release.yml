@@ -581,12 +581,13 @@ jobs:
           path: ${{ runner.temp }}/built
 
       - name: Save a machine and continue it on older releases
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           bundle="$(mktemp -d "$RUNNER_TEMP/bundle.XXXXXX")"
           tar xzf "$RUNNER_TEMP"/built/smolvm-*-darwin-arm64.tar.gz -C "$bundle"
-          latest="$(gh release view --json tagName --jq '.tagName | ltrimstr("v")')"
+          # The Mac has no gh. This address redirects to the latest release's tag.
+          latest="$(curl -fsSI -o /dev/null -w '%{redirect_url}' --retry 5 \
+            "https://github.com/$GITHUB_REPOSITORY/releases/latest")"
+          latest="${latest##*/v}"
           scripts/check-older-engines.py "$bundle"/*/smolvm "$latest"
 
   # ==========================================================================

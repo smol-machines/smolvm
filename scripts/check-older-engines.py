@@ -9,7 +9,7 @@ its memory, its disk, its still-running process and its network. A cloud goes by
 what the build says when it picks a server, so if the oldest one fails, either
 fix the build or raise OLDEST_ENGINE in crates/smolvm-pack/src/oldest_engine.rs.
 
-Needs a Mac or an x86-64 Linux host with KVM on Intel, and `gh`.
+Needs a Mac or an x86-64 Linux host with KVM on Intel.
 """
 
 import concurrent.futures
@@ -73,9 +73,9 @@ def published(version, into):
     pattern = f"smolvm-{version}-{system}-{arch}.tar.gz"
     directory = os.path.join(into, version)
     os.makedirs(directory)
+    url = f"https://github.com/smol-machines/smolvm/releases/download/v{version}/{pattern}"
     subprocess.run(
-        ["gh", "release", "download", f"v{version}", "-R", "smol-machines/smolvm",
-         "-p", pattern, "-D", directory],
+        ["curl", "-fsSL", "--retry", "5", "-o", os.path.join(directory, pattern), url],
         check=True,
     )
     subprocess.run(["tar", "xzf", os.path.join(directory, pattern), "-C", directory], check=True)
