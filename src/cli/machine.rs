@@ -8076,6 +8076,10 @@ impl PauseCmd {
 
 #[derive(Args, Debug)]
 pub struct ResumeCmd {
+    /// Reattach the original virtual NVIDIA device to a trusted paused machine.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    #[arg(long)]
+    pub cuda: bool,
     #[arg(short = 'n', long, env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: String,
 
@@ -8113,6 +8117,15 @@ impl ResumeCmd {
         smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
             &self.name,
             smolvm::embedded::ResumeOptions {
+                #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+                nvidia: if self.cuda {
+                    paused
+                        .as_ref()
+                        .map(super::cuda_device::restart)
+                        .transpose()?
+                } else {
+                    None
+                },
                 detached: true,
                 external_interceptor,
                 mediated_egress: self.mediated_egress,

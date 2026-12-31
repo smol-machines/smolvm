@@ -84,7 +84,34 @@ static void check_error_status(void) {
   assert(!box->reply[0] && box->reply[1] == bit && box->reply[4] == bit);
 }
 
+static void check_checkpoint_ranges(void) {
+  struct session uvm = {.uvm = 12, .binding = 7};
+  uint32_t status;
+  uint8_t req[33] = {RANGE_CREATE};
+  uint64_t base = checkpoint_base(CP_COMMAND);
+  uint64_t size = checkpoint_bytes(CP_COMMAND) + 4096;
+  memcpy(req + 1, &base, 8);
+  memcpy(req + 9, &size, 8);
+  assert(memory_call(&uvm, req, &status) < 0);
+  size -= 4096;
+  memcpy(req + 9, &size, 8);
+  if (hopper570)
+    assert(memory_call(&uvm, req, &status) < 0);
+  base += 4096;
+  memcpy(req + 1, &base, 8);
+  assert(memory_call(&uvm, req, &status) < 0);
+  req[0] = DYNAMIC_RANGE;
+  base = checkpoint_base(CP_SIGNAL);
+  size = 4096;
+  memcpy(req + 1, &base, 8);
+  memcpy(req + 9, &size, 8);
+  memcpy(req + 17, gpu_uuid, 16);
+  assert(memory_call(&uvm, req, &status) < 0);
+  assert(!uvm.ranges.count && !uvm.reserved_bytes);
+}
+
 int main(void) {
+  check_checkpoint_ranges();
   check_error_status();
   memset(gpu_uuid, 42, sizeof gpu_uuid);
   assert(free_uvm(12, 0x100000000ULL, 0x200000) == 0x68);

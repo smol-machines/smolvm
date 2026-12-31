@@ -71,6 +71,24 @@ buffer can use the remaining pin budget. Every page counts toward the
 budget, including partial pages. Rebuild the guest kernel, broker and
 VMM together.
 
+### Cooperative pause on a single R620 GPU
+
+Protocol 31 supports pausing a trusted CUDA VM on Linux x86-64 and
+resuming it on the same host. The application must coordinate the pause.
+Reserve enough guest RAM for a copy of the GPU allocations.
+
+1. In the guest, synchronize work, call `cuCheckpointProcessLock` and
+   `cuCheckpointProcessCheckpoint`, then wait for a resume signal.
+   All GPU clients must release their handles before the VM can pause.
+2. Run `smolvm machine pause --name NAME` on the host.
+3. Run `smolvm machine resume --cuda --name NAME` with the original
+   driver bundle and memory budget, then signal the guest.
+4. In the guest, call `cuCheckpointProcessRestore` and
+   `cuCheckpointProcessUnlock` before continuing CUDA work.
+
+See `tests/cuda-device/checkpoint.c` for the handshake. GPU VM branching,
+portable export and migration remain unsupported.
+
 Protocol 29 adds a driver profile for H100 SXM on R570. The broker selects
 the ABI at build time from the resolved host driver and checks the GPU
 model before accepting the R570 profile. Rebuild the broker, guest kernel
@@ -204,7 +222,7 @@ writes eight bytes and waits for the broker to return the same eight bytes.
 | Offset | Bytes (hex) | Meaning |
 | --- | --- | --- |
 | 0–3 | FF 53 4E 56 | Session marker and ASCII SNV |
-| 4 | 1D | Protocol version |
+| 4 | 1F | Protocol version |
 | 5 | 03 | Required features, bit 0 memory windows and bit 1 event streams |
 | 6–7 | 00 00 | Reserved |
 

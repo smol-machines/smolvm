@@ -26,6 +26,17 @@ const LOW_END: u64 = HIGH - (768 << 20);
 const DEVICE_BASE: u64 = 64 << 30;
 const DOORBELL: u64 = DEVICE_BASE + 0x6000000;
 
+// The guest sends transitions for its first open and last close. The
+// authoritative check runs after the vCPUs have stopped. This is a lifecycle
+// guard for cooperative guests, never a tenant isolation boundary.
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn pause_ready() -> Option<bool> {
+    CHANNEL
+        .get()
+        .map(|_| !BUSY.load(std::sync::atomic::Ordering::Acquire))
+}
+
 static INIT: Mutex<()> = Mutex::new(());
 static CHANNEL: OnceLock<UnixStream> = OnceLock::new();
 
@@ -161,6 +172,15 @@ pub fn handles(addr: u64) -> bool {
 /// Deliver one MMIO notification. Reject all reads in the VMM.
 pub fn write(addr: u64, data: &[u8]) -> io::Result<()> {
     let channel = CHANNEL.get().ok_or(io::ErrorKind::NotConnected)?;
+    if addr == DOORBELL + 0xa0 {
+        let busy = match data {
+            [0, 0, 0, 0] => false,
+            [1, 0, 0, 0] => true,
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        BUSY.store(busy, std::sync::atomic::Ordering::Release);
+        return Ok(());
+    }
     // SAFETY: the native implementation checks the address and exact byte count
     // before copying and never retains the slice.
     if unsafe { smolnv_test_notify(channel.as_raw_fd(), addr, data.as_ptr(), data.len()) } != 0 {

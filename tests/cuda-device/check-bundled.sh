@@ -38,6 +38,49 @@ cc -O2 -I"${CUDA_HOME:-/opt/cuda}/include" "$(dirname "$0")/process-memory.c" \
     -lcuda -l:libnvidia-ml.so.1 -o "$root/bin/process-memory"
 common+=(--cuda --cuda-vram-limit-mib 2048)
 machine run "${common[@]}" -- /bin/process-memory --two-gib
+if [[ $(nvidia-smi --query-gpu=driver_version --format=csv,noheader) == 620.* ]]; then
+    cc -O2 -I"${CUDA_HOME:-/opt/cuda}/include" "$(dirname "$0")/checkpoint.c" \
+        -lcuda -o "$root/bin/checkpoint"
+    timeout 45 "$root/bin/checkpoint"
+    timeout 60 "$dist/smolvm" machine run "${common[@]}" -- /bin/checkpoint
+    # Resume needs an archive for the image layers and a fresh GPU grant.
+    mkdir "$work/sync" "$work/archive"
+    tar -C "$root" -cf "$work/archive/layer.tar" .
+    digest=$(sha256sum "$work/archive/layer.tar")
+    printf '{"architecture":"amd64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}\n' "${digest%% *}" > "$work/archive/config.json"
+    echo '[{"Config":"config.json","RepoTags":["checkpoint:latest"],"Layers":["layer.tar"]}]' > "$work/archive/manifest.json"
+    tar -C "$work/archive" -cf "$work/guest.tar" manifest.json config.json layer.tar
+    wait_for_file() {
+        for ((i=0; i<300; i++)); do
+            [[ -e "$work/sync/$1" ]] && return 0
+            sleep 0.1
+        done
+        echo "CUDA guest timed out waiting for $1" >&2
+        return 1
+    }
+    started=1
+    machine run --cuda --cuda-vram-limit-mib 2048 -d --name "$name" --user 1000 \
+        -e LD_LIBRARY_PATH=/lib --mem 2048 --cpus 2 -I "$work/guest.tar" \
+        -v "$work/sync:/sync" -- /bin/checkpoint --pause
+    wait_for_file live
+    if machine pause --name "$name" >"$work/busy" 2>&1; then exit 1; fi
+    grep -F 'virtual GPU busy' "$work/busy"
+    touch "$work/sync/save"
+    # Two fresh brokers can allocate identical generation IDs. The guest
+    # must establish its memory channel again after each restore.
+    for round in 1 2; do
+        wait_for_file "idle$round"
+        machine pause --name "$name"
+        if machine resume --name "$name" >"$work/grant" 2>&1; then exit 1; fi
+        grep -F 'with --cuda' "$work/grant"
+        machine resume --cuda --name "$name"
+        touch "$work/sync/resume$round"
+    done
+    wait_for_file pass
+    touch "$work/sync/done"
+    machine delete -f --name "$name"
+    unset started
+fi
 started=1
 machine run "${common[@]}" -d --name "$name" -- /bin/process-memory --hold
 for phase in fresh restarted; do

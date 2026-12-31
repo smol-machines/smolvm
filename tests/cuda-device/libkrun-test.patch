@@ -1,6 +1,18 @@
 --- a/src/libkrun/src/lib.rs
 +++ b/src/libkrun/src/lib.rs
-@@ -2895,6 +2895,37 @@
+@@ -2204,6 +2204,11 @@
+                     Ok(()) => "OK running\n".to_string(),
+                     Err(e) => format!("ERR EIO {e}\n"),
+                 },
++                "NVIDIA_PAUSE_READY" => match vmm::resources::nvidia_pause_ready() {
++                    Some(true) => "OK idle\n".into(),
++                    Some(false) => "ERR EBUSY checkpoint CUDA and close all GPU handles before pausing\n".into(),
++                    None => "ERR ENODEV NVIDIA device unavailable\n".into(),
++                },
+                 "STATUS" => {
+                     let vmm = vmm.lock().unwrap();
+                     #[cfg(target_os = "linux")]
+@@ -2895,6 +2900,37 @@
      }
  }
 
@@ -38,10 +50,23 @@
  #[unsafe(no_mangle)]
  pub extern "C" fn krun_set_vm_config(ctx_id: u32, num_vcpus: u8, ram_mib: u32) -> i32 {
      let mem_size_mib: usize = match ram_mib.try_into() {
+@@ -6164,7 +6200,7 @@
+             let result = build_restore_ctx_with_memory(
+                 &dir,
+                 ctx_cfg.snapshot_memory.take().as_ref(),
+-                ctx_cfg.snapshot_memory_immutable,
++                ctx_cfg.snapshot_memory_immutable && ctx_cfg.vmr.nvidia_bridge.is_none(),
+             );
+             #[cfg(not(target_os = "linux"))]
+             let result = build_restore_ctx(&dir);
 --- a/src/vmm/src/resources.rs
 +++ b/src/vmm/src/resources.rs
-@@ -174,7 +174,11 @@
+@@ -171,10 +171,15 @@
+     Explicit { tsi_flags: TsiFlags },
+ }
+
 +pub use smol_nvidia::protocol_version as nvidia_protocol_version;
++pub use smol_nvidia::pause_ready as nvidia_pause_ready;
 +
  /// A data structure that encapsulates the device configurations
  /// held in the Vmm.
@@ -52,7 +77,7 @@
      /// Reserve guest topology for adding CPUs after boot (Linux x86_64).
      pub live_cpu_growth: bool,
      /// Attach virtio-mem for adding RAM after boot (Linux x86_64).
-@@ -457,6 +461,7 @@
+@@ -457,6 +462,7 @@
 
      fn default_vm_resources() -> VmResources {
          VmResources {
@@ -75,12 +100,12 @@
          kernel_cmdline.insert_str(DEFAULT_KERNEL_CMDLINE).unwrap();
      }
 +    if vm_resources.nvidia_bridge.is_some() {
-+        kernel_cmdline.insert_kernel_arg("smolnv.enabled=1")?;
++        kernel_cmdline.insert_kernel_args("smolnv.enabled=1 sysctl.vm.mmap_min_addr=65536")?;
 +    }
 
      // Apple silicon signs pointers with an implementation-defined algorithm
      // no other CPU can verify, so a guest that used it could never resume on
-@@ -1011,7 +1016,11 @@
+@@ -1011,7 +1019,11 @@
 
      #[cfg(all(not(feature = "tee"), not(target_os = "windows")))]
      #[allow(unused_mut)]
@@ -93,7 +118,7 @@
      // Intel GPU memory mapped into the guest keeps the cache type the host
      // driver needs only if KVM applies the guest's PAT. Hosts without an
      // Intel GPU keep KVM's default.
-@@ -2371,7 +2380,7 @@
+@@ -2371,7 +2383,7 @@
                  }
                  #[cfg(not(all(feature = "vhost-user", target_os = "linux")))]
                  unreachable!()
@@ -102,7 +127,7 @@
                  // Forkable: back the kernel region with a memfd (copying the
                  // kernel image in) so its runtime-mutated pages (.data/.bss) are
                  // CoW-shareable to clones — a `build_raw` view of libkrunfw's
-@@ -3160,7 +3169,7 @@
+@@ -3160,7 +3172,7 @@
          }
          #[cfg(not(all(feature = "vhost-user", target_os = "linux")))]
          unreachable!()
@@ -111,7 +136,7 @@
          // Back ALL guest regions (RAM *and* device-SHM such as the virtiofs-DAX
          // rootfs window) with memfds so a fork clone can CoW-share every region.
          // Backing only the RAM regions left SHM windows anonymous → zeroed on the
-@@ -3170,7 +3179,12 @@
+@@ -3170,7 +3182,12 @@
              .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("memfd backing: {e}")))?;
          let memory = GuestMemoryMmap::from_ranges_with_files(ranges)
              .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
@@ -125,7 +150,7 @@
          memory
      } else {
          #[cfg(target_os = "linux")]
-@@ -3238,6 +3252,13 @@
+@@ -3238,6 +3255,13 @@
      guest_memory: &GuestMemoryMmap,
      _nested_enabled: bool,
  ) -> std::result::Result<Vm, StartMicrovmError> {
@@ -139,7 +164,7 @@
      let kvm = KvmContext::new()
          .map_err(Error::KvmContext)
          .map_err(StartMicrovmError::Internal)?;
-@@ -3247,6 +3268,11 @@
+@@ -3247,6 +3271,11 @@
      vm.memory_init(guest_memory, kvm.max_memslots())
          .map_err(Error::Vm)
          .map_err(StartMicrovmError::Internal)?;
@@ -253,7 +278,17 @@
          self.event_sender
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
-@@ -1468,7 +1468,11 @@
+@@ -1374,6 +1374,9 @@
+     /// Drain + reclaim worker-owned virtqueues (block/net) so their indices can
+     /// be captured/restored at a clean boundary. vCPUs must be paused first.
+     pub fn quiesce_devices(&mut self) -> Result<()> {
++        if smol_nvidia::pause_ready() == Some(false) {
++            return Err(Error::Snapshot("NVIDIA device is still in use".into()));
++        }
+         if !self.devices_quiesced {
+             self.mmio_device_manager.quiesce_devices();
+             self.devices_quiesced = true;
+@@ -1468,7 +1471,11 @@
          // one is sent.
          #[cfg(target_os = "linux")]
          if resume_after {
@@ -266,7 +301,7 @@
          }
 
          sv_timing!("vcpus started");
-@@ -1509,6 +1513,10 @@
+@@ -1509,6 +1516,10 @@
                  .map_err(Error::VcpuEvent)?;
          }
 

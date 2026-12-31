@@ -1077,7 +1077,7 @@ impl VmRecord {
         if self.has_virtual_nvidia_device() {
             return Err(crate::Error::config(
                 "--cuda",
-                "a virtual NVIDIA device cannot be branched, paused or checkpointed",
+                "CUDA machines support local pause only. Branching and portable checkpoints are unavailable",
             ));
         }
         Ok(())

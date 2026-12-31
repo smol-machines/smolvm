@@ -314,7 +314,7 @@ mod tests {
 
     // Independent wire vector so simultaneous host/guest edits cannot
     // accidentally change the published protocol.
-    const HELLO: [u8; 8] = [0xff, b'S', b'N', b'V', 29, 3, 0, 0];
+    const HELLO: [u8; 8] = [0xff, b'S', b'N', b'V', 31, 3, 0, 0];
 
     // Serialize fixture writes and forks. A parallel fork can inherit an
     // executable still open for writing until exec, causing ETXTBSY.

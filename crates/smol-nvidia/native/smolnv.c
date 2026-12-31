@@ -184,7 +184,8 @@ struct session {
 	struct file *primary;
 	/* CUPTI opens a second discovery client on CUDA's control fd.
 	 * The owning session serializes both clients under its lock. */
-	struct session *discovery;
+	struct session *discovery, *probe;
+	bool attached_probe, gpu_opened, checkpoint_copy;
 };
 /* NVIDIA 620 creates a channel group and its unnamed system buffers
  * on the same thread. Route those setup calls under the control lock.
@@ -381,15 +382,47 @@ fail:
 	kvfree(s);
 	return rc;
 }
+/* No live NVIDIA file may span a VM save. Signal before connecting,
+ * and after the final release (including FDs kept alive by mappings).
+ * Serialize transitions so concurrent opens cannot overtake a close. */
+static void __iomem *doorbell;
+static struct memory_lane_state {
+	struct mutex lock;
+	u64 owner, generation;
+	bool disabled;
+} memory_lanes[MEMORY_LANES];
+static DEFINE_SPINLOCK(smolnv_files_lock);
+static unsigned long device_files;
+static void device_busy(bool opening)
+{
+	spin_lock(&smolnv_files_lock);
+	if (opening) {
+		if (!device_files++)
+			writel(1, doorbell + 0xa0);
+	} else if (!--device_files) {
+		/* A new broker restarts its generation counter. With no open
+		 * files there are no lane users. Force the next pair to bind
+		 * on its socket before sending any memory doorbells. */
+		for (int i = 0; i < MEMORY_LANES; i++) {
+			memory_lanes[i].generation = 0;
+			memory_lanes[i].owner = 0;
+		}
+		writel(0, doorbell + 0xa0);
+	}
+	spin_unlock(&smolnv_files_lock);
+}
 static int nv_open(struct inode *node, struct file *file)
 {
 	struct session *s;
 	int rc;
 	if (iminor(node) != 0 && (imajor(node) != 195 || iminor(node) != 255))
 		return -ENODEV;
+	device_busy(true);
 	rc = open_session(&s, imajor(node) == 195 && known_layout());
-	if (rc)
+	if (rc) {
+		device_busy(false);
 		return rc;
+	}
 	if (!s->pending_connect && iminor(node) == 255 && current->mm)
 		select_layout();
 	file->private_data = s;
@@ -449,6 +482,8 @@ static int nv_release(struct inode *node, struct file *file)
 	struct session *s = file->private_data;
 	if (s->discovery)
 		close_session(s->discovery);
+	if (s->probe)
+		close_session(s->probe);
 	if (s->primary) {
 		struct session *p = s->primary->private_data;
 		u8 done;
@@ -470,16 +505,11 @@ static int nv_release(struct inode *node, struct file *file)
 		fput(s->primary);
 	}
 	close_session(s);
+	device_busy(false);
 	return 0;
 }
-static void __iomem *doorbell;
 static u64 *counter;
 static bool counter_ready;
-static struct memory_lane_state {
-	struct mutex lock;
-	u64 owner, generation;
-	bool disabled;
-} memory_lanes[MEMORY_LANES];
 
 /* One outstanding request per slot. Never queue behind another worker, and
  * never retry on the socket once the broker could have taken the request. */
@@ -827,6 +857,18 @@ static noinline int check_channel(struct session *s, void __user *data,
 	int i;
 	if (!s->objects)
 		return -EINVAL;
+	if (ordinal % CONTEXT_CHANNELS == CHECKPOINT_CHANNEL) {
+		if (s->r570 || ordinal != CHECKPOINT_CHANNEL ||
+		    !s->objects->local[CP_NOTIFY] || !s->objects->local[CP_USERD] ||
+		    !s->objects->bases[CP_FIFO] || !s->handles[VA_SLOT])
+			return -EINVAL;
+		if (copy_from_user(&cp, data, sizeof cp))
+			return -EFAULT;
+		checkpoint_channel(&expected, s->objects->local[CP_NOTIFY],
+				   s->objects->local[CP_USERD], s->handles[VA_SLOT],
+				   s->objects->bases[CP_FIFO]);
+		return memcmp(&cp, &expected, sizeof cp) ? -EOPNOTSUPP : 0;
+	}
 	for (i = 0; i < PIN_FIRST; i++)
 		if (s->objects->local[i] && s->objects->local[i] == s->local_window[ordinal / CONTEXT_CHANNELS])
 			break;
@@ -1045,6 +1087,13 @@ static bool discovery_query(u32 cmd)
 	case 0x201: /* GPU enumeration */
 	case 0x202:
 	case 0x205:
+	/* CUDA verifies the restore target on a temporary client. */
+	case 0x800280:
+	case 0x2080014a:
+	case 0x20801801:
+	case 0x20801803:
+	case 0x20801823:
+	case 0x2080182a:
 	case 0x20800102: /* GPU info */
 	case 0x2080121b: /* SM order */
 	case 0x20801701: /* architecture */
@@ -1289,6 +1338,44 @@ static int share_surface(struct session *s, u32 *header, void __user *arg)
 	return copy_to_user(arg, header, 8 * sizeof(u32)) ? -EFAULT : 0;
 }
 
+/* R620 restore asks to reuse guest VAs. Host mapping flags and
+ * permissions stay fixed for each of the three register windows. */
+static bool map_flags_match(int index, u32 flags)
+{
+	u32 expected = window_flags(index);
+
+	return flags == expected ||
+	       (index < LOCAL_INDEX && flags == (expected | 0x40000U));
+}
+
+/* R620 leaves notifier VMAs behind after releasing the entire RM root.
+ * A fresh VMM cannot inherit their PFNs. Only retire the exact single-page
+ * mappings of this client, after the broker acknowledged revocation. */
+static void retire_notifiers(struct file *ctl, struct session *s)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (mmap_write_lock_killable(mm))
+		return;
+	for (int i = NOTIFY_SLOT; i < AUX_SLOT; i++) {
+		unsigned index = memory_window(i);
+		unsigned long addr = smp_load_acquire(&s->mapped[index]);
+		struct vm_area_struct *vma;
+		struct session *window;
+
+		if (!addr)
+			continue;
+		vma = vma_lookup(mm, addr);
+		if (!vma || vma->vm_start != addr || vma->vm_end != addr + PAGE_SIZE ||
+		    !vma->vm_file || vma->vm_file->f_op != &ops)
+			continue;
+		window = vma->vm_file->private_data;
+		if (window->primary == ctl && window->window && window->window_index == index)
+			do_munmap(mm, addr, PAGE_SIZE, NULL);
+	}
+	mmap_write_unlock(mm);
+}
+
 static int command(struct file *ctl, struct session *s, u32 op,
 		   void __user *arg)
 {
@@ -1335,7 +1422,7 @@ static int command(struct file *ctl, struct session *s, u32 op,
 			return copy_to_user(arg, header, n) ? -EFAULT : 0;
 		}
 		if (header[7] != (window_flags(index) & 3) &&
-		    header[7] != window_flags(index))
+		    !map_flags_match(index, header[7]))
 			return -EINVAL;
 		if (window_op(s, UNMAP_USER_WINDOW, index, &ok) || !ok)
 			return -EIO;
@@ -1373,7 +1460,7 @@ static int command(struct file *ctl, struct session *s, u32 op,
 			pr_info("vnv: map index=%d bytes=%llu flags=%x\n",
 				index, req.length, req.flags);
 		if (req.length != map_request_bytes(index, s->r570) || req.offset ||
-		    req.address || req.flags != window_flags(index))
+		    req.address || !map_flags_match(index, req.flags))
 			return -EINVAL;
 		struct file *gpu = fget(req.fd);
 		if (!gpu)
@@ -1382,7 +1469,7 @@ static int command(struct file *ctl, struct session *s, u32 op,
 		if (gpu != ctl && gpu->f_op == &ops &&
 		    imajor(file_inode(gpu)) == 195 &&
 		    iminor(file_inode(gpu)) ==
-			    (index == SHARED_INDEX || window_kind(index) >= SYSTEM_INDEX ?
+			    (control_window(index) ?
 				     255 :
 				     0)) {
 			struct session *target = gpu->private_data;
@@ -1475,10 +1562,25 @@ out_gpu:
 		if (copy_from_user(header, arg, n))
 			return -EFAULT;
 		if (!header[3] && s->id && !memchr_inv(header, 0, n)) {
-			int rc = open_discovery(s);
-			if (rc)
-				return rc;
-			s = s->discovery;
+			int rc;
+
+			/* Restore holds an enumeration root until the new compute
+			 * root is fully initialized. Park only the idle probe, before
+			 * any GPU file or object is bound to this connection. */
+			if (s->attached_probe && !s->probe && !s->gpu_opened &&
+			    !s->device && !s->cc_object && !s->objects && !s->broken) {
+				rc = open_session(&s->probe, false);
+				if (rc)
+					return rc;
+				swap(s->socket, s->probe->socket);
+				swap(s->id, s->probe->id);
+				s->attached_probe = false;
+			} else {
+				rc = open_discovery(s);
+				if (rc)
+					return rc;
+				s = s->discovery;
+			}
 		} else if (is_discovery(s, header[0])) {
 			if (header[3] != 0x80 && header[3] != 0x2080) {
 				header[n == 32 ? 7 : 10] = 0x22;
@@ -1564,17 +1666,47 @@ out_gpu:
 			if (copy_from_user(params, data, sizeof params))
 				return -EFAULT;
 			unsigned int end = PIN_FIRST;
-			if (header[3] == 0x3e) {
+			bool checkpoint = !s->r570 &&
+				(params[7] == 8 || (params[7] == 4 && params[16] == 4096));
+			if (checkpoint) {
+				if (header[3] == 0x40)
+					slot = CP_USERD;
+				else if (params[1] == 13)
+					slot = CP_NOTIFY;
+				else if (params[7] == 4)
+					slot = CP_SIGNAL;
+				else if (params[16] == 0x9000)
+					slot = CP_COMMAND;
+				else
+					slot = params[16] == 65536 ? CP_METADATA : CP_STAGING;
+				end = slot + (slot == CP_USERD || slot == CP_STAGING ||
+					      slot == CP_METADATA ? 2 : 1);
+				checkpoint_params(expected, s->device, slot);
+			} else if (header[3] == 0x3e) {
+				/* Restore supplies the page-rounded size returned by RM. */
+				if (s->probe && params[16] == EXCEPTION_PAGES)
+					params[16] = EXCEPTION_BYTES;
 				if (params[16] == (s->r570 ? R570_EXCEPTION_BYTES : EXCEPTION_BYTES)) {
 					slot = EXCEPTION_MEMORY;
 					end = EXCEPTION_MEMORY + 1;
 				} else if (params[1] == 13) {
 					slot = NOTIFY_SLOT;
 					end = AUX_SLOT;
+					/* R620 restores its 16 channel notifiers in reverse
+					 * allocation order. check_channel still requires an
+					 * exact handle match for each channel. */
+					if (s->probe) {
+						end = NOTIFY_SLOT + 16;
+						while (end > NOTIFY_SLOT && s->objects->local[end - 1])
+							end--;
+						if (end == NOTIFY_SLOT)
+							return -ENOSPC;
+						slot = end - 1;
+					}
 				} else if (params[6] == 0x5a000000 &&
 					   params[16] == LOCAL_BYTES) {
 					slot = CACHED_SLOT;
-					end = SYSTEM_SLOT + CONTEXT_BUFFERS;
+					end = CP_NOTIFY;
 				} else if (params[6] == 0x5a000000) {
 					slot = SYSTEM_SLOT;
 					end = NOTIFY_SLOT;
@@ -1621,7 +1753,7 @@ out_gpu:
 				return -EOPNOTSUPP;
 			}
 			unsigned int offset = setup_context(s) * CONTEXT_BUFFERS;
-			if (header[3] == 0x3e) {
+			if (!checkpoint && header[3] == 0x3e) {
 				slot += offset;
 				end += offset;
 			}
@@ -1633,7 +1765,7 @@ out_gpu:
 			if (slot == end && end == EXCEPTION_MEMORY + offset) {
 				req[0] = ALLOC_POOL;
 				slot = CACHED_SLOT + offset;
-				end = SYSTEM_SLOT + CONTEXT_BUFFERS + offset;
+				end = CP_NOTIFY + offset;
 				while (slot < end && s->objects->local[slot])
 					slot++;
 			}
@@ -1655,8 +1787,9 @@ out_gpu:
 				params[16] = reply[5];
 				params[17] = reply[6];
 				s->objects->bytes[slot] = allocation_bytes(reply + 5);
-				if (slot < PIN_FIRST) {
-					__clear_bit(slot, s->objects->imported);
+				if (charged_slot(slot)) {
+					if (slot < PIN_FIRST)
+						__clear_bit(slot, s->objects->imported);
 					account_alloc(s, s->objects->bytes[slot]);
 				}
 				if (copy_to_user(data, params, sizeof params))
@@ -1860,6 +1993,18 @@ out_gpu:
 				if (!status &&
 				    copy_to_user(data + 40, reply + 1, 8))
 					return -EFAULT;
+				/* Restore recreates the compute VA alone. Reserve the
+				 * fixed auxiliary VA before allocations, even after an
+				 * idle interval where CUDA omits the boost hint. */
+				if (!status && s->probe && idx == VA_SLOT) {
+					if (object_request(s, LOCAL_VA_SLOT,
+							   rm_classes[LOCAL_VA_SLOT].alloc,
+							   reply, sizeof reply) || reply[0] ||
+					    object_request(s, RESERVE_SLOT,
+							   rm_classes[RESERVE_SLOT].alloc,
+							   reply, sizeof reply) || reply[0])
+						return -EIO;
+				}
 			} else if (object_request(s, pos, alloc, &status, 4))
 				return -EIO;
 			if (!status) {
@@ -1895,6 +2040,7 @@ out_gpu:
 			return -EOPNOTSUPP;
 		if (fetch(s, 'R', &s->id, sizeof s->id) || !s->id)
 			return -EIO;
+		s->attached_probe = false;
 		header[2] = s->id;
 		return copy_to_user(arg, header, n) ? -EFAULT : 0;
 	}
@@ -1902,6 +2048,16 @@ out_gpu:
 		u8 done;
 		if (copy_from_user(header, arg, n))
 			return -EFAULT;
+		if (s->probe && header[0] == s->probe->id && header[2] == header[0]) {
+			if (header[1] && header[1] != header[0])
+				return -EINVAL;
+			if (fetch(s->probe, 'F', &done, 1) || done != 1)
+				return -EIO;
+			close_session(s->probe);
+			s->probe = NULL;
+			header[3] = 0;
+			return copy_to_user(arg, header, n) ? -EFAULT : 0;
+		}
 		if (is_discovery(s, header[0]))
 			s = s->discovery;
 		if (s->master_object && header[2] == s->master_object && header[0] == s->id) {
@@ -1952,7 +2108,8 @@ out_gpu:
 				if (pinned_slot(i))
 					drop_pin(s, i - PIN_FIRST);
 				s->objects->local[i] = 0;
-				if (i < PIN_FIRST && !test_bit(i, s->objects->imported))
+				if (checkpoint_vram(i) ||
+				    (i < PIN_FIRST && !test_bit(i, s->objects->imported)))
 					WRITE_ONCE(s->allocated, s->allocated - s->objects->bytes[i]);
 			}
 			return copy_to_user(arg, header, n) ? -EFAULT : 0;
@@ -1967,6 +2124,10 @@ out_gpu:
 			return -EOPNOTSUPP;
 		if (fetch(s, 'F', &done, 1) || done != 1)
 			return -EIO;
+		if (s->checkpoint_copy) {
+			retire_notifiers(ctl, s);
+			s->checkpoint_copy = false;
+		}
 		drop_objects(s);
 		WRITE_ONCE(s->allocated, 0);
 		release_slots(s->handles, ROOT_SLOT);
@@ -2157,6 +2318,22 @@ out_gpu:
 			header[7] = reply[0];
 			if (!reply[0] && slice && copy_to_user(p, reply + 1, 8))
 				return -EFAULT;
+			return copy_to_user(arg, header, n) ? -EFAULT : 0;
+		}
+		if (header[2] == CHECKPOINT_SCHEDULE_CMD) {
+			int slot = channel_slot(CHECKPOINT_CHANNEL);
+			u8 flags[3], req[3] = { SCHEDULE_ON, slot, slot >> 8 };
+			p = u64_to_user_ptr((u64)header[5] << 32 | header[4]);
+			if (s->r570 || !s->id || header[0] != s->id ||
+			    !header[1] || header[1] != s->handles[slot] ||
+			    header[3] || header[6] != sizeof flags ||
+			    copy_from_user(flags, p, sizeof flags) ||
+			    flags[0] != 1 || flags[1] || flags[2])
+				return -EINVAL;
+			if (exchange(s, req, sizeof req, &header[7], 4))
+				return -EIO;
+			if (!header[7])
+				s->checkpoint_copy = true;
 			return copy_to_user(arg, header, n) ? -EFAULT : 0;
 		}
 		if (header[2] == PREEMPT_CMD || header[2] == SCHEDULE_CMD) {
@@ -2635,11 +2812,11 @@ out_gpu:
 				return -EINVAL;
 			}
 			bool shared = data[0] && data[0] == s->shared_data;
-			if (shared ? data[1] != SHARED_FLAGS :
+			if (shared ? !map_flags_match(SHARED_INDEX, data[1]) :
 				     !data[0] ||
 					     (s->usermode != data[0] &&
 					      s->bar1 != data[0]) ||
-					     data[1] != USER_TYPE_FLAGS) {
+					     !map_flags_match(0, data[1])) {
 				pr_info_ratelimited(
 					"vnv: address type user=%d flags=%x\n",
 					s->usermode == data[0], data[1]);
@@ -2722,6 +2899,7 @@ out_gpu:
 			if (fetch(s, attach ? 'J' : 'K', reply, sizeof reply))
 				return -EIO;
 			header[7] = reply[0];
+			s->attached_probe = attach && !reply[0] && !s->r570;
 			if (attach && put_user(reply[1], (u32 __user *)p + 32))
 				return -EFAULT;
 			return copy_to_user(arg, header, n) ? -EFAULT : 0;
@@ -3067,8 +3245,7 @@ static int uvm_command(struct session *s, u32 op, void __user *arg)
 		size_t request_size = 31;
 		bool read_only = region.attr.mapping == UVM_MAPPING_READ_ONLY;
 		if (target.count != 1 ||
-		    (!read_only && region.attr.mapping != 1) ||
-		    region.attr.caching ||
+		    (!read_only && region.attr.mapping != 1 && region.attr.mapping != 2) ||
 		    region.attr.format || region.attr.bits ||
 		    region.attr.compression)
 			return -EINVAL;
@@ -3084,6 +3261,14 @@ static int uvm_command(struct session *s, u32 op, void __user *arg)
 				    notifier_slot(i) ||
 				    !target.memory || owner->objects->local[i] != target.memory)
 					continue;
+				if (checkpoint_base(i)) {
+					if (region.attr.mapping != 2 ||
+					    region.attr.caching != (i == CP_SIGNAL ? 2 : 1) ||
+					    region.base != checkpoint_base(i))
+						break;
+				} else if (region.attr.mapping == 2 || region.attr.caching) {
+					break;
+				}
 				if (read_only && pinned_slot(i) &&
 				    !test_bit(i - PIN_FIRST, owner->objects->read_only))
 					break;
@@ -3271,17 +3456,12 @@ static int event_alloc(struct file *file, struct session *gpu,
 	u32 h[12], ev[6];
 	int ctx = setup_context(owner);
 	int slot = context_slot(ctx, EVENT_SLOT);
-	while (slot <= context_slot(ctx, EVENT_COMPUTE_3) &&
-	       (owner->handles[slot] || (!owner->r570 && slot_kind(slot) == EVENT_C)))
-		slot++;
-	if (slot > context_slot(ctx, EVENT_COMPUTE_3))
-		return -ENOSPC;
-	u8 req[3] = { rm_classes[slot_kind(slot)].alloc, ctx, gpu->gpu_slot };
+
 
 	if (copy_from_user(h, arg, sizeof h))
 		return -EFAULT;
 	if (!owner->id || h[0] != owner->id || !owner->subdevice || !h[1] ||
-	    h[1] != owner->handles[slot_parent(slot)] || !h[2] ||
+	    !h[2] ||
 	    h[3] != 0x79 || h[6] || h[7] || (h[8] && h[8] != sizeof ev) || h[9])
 		return -EINVAL;
 	for (int i = 0; i < SLOT_COUNT; i++)
@@ -3292,10 +3472,19 @@ static int event_alloc(struct file *file, struct session *gpu,
 	if (copy_from_user(ev, u64_to_user_ptr((u64)h[5] << 32 | h[4]),
 			   sizeof ev))
 		return -EFAULT;
-	if (ev[3] != event_index(slot_kind(slot), owner->r570))
-		pr_info("vnv: event index=%x\n", ev[3]);
-	if (ev[0] != owner->id || ev[1] || ev[2] != 0x79 ||
-	    ev[3] != event_index(slot_kind(slot), owner->r570) || ev[5])
+	/* Restore interleaves compute and subdevice events. Bind by
+	 * the validated event ID and parent, independent of order. */
+	for (; slot <= context_slot(ctx, EVENT_COMPUTE_3); slot++) {
+		int kind = slot_kind(slot);
+		if (!owner->handles[slot] && (owner->r570 || kind != EVENT_C) &&
+		    h[1] == owner->handles[slot_parent(slot)] &&
+		    ev[3] == event_index(kind, owner->r570))
+			break;
+	}
+	if (slot > context_slot(ctx, EVENT_COMPUTE_3))
+		return -EINVAL;
+	u8 req[3] = { rm_classes[slot_kind(slot)].alloc, ctx, gpu->gpu_slot };
+	if (ev[0] != owner->id || ev[1] || ev[2] != 0x79 || ev[5])
 		return -EINVAL;
 	struct file *event = fget(ev[4]);
 	if (!event)
@@ -3601,6 +3790,7 @@ static long nv_ioctl(struct file *f, unsigned int op, unsigned long arg)
 				if (!parent->window &&
 				    !fetch(parent, 'g', &ok, 1) && ok &&
 				    ok <= GPU_FDS) {
+					parent->gpu_opened = true;
 					s->gpu_slot = ok - 1;
 					s->primary = ctl;
 					rc = 0;
