@@ -3,6 +3,8 @@
 
 Usage: build-crun.py <aarch64|x86_64> <rootfs-directory>
 Only download archives are cached; every invocation verifies them and rebuilds.
+The Alpine packages are kept in patches/crun/packages, because Alpine deletes a
+package when it publishes the next one: add the new file there when moving a pin.
 The compiler, libc, headers and libraries are independent of the build host.
 """
 import argparse
@@ -23,6 +25,7 @@ from pathlib import Path, PurePosixPath
 PROJECT = Path(__file__).resolve().parent.parent
 INPUTS = PROJECT / "patches/crun/build-inputs.json"
 PATCH = PROJECT / "patches/crun/0001-watch-populated-cgroups-only.patch"
+PACKAGES = PROJECT / "patches/crun/packages"
 
 
 def sha256(path):
@@ -52,6 +55,16 @@ def download(record, cache):
         return target
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def kept_package(record, directory):
+    """The repository's own copy of a pinned package, named as in its URL."""
+    package = directory / record["url"].rsplit("/", 1)[1]
+    if not package.is_file():
+        raise RuntimeError("Pinned package is not in the repository: " + str(package))
+    if sha256(package) != record["sha256"]:
+        raise RuntimeError("Package does not match its pinned digest: " + str(package))
+    return package
 
 
 def extract(archive, destination, prefixes=None):
@@ -150,8 +163,9 @@ def build(arch, rootfs):
             raise RuntimeError("Building crun requires " + tool)
     cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "smolvm-crun/downloads"
     records = [inputs["source"], inputs["toolchain"]["hosts"][host]]
-    records.extend(inputs["sysroots"][arch].values())
     archives = {record["sha256"]: download(record, cache) for record in records}
+    archives.update((record["sha256"], kept_package(record, PACKAGES / arch))
+                    for record in inputs["sysroots"][arch].values())
     with tempfile.TemporaryDirectory(prefix="smolvm-crun-") as temporary:
         work = Path(temporary)
         extract(archives[inputs["source"]["sha256"]], work / "source")

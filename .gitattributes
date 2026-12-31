@@ -10,3 +10,5 @@ lib/linux-aarch64/virgl_render_server filter=lfs diff=lfs merge=lfs -text
 lib/windows-x86_64/*.dll filter=lfs diff=lfs merge=lfs -text
 # Unified diff context represents an empty line with one space.
 patches/crun/*.patch whitespace=-blank-at-eol
+# Pinned inputs in plain git, not LFS: the jobs that build the rootfs skip LFS.
+patches/crun/packages/**/*.apk binary

@@ -1,6 +1,7 @@
 """Check integrity boundaries for the guest runtime's source build."""
 import importlib.util
 import io
+import json
 from pathlib import Path
 import tarfile
 import tempfile
@@ -30,6 +31,26 @@ class BuildInputs(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
                 BUILDER.download(record, root / "cache")
             self.assertEqual(list((root / "cache").iterdir()), [])
+
+    def test_every_pinned_package_is_kept_here_and_no_other(self):
+        for arch, packages in json.loads(BUILDER.INPUTS.read_text())["sysroots"].items():
+            directory = BUILDER.PACKAGES / arch
+            kept = {BUILDER.kept_package(record, directory) for record in packages.values()}
+            self.assertEqual(kept, set(directory.iterdir()))
+
+    def test_missing_or_changed_package_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            package = directory / "musl-1.apk"
+            package.write_bytes(b"pinned package")
+            record = {"url": "https://example.com/main/musl-1.apk", "sha256": BUILDER.sha256(package)}
+            self.assertEqual(BUILDER.kept_package(record, directory), package)
+            package.write_bytes(b"changed package")
+            with self.assertRaisesRegex(RuntimeError, "pinned digest"):
+                BUILDER.kept_package(record, directory)
+            package.unlink()
+            with self.assertRaisesRegex(RuntimeError, "not in the repository"):
+                BUILDER.kept_package(record, directory)
 
     def test_archive_cannot_write_outside_private_tree(self):
         for name, kind, link in [
