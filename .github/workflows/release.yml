@@ -28,6 +28,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# The Linux and macOS bundles are built on our own runners: smol machines, which
+# start from a copy of the job's last one, and our Mac mini. Only runs of main write what a
+# tag's run starts from. When they are down, the repository variables
+# RELEASE_LINUX_RUNNER, RELEASE_LINUX_ARM64_RUNNER and RELEASE_MACOS_RUNNER
+# name others (ubuntu-24.04, ubuntu-24.04-arm, macos-15).
+
 jobs:
   # ==========================================================================
   # CI checks, beside the builds
@@ -50,7 +56,7 @@ jobs:
   # ==========================================================================
   build-agent:
     name: Build agent (${{ matrix.arch }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RELEASE_LINUX_RUNNER || 'smol' }}
     strategy:
       matrix:
         include:
@@ -112,13 +118,17 @@ jobs:
   build-rootfs:
     name: Build rootfs (${{ matrix.arch }})
     needs: [build-agent]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RELEASE_LINUX_RUNNER || 'smol' }}
     strategy:
       matrix:
         include:
           - arch: aarch64
           - arch: x86_64
     steps:
+      # A warm runner holds the last run's, some of it owned by root.
+      - name: Remove the last run's rootfs
+        run: sudo rm -rf target
+
       - uses: actions/checkout@v6
 
       # build-agent-rootfs.sh builds crane from source; it pins the Go version
@@ -140,7 +150,7 @@ jobs:
           # driver and its closure RUNPATH=$ORIGIN so nothing in the bundle
           # has to be exposed to workloads through LD_LIBRARY_PATH.
           sudo apt-get update
-          sudo apt-get install -y patchelf make patch pkg-config python3
+          sudo apt-get install -y patchelf make patch pkg-config python3 cpio
           chmod +x /tmp/agent/smolvm-agent
           AGENT_BINARY=/tmp/agent/smolvm-agent \
             ./scripts/build-agent-rootfs.sh --arch ${{ matrix.arch }} --no-build-agent
@@ -176,13 +186,14 @@ jobs:
     env:
       # A step cannot read a secret in its own `if`, so the job says once
       # whether a Developer ID certificate is configured.
-      DEVELOPER_ID_SIGNING: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
+      # Never on a pull request, whose bundles nobody ships.
+      DEVELOPER_ID_SIGNING: ${{ github.event_name != 'pull_request' && secrets.APPLE_CERTIFICATE_P12 != '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: darwin-arm64
-            runner: macos-15
+            runner: ${{ vars.RELEASE_MACOS_RUNNER || 'smolvm-mac' }}
             rootfs_arch: aarch64
             agent_arch: aarch64
             lib_dir: lib
@@ -192,20 +203,29 @@ jobs:
           # needs at runtime. 2.28 covers RHEL 8+ / Debian 10+ / Ubuntu 18.10+;
           # build-dist.sh fails the build if anything shipped needs newer.
           - platform: linux-x86_64
-            runner: ubuntu-22.04
+            runner: ${{ vars.RELEASE_LINUX_RUNNER || 'smol' }}
             rootfs_arch: x86_64
             agent_arch: x86_64
             lib_dir: lib/linux-x86_64
           - platform: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ${{ vars.RELEASE_LINUX_ARM64_RUNNER || 'smol-arm64' }}
             rootfs_arch: aarch64
             agent_arch: aarch64
             lib_dir: lib/linux-aarch64
     steps:
+      # Checkout's clean would delete target/, which our runners keep between
+      # runs; empty everything else, as it would, and what this run unpacks.
       - uses: actions/checkout@v6
         with:
+          clean: false
           lfs: true
           submodules: ${{ startsWith(matrix.platform, 'linux-') && 'recursive' || 'false' }}
+
+      - name: Clean the workspace but keep target/
+        run: |
+          git clean -ffdx -e /target
+          rm -rf target/release-small
+          if [[ -e target/agent-rootfs ]]; then ${{ runner.os == 'Linux' && 'sudo' || '' }} rm -rf target/agent-rootfs; fi
 
       - name: Pull LFS files
         run: git lfs pull
@@ -213,6 +233,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
+        # our own Mac holds this job's target/ already
+        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
         uses: actions/cache@v5
         with:
           path: |
@@ -227,7 +249,7 @@ jobs:
 
       # Force relink if cached binary was linked against a different libkrun
       - name: Clean stale build artifacts
-        run: rm -f target/release/smolvm target/release/deps/smolvm-*
+        run: rm -f target/release/smolvm target/release/deps/smolvm-* target/*/release/deps/smolvm-*
 
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -247,7 +269,7 @@ jobs:
 
       - name: Install build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install e2fsprogs
+        run: brew list e2fsprogs >/dev/null 2>&1 || brew install e2fsprogs
 
       - name: Verify LFS libraries
         run: |
@@ -264,7 +286,8 @@ jobs:
       - name: Extract rootfs tarball
         run: |
           mkdir -p target/agent-rootfs
-          sudo tar -xf /tmp/rootfs-dl/agent-rootfs.tar -C target/agent-rootfs
+          # Our Mac has no sudo. The bundle records every entry as root's.
+          ${{ runner.os == 'Linux' && 'sudo' || '' }} tar -xpf /tmp/rootfs-dl/agent-rootfs.tar -C target/agent-rootfs
 
       - name: Download agent binary
         uses: actions/download-artifact@v8
@@ -289,12 +312,15 @@ jobs:
         run: |
           echo "$APPLE_CERTIFICATE_P12" | base64 --decode > /tmp/certificate.p12
           KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          # Left by a job that was stopped before it could remove its own.
+          security delete-keychain build.keychain 2>/dev/null || true
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           # A new keychain locks itself after five minutes. The build takes
           # about twenty, so signing would then wait for a password prompt
           # nobody can answer. Keep it unlocked for the length of the job.
           security set-keychain-settings -lut 21600 build.keychain
           security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '"')
+          echo "PREVIOUS_KEYCHAIN=$(security default-keychain | sed -E 's/^ *"(.*)"$/\1/')" >> "$GITHUB_ENV"
           security default-keychain -s build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security import /tmp/certificate.p12 -k build.keychain \
@@ -346,7 +372,15 @@ jobs:
         env:
           LIB_DIR: ${{ matrix.lib_dir }}
           LINUX_GLIBC: ${{ runner.os == 'Linux' && '2.28' || '' }}
-          CODESIGN_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_P12 != '' && secrets.CODESIGN_IDENTITY || '-' }}
+          CODESIGN_IDENTITY: ${{ runner.os == 'macOS' && env.DEVELOPER_ID_SIGNING == 'true' && secrets.CODESIGN_IDENTITY || '-' }}
+
+      # Our Mac outlives the job, so the certificate must not.
+      - name: Remove signing certificate (macOS)
+        if: always() && runner.os == 'macOS' && env.DEVELOPER_ID_SIGNING == 'true'
+        run: |
+          rm -f /tmp/certificate.p12
+          [[ -z "${PREVIOUS_KEYCHAIN:-}" ]] || security default-keychain -s "$PREVIOUS_KEYCHAIN"
+          security delete-keychain build.keychain || true
 
       # Notarize the macOS binaries if Developer ID signing was used.
       # Requires secrets: APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD.
@@ -448,7 +482,9 @@ jobs:
   build-dist-windows:
     name: Build dist (windows-x86_64)
     needs: [build-agent, build-rootfs]
-    runs-on: ubuntu-latest
+    # Linked with Ubuntu 24.04's binutils, which smol machines have, smolvm.exe
+    # crashes as it starts.
+    runs-on: ubuntu-26.04
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
     steps:

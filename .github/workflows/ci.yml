@@ -78,8 +78,9 @@ jobs:
   # ==========================================================================
   macos:
     name: macOS (arm64)
-    # Our own Mac mini: it keeps target/ between runs, so a build only recompiles what changed
-    runs-on: [self-hosted, macOS, ARM64]
+    # Our own Mac mini: it keeps target/ between runs, so a build only recompiles what changed. It builds the releases
+    # too, so a fork's pull request runs on GitHub's.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-15' || 'smolvm-mac' }}
     steps:
       - uses: actions/checkout@v6
         with:

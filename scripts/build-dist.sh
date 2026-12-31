@@ -274,11 +274,17 @@ cargo_release() { # $1 = binary name, rest = cargo args
 }
 
 # Build release binaries
-echo "Building release binaries..."
 engine_flags=()
 if [[ "$PLATFORM" == linux-x86_64 ]]; then
     engine_flags+=(--features cuda-device)
+    # The guest kernel and NVIDIA runtime need nothing from the binaries, whose
+    # links keep one core busy for minutes: build both at once.
+    NVIDIA_STAGE="$(mktemp -d)"
+    mkdir "$NVIDIA_STAGE/lib"
+    "$SCRIPT_DIR/build-nvidia-runtime.sh" "$NVIDIA_STAGE/lib/nvidia" >"$NVIDIA_STAGE/log" 2>&1 &
+    NVIDIA_PID=$!
 fi
+echo "Building release binaries..."
 LIBKRUN_BUNDLE="$WORK_LIB_DIR" cargo_release smolvm --bin smolvm "${engine_flags[@]}"
 
 # The containerd shim, so a release can run pods as microVMs under Kubernetes
@@ -363,7 +369,12 @@ echo "Creating distribution package..."
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR/lib"
 if [[ "$PLATFORM" == linux-x86_64 ]]; then
-    "$SCRIPT_DIR/build-nvidia-runtime.sh" "$DIST_DIR/lib/nvidia"
+    nvidia_status=0
+    wait "$NVIDIA_PID" || nvidia_status=$?
+    tail -n 400 "$NVIDIA_STAGE/log"
+    [[ "$nvidia_status" == 0 ]] || { echo "Error: the NVIDIA runtime did not build" >&2; exit 1; }
+    cp -a "$NVIDIA_STAGE/lib/." "$DIST_DIR/lib/"
+    rm -rf "$NVIDIA_STAGE"
 fi
 
 # Copy binary (renamed to smolvm-bin)
