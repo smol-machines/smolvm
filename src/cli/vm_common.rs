@@ -1839,6 +1839,22 @@ fn start_vm_named_with_db(
     Ok(())
 }
 
+/// Whether a CLI start still has to download this machine's image or run its
+/// init commands. An API start does neither, so a machine it started can be in
+/// use with this still true.
+fn first_setup_pending(record: &VmRecord) -> bool {
+    !record.init_completed && (!record.init.is_empty() || record.image.is_some())
+}
+
+/// Whether this running VM is one a CLI start was setting up and never
+/// finished. The VM process publishes `Running` as it boots, so the state alone
+/// does not say so, and a VM anything else started must be left alone.
+fn left_by_interrupted_start(record: &VmRecord) -> bool {
+    first_setup_pending(record)
+        && record.cli_init_owner.is_some()
+        && record.cli_init_owner == record.pid.zip(record.pid_start_time)
+}
+
 /// Printed before a start or run downloads its image.
 pub fn print_image_download_notice() {
     eprintln!("Downloading the image for this machine. This start can take longer than usual.");
@@ -1914,9 +1930,24 @@ fn start_vm_named_locked(
                     "stop the running machine before binding an interceptor",
                 ));
             }
-            let pid_suffix = format_pid_suffix(record.pid);
-            println!("Machine '{}' already running{}", name, pid_suffix);
-            return Ok(false);
+            if left_by_interrupted_start(&record) {
+                // Whoever was setting it up held the startup lock this start
+                // now holds, so it is gone and nothing is still working on it.
+                println!(
+                    "Machine '{name}' is running but an earlier start was interrupted before it finished setting it up; restarting it"
+                );
+                let manager = AgentManager::for_existing_vm_record(&record)
+                    .map_err(|e| Error::agent("start machine", e.to_string()))?;
+                manager.detach();
+                record = manager
+                    .stop_persisted(&record, None)
+                    .map_err(|e| Error::agent("start machine", e.to_string()))?;
+                kill_orphaned_boot_process(name);
+            } else {
+                let pid_suffix = format_pid_suffix(record.pid);
+                println!("Machine '{}' already running{}", name, pid_suffix);
+                return Ok(false);
+            }
         }
         RecordState::Unreachable => {
             // Zombie VMM: kill it, clear the record, fall through to
@@ -2118,6 +2149,7 @@ fn start_vm_named_locked(
         published_sockets: record.published_sockets.clone(),
         dns_filter_hosts: record.dns_filter_hosts.clone(),
         credentials: smolvm::credentials::CredentialLaunch::for_record(name, &record),
+        cli_init: first_setup_pending(&record),
         external_interceptor,
         mediated_egress,
         // A fork clone shares its golden's uid; resolve it explicitly so a
@@ -2266,6 +2298,7 @@ fn start_vm_named_locked(
         if !record.init.is_empty() || record.image.is_some() {
             let _ = db.update_vm(name, |r| {
                 r.init_completed = true;
+                r.cli_init_owner = None;
             });
         }
     } else if !record.init.is_empty() {
@@ -5685,5 +5718,43 @@ mod held_process_tests {
         );
         smolvm::agent::state_probe::refuse_start_while_held(&db, name).unwrap();
         assert_eq!(db.get_vm(name).unwrap().unwrap().pid, None);
+    }
+}
+
+#[cfg(test)]
+mod interrupted_start_tests {
+    use super::*;
+
+    /// Only the VM process a CLI start was still setting up is restarted.
+    #[test]
+    fn only_the_vm_an_interrupted_start_left_is_restarted() {
+        let mut left = VmRecord::new("worker".to_string(), 1, 256, vec![], vec![], false);
+        left.init = vec!["touch /root/setup-done".into()];
+        left.pid = Some(4242);
+        left.pid_start_time = Some(1_700_000_000);
+        left.cli_init_owner = Some((4242, 1_700_000_000));
+        assert!(left_by_interrupted_start(&left));
+
+        // Interrupted while its image downloaded: its workload never started.
+        let mut image = left.clone();
+        image.init.clear();
+        assert!(!left_by_interrupted_start(&image));
+        image.image = Some("alpine".into());
+        assert!(left_by_interrupted_start(&image));
+
+        let mut finished = left.clone();
+        finished.init_completed = true;
+        assert!(!left_by_interrupted_start(&finished));
+
+        // Started by the API, or again by it after the interrupted start.
+        let mut api = left.clone();
+        api.cli_init_owner = None;
+        assert!(!left_by_interrupted_start(&api));
+        for (pid, start) in [(5252, 1_700_000_000), (4242, 1_700_000_123)] {
+            let mut later = left.clone();
+            later.pid = Some(pid);
+            later.pid_start_time = Some(start);
+            assert!(!left_by_interrupted_start(&later));
+        }
     }
 }

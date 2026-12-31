@@ -62,6 +62,10 @@ pub struct BootConfig {
     /// Durable launch ownership, required by `_boot-vm-owned`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_ticket: Option<crate::db::launch_admission::BootTicket>,
+    /// See `LaunchFeatures::cli_init`. Kept out of the launch admission row,
+    /// where older releases refuse a field they do not know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cli_init: bool,
     /// Path to the agent rootfs directory.
     pub rootfs_path: PathBuf,
     /// Path to the storage disk file.

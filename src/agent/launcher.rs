@@ -542,6 +542,10 @@ pub struct LaunchFeatures {
     /// for the guest's CA bundle and hands them to the credential interceptor,
     /// so the VM process never reads a file of the caller's choosing.
     pub extra_ca_roots: Option<String>,
+    /// Set only by a CLI `machine start` that still has to set the machine up:
+    /// boot admission then marks the VM process it starts
+    /// (`VmRecord::cli_init_owner`).
+    pub cli_init: bool,
 }
 
 /// Whether a shared-pack-store `layers/` dir actually holds image layers — i.e.

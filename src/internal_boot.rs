@@ -216,7 +216,8 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                 "boot config does not belong to this startup",
             ));
         }
-        crate::db::SmolvmDb::open_at(&ticket.database)?.admit_vm_boot(&token)?;
+        crate::db::SmolvmDb::open_at(&ticket.database)?
+            .admit_vm_boot_with_cli_init(&token, config.cli_init)?;
     } else if config.startup_ticket.is_some() {
         return Err(crate::Error::agent_conflict(
             "admit VM startup",

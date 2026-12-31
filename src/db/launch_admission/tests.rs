@@ -706,3 +706,24 @@ fn a_link_planted_at_an_owned_path_is_no_resource_and_fails_no_other_machine() {
         .is_err());
     assert_eq!(fs::read(&other_disk).unwrap(), b"another disk");
 }
+
+/// Only a CLI start marks the VM process it is setting up, and a later boot by anything else drops the mark.
+#[test]
+fn boot_admission_marks_the_vm_a_cli_start_is_setting_up() {
+    if !crate::test_support::in_own_process!() {
+        return;
+    }
+    for cli_init in [true, false] {
+        let (_root, db, storage, mut record) = fixture();
+        record.cli_init_owner = Some((1, 1));
+        let launch = db
+            .reserve_vm_launch(Some(record), &storage, &[], &[])
+            .unwrap();
+        db.admit_vm_boot_with_cli_init(&launch.ticket.token, cli_init)
+            .unwrap();
+        let stored = db.get_vm("web").unwrap().unwrap();
+        assert!(stored.pid.is_some());
+        let expected = stored.pid.zip(stored.pid_start_time).filter(|_| cli_init);
+        assert_eq!(stored.cli_init_owner, expected);
+    }
+}

@@ -992,6 +992,7 @@ impl PackRunCmd {
 
             let boot_config = smolvm::agent::boot_config::BootConfig {
                 startup_ticket: None,
+                cli_init: false,
                 rootfs_path: rootfs_path.clone(),
                 storage_disk_path: storage_path.clone(),
                 storage_device: None,
@@ -2267,6 +2268,7 @@ fn run_from_cache(
             .unwrap_or_else(|| runtime_dir.path().join("overlay.raw"));
         let boot_config = smolvm::agent::boot_config::BootConfig {
             startup_ticket: None,
+            cli_init: false,
             rootfs_path: rootfs_path.clone(),
             storage_disk_path: storage_path.clone(),
             storage_device: None,
@@ -2808,6 +2810,7 @@ fn daemon_start(
         let _ = (&packed_mounts, &port_mappings, &vsock_path_clone);
         let boot_config = smolvm::agent::boot_config::BootConfig {
             startup_ticket: None,
+            cli_init: false,
             rootfs_path: rootfs_path.clone(),
             storage_disk_path: storage_path.clone(),
             storage_device: None,
