@@ -518,13 +518,43 @@ jobs:
           scripts/check-windows-boot.ps1 (Resolve-Path bundle/*/smolvm.exe).Path
 
   # ==========================================================================
+  # Continue a machine this build saves on older releases
+  # ==========================================================================
+  # People update at different times than the servers they move machines to, so
+  # a build that saves what older releases cannot continue must say so.
+  older-engines:
+    name: Older releases continue its machines
+    needs: build-dist
+    # Our own Mac: GitHub's cannot start a machine.
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-darwin-arm64
+          path: ${{ runner.temp }}/built
+
+      - name: Save a machine and continue it on older releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bundle="$(mktemp -d "$RUNNER_TEMP/bundle.XXXXXX")"
+          tar xzf "$RUNNER_TEMP"/built/smolvm-*-darwin-arm64.tar.gz -C "$bundle"
+          latest="$(gh release view --json tagName --jq '.tagName | ltrimstr("v")')"
+          scripts/check-older-engines.py "$bundle"/*/smolvm "$latest"
+
+  # ==========================================================================
   # Create GitHub Release
   # ==========================================================================
   release:
     name: Create Release
     if: startsWith(github.ref, 'refs/tags/v')
     # CI as well as the bundles: this is where a release that does not pass is stopped.
-    needs: [ci, build-dist, build-dist-windows, boot-windows]
+    needs: [ci, build-dist, build-dist-windows, boot-windows, older-engines]
     runs-on: ubuntu-latest
     permissions:
       contents: write

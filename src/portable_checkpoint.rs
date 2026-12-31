@@ -2461,6 +2461,8 @@ pub struct CheckpointRequirements {
     pub architecture: String,
     /// Engine release performing the capture.
     pub engine_version: String,
+    /// Oldest engine release that can continue the machine once saved.
+    pub oldest_engine: String,
     /// Format used by a standalone pause checkpoint.
     pub format_version: u32,
     /// Devices and carried assets required by the running guest.
@@ -2469,6 +2471,17 @@ pub struct CheckpointRequirements {
     pub cpus: u8,
     /// Configured guest memory in MiB.
     pub memory_mib: u32,
+}
+
+#[cfg(unix)]
+fn has_named_volumes(name: &str) -> Result<bool> {
+    let mounts = crate::mighty_volume::recorded_mounts(&crate::agent::vm_data_dir(name))?;
+    Ok(!mounts.is_empty())
+}
+
+#[cfg(not(unix))]
+fn has_named_volumes(_name: &str) -> Result<bool> {
+    Ok(false)
 }
 
 fn capture_device_profile(vm: &VmRecord) -> &'static str {
@@ -2505,7 +2518,18 @@ fn checkpoint_device_profile(
 /// Inspect a portable source without capturing memory, stopping execution,
 /// staging image archives, or allocating destination resources.
 pub fn capture_requirements(name: &str) -> Result<CheckpointRequirements> {
-    let (config, _) = validated_capture_source(name, false, false)?;
+    requirements(name, false)
+}
+
+/// [`capture_requirements`] for a machine that is to be paused and continued on
+/// another host. A pause also saves a machine with a bucket or filesystem
+/// mounted, which a checkpoint that leaves it running does not.
+pub fn pause_requirements(name: &str) -> Result<CheckpointRequirements> {
+    requirements(name, true)
+}
+
+fn requirements(name: &str, pausing: bool) -> Result<CheckpointRequirements> {
+    let (config, _) = validated_capture_source(name, false, pausing)?;
     let vm = config
         .vms
         .get(name)
@@ -2517,6 +2541,12 @@ pub fn capture_requirements(name: &str) -> Result<CheckpointRequirements> {
         pid_start_time: vm.pid_start_time,
         architecture: crate::platform::Arch::current().oci_arch().to_owned(),
         engine_version: crate::VERSION.to_owned(),
+        oldest_engine: smolvm_pack::oldest_engine::oldest_engine_for(
+            has_named_volumes(name)?,
+            !vm.remote_volumes.is_empty(),
+            pausing,
+        )
+        .to_string(),
         format_version: FORMAT_VERSION,
         device_profile: capture_device_profile(vm).to_owned(),
         cpus: vm.cpus,
