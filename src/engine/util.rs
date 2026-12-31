@@ -1,5 +1,8 @@
 //! Small shared pieces: errors in Docker's shape, ids, names, timestamps.
 
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
@@ -127,22 +130,90 @@ pub(crate) fn unix_seconds(ts: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// A `since`/`until` query value: Unix seconds (with optional fraction),
-/// an RFC 3339 timestamp, or a duration back from now (`10m`).
-pub(crate) fn parse_time_filter(value: &str) -> Option<std::time::SystemTime> {
+/// Seconds between Docker's zero time and the Unix epoch.
+pub(crate) const UNIX_EPOCH_SECONDS: u64 = 62_135_596_800;
+
+/// Accumulate components with checked arithmetic. Even when each part fits,
+/// their sum can overflow inside humantime before the caller can check it.
+fn filter_duration(mut value: &str) -> Option<Duration> {
+    static PART: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^([0-9]*)(\.[0-9]*)?\s*([a-zA-Zµμ]+)\s*").unwrap());
+    let mut total = Duration::ZERO;
+    while !value.is_empty() {
+        let part = PART.captures(value)?;
+        let component = humantime::parse_duration(&part[0]).ok().or_else(|| {
+            // Go also accepts ".5h", "1.s", either spelling of µs and
+            // fractions below a nanosecond. Keep the whole part exact.
+            let fraction = part.get(2).map_or("", |m| m.as_str());
+            if part[1].is_empty() && fraction.len() < 2 {
+                return None;
+            }
+            let unit = if &part[3] == "μs" { "us" } else { &part[3] };
+            let whole = if part[1].is_empty() { "0" } else { &part[1] };
+            let mut d = humantime::parse_duration(&format!("{whole}{unit}")).ok()?;
+            if fraction.len() > 1 {
+                let scale = humantime::parse_duration(&format!("1{unit}")).ok()?;
+                let nanos = fraction.parse::<f64>().ok()? * scale.as_nanos() as f64;
+                d = d.checked_add(Duration::from_nanos(nanos as u64))?;
+            }
+            Some(d)
+        })?;
+        total = total.checked_add(component)?;
+        value = &value[part[0].len()..];
+    }
+    Some(total)
+}
+
+/// A time filter is a Unix timestamp, a date or a duration back from now.
+pub(crate) fn parse_time_filter(value: &str) -> Option<SystemTime> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
-    if let Ok(secs) = value.parse::<f64>() {
-        return Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(secs.max(0.0)));
+    // Converting the whole timestamp to a float can round a cutoff up to the
+    // next second. Keep the fractional part separate and exact.
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    if unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let (seconds, nanos) = match unsigned.split_once('.') {
+            Some((seconds, frac)) if (1..=9).contains(&frac.len()) => (
+                seconds,
+                frac.parse::<u32>().ok()? * 10_u32.pow(9 - frac.len() as u32),
+            ),
+            Some(_) => return None,
+            None => (unsigned, 0),
+        };
+        let seconds = seconds.parse::<u64>().ok()?;
+        // Docker clients can send pre-epoch Unix timestamps for historical events.
+        if value.starts_with('-') {
+            return Some(UNIX_EPOCH);
+        }
+        // Docker stores signed seconds from year 1. Reject dates that would wrap.
+        if seconds > i64::MAX as u64 - UNIX_EPOCH_SECONDS {
+            return None;
+        }
+        return UNIX_EPOCH.checked_add(Duration::new(seconds, nanos));
     }
-    if let Ok(t) = humantime::parse_rfc3339_weak(value) {
-        return Some(t);
+    if value.as_bytes().get(4) == Some(&b'-') {
+        if value.get(10..)?.contains(['+', '-', 'Z', 'z']) {
+            return chrono::DateTime::parse_from_rfc3339(value)
+                .ok()
+                .map(Into::into);
+        }
+        return humantime::parse_rfc3339_weak(value).ok();
     }
-    humantime::parse_duration(value)
-        .ok()
-        .and_then(|d| std::time::SystemTime::now().checked_sub(d))
+    let magnitude = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if magnitude.is_empty() {
+        return None;
+    }
+    let duration = filter_duration(magnitude)?;
+    if duration.as_nanos() > i64::MAX as u128 {
+        return None;
+    }
+    if value.starts_with('-') {
+        SystemTime::now().checked_add(duration)
+    } else {
+        SystemTime::now().checked_sub(duration)
+    }
 }
 
 /// A random `adjective_surname` container name, like Docker's.
@@ -442,9 +513,19 @@ mod tests {
     fn time_filters() {
         assert_eq!(
             parse_time_filter("10"),
-            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10))
+            Some(UNIX_EPOCH + Duration::from_secs(10))
         );
-        assert!(parse_time_filter("5m").is_some());
-        assert!(parse_time_filter("2026-01-02T03:04:05Z").is_some());
+        assert_eq!(parse_time_filter("-28800.000000000"), Some(UNIX_EPOCH));
+
+        // Logs and events still treat a date without a zone as UTC.
+        let midnight = Some(UNIX_EPOCH + Duration::from_secs(1_483_488_000));
+        assert_eq!(parse_time_filter("2017-01-04T00:00:00"), midnight);
+        assert_eq!(parse_time_filter("2017-01-04T00:00:00Z"), midnight);
+        assert_eq!(parse_time_filter("2017-01-04T08:00:00+08:00"), midnight);
+
+        let five_minutes = Duration::from_secs(300);
+        let start = SystemTime::now() - five_minutes;
+        let cutoff = parse_time_filter("5m").unwrap();
+        assert!((start..=SystemTime::now() - five_minutes).contains(&cutoff));
     }
 }

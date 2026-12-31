@@ -5116,6 +5116,7 @@ mod tests {
             memory_kept_beside: false,
             volumes: Vec::new(),
             host_mounts: Vec::new(),
+            remote_volumes: Vec::new(),
             version: 1,
             runtime_abi: "test".into(),
             host_platform: "linux/amd64".into(),

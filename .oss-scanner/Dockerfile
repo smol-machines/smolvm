@@ -44,7 +44,7 @@ RUN cargo fetch --locked
 
 # Debug build of every crate and every target, as CI's clippy pass compiles them: the
 # smolvm CLI and library, the network, credential, pack, checkpoint, OCI-layer, registry,
-# protocol, Smolfile, S3 and CUDA crates, the containerd shim, and the guest agent.
+# protocol, Smolfile, and S3 crates, the containerd shim, and the guest agent.
 RUN cargo build --locked --workspace --all-targets
 
 # The guest agent as it ships: a static musl binary for this host's architecture.
@@ -61,7 +61,7 @@ RUN cargo test --locked --workspace --no-run
 RUN tini -s -- bash -c ' \
       (timeout 1800 cargo test --locked --offline --lib \
           -p smolvm -p smolvm-pack -p smolvm-registry -p smolvm-protocol \
-          -p smolfile -p smolvm-cuda -p smolvm-s3fs \
+          -p smolfile -p smolvm-s3fs \
         || echo "WARNING: smolvm unit tests reported failures") \
       && (timeout 900 cargo test --locked --offline -p smolvm-agent --bins \
         || echo "WARNING: smolvm-agent unit tests reported failures") \

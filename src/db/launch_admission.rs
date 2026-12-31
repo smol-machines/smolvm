@@ -663,8 +663,16 @@ impl SmolvmDb {
         })
     }
 
-    /// Called only by the mandatory owned-boot entry point, before VM setup.
+    /// Called by tests and non-CLI boot paths that do not run unfinished init.
+    #[cfg(test)]
     pub(crate) fn admit_vm_boot(&self, token: &str) -> Result<()> {
+        self.admit_vm_boot_with_cli_init(token, false)
+    }
+
+    /// Called only by the mandatory owned-boot entry point, before VM setup.
+    /// The CLI-init marker travels in the transient boot config, not in the
+    /// persisted admission row, so older releases can still read that row.
+    pub(crate) fn admit_vm_boot_with_cli_init(&self, token: &str, cli_init: bool) -> Result<()> {
         // A transfer's exclusive gate and this transaction establish one order
         // for revoking pending tickets versus registering an executing helper.
         let _gate = self.transfer_gate(false)?;
@@ -705,6 +713,9 @@ impl SmolvmDb {
                 if !matches!(record.state, RecordState::Paused | RecordState::Pausing) {
                     record.state = RecordState::Running;
                 }
+                // Set with the boot, so a start interrupted while the VM comes
+                // up is recognized like one interrupted during setup.
+                record.cli_init_owner = cli_init.then_some((child.pid, child.start));
                 record.engine_build = Some(crate::ENGINE_BUILD.to_owned());
                 // An intentional stop suppresses supervision until another
                 // admitted start. Preserve the budget of automatic retries.

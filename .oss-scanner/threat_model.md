@@ -31,10 +31,9 @@ Treat these as attacker-controlled:
   TLS-terminating interceptor that substitutes placeholder credentials for real ones in guest
   HTTPS requests; it must never leak the real value to the guest or send it to a host the
   rule did not name.
-- **Guest CUDA calls (experimental).** `crates/smolvm-cuda`, `src/cuda_host.rs` and
-  `src/cuda_daemon.rs` execute Driver and Runtime API calls on the host GPU that the guest
-  shims (`smolvm-cuda-shim`, `smolvm-cudart-shim`, `smolvm-nvml-shim`, `smolvm-cuda-guest`)
-  marshal over vsock. Handles, sizes and pointers in those messages are hostile.
+- **Guest GPU device (experimental).** `crates/smol-nvidia` forwards selected driver requests
+  from a trusted Linux VM to a host broker. Arbitrary GPU command streams are outside
+  the broker validation boundary. Keep this device off multi-tenant workers.
 - **Guest filesystem content on the host.** The guest's storage disk and overlay, anything
   the host extracts from them (`smolvm pack create --from-vm`, `machine cp` downloads,
   checkpoint capture in `src/portable_checkpoint.rs`, `crates/smolvm-checkpoint`), and the
@@ -76,8 +75,7 @@ Most important, in this order:
 3. `crates/smolvm-network` and `crates/smolvm-credentials`: the egress policy and the
    relays. A guest that reaches a destination the policy denied, or that learns a real
    credential, is a boundary failure.
-4. `crates/smolvm-cuda` and `src/cuda_host.rs`: host-side execution of guest-marshalled GPU
-   calls.
+4. `crates/smol-nvidia` handles GPU requests, shared memory and device lifetimes.
 5. `src/api/` and `src/secrets.rs`: the API's refusal of secret references, protected
    mounts and nested virtualization; the resolution of secret references at launch.
 6. `src/vm/`, `src/storage.rs`, `src/db*`, `src/pool.rs`: state under the user's data
@@ -98,7 +96,7 @@ workspace with every test compiled, the guest agent also as a static musl binary
 `cargo test --offline` works.
 
 - **Unit tests**: `cargo test --lib -p smolvm -p smolvm-pack -p smolvm-registry
-  -p smolvm-protocol -p smolfile -p smolvm-cuda -p smolvm-s3fs`, plus
+  -p smolvm-protocol -p smolfile -p smolvm-s3fs`, plus
   `cargo test -p smolvm-agent --bins` and `cargo test -p smolvm-shim`. Run them as the
   unprivileged `scanner` user (`runuser -u scanner -- cargo test …`), as CI does: as root,
   checkpoint install takes the service's shared-base layout and

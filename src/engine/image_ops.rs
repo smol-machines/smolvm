@@ -1141,7 +1141,7 @@ async fn push_inner(
     let refs: Vec<ImageRef> = if !tag.is_empty() {
         vec![ImageRef::parse(&format!("{}:{tag}", base.familiar_repo()))
             .map_err(ApiError::bad_request)?]
-    } else if name.contains(':') && !name.ends_with(':') {
+    } else if smolvm_protocol::image_repo(name) != name {
         vec![base.clone()]
     } else {
         let repo = base.familiar_repo();
@@ -1410,6 +1410,18 @@ mod tests {
             serde_json::json!(["/bin/sh", "-c", "/run.sh"])
         );
         assert!(apply_changes(&mut c, &["RUN true".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_registry_port_does_not_select_latest_for_an_all_tags_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = super::super::test_engine(dir.path());
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        let name = "registry:5000/team/app";
+        let err = push_inner(&engine, name, "", crate::registry::PullAuth::Anonymous, &tx)
+            .await
+            .unwrap_err();
+        assert!(err.message.ends_with(name), "{}", err.message);
     }
 
     #[test]

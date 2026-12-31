@@ -83,9 +83,6 @@ pub mod cli;
 // The CLI modules name this crate as a dependency would, so they compile
 // unchanged inside it.
 extern crate self as smolvm;
-#[cfg(unix)]
-pub mod cuda_daemon;
-pub mod cuda_host;
 /// Canonical shared data models and constants used across adapters.
 pub mod data;
 pub mod db;

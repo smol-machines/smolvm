@@ -1695,36 +1695,58 @@ impl CredentialLaunch {
     /// count: those held under its name for a machine since deleted are not
     /// this machine's. The same goes for a branch's golden, so `golden` is
     /// that machine's record ([`Self::golden`]) as it is now.
+    ///
+    /// A binding fed by a host command has it run here, once, and its value
+    /// travels the same way: the boot process may not start programs.
     pub fn child_env(
         &mut self,
         golden: Option<&VmRecord>,
-    ) -> Vec<(String, Option<zeroize::Zeroizing<String>>)> {
-        let held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
-        // A branch uses its golden's values unless some were supplied for the
-        // branch itself: it restores guest state that already relies on them,
-        // and its own name is new to whoever supplied the golden's.
-        let supplied = held
-            .get(&self.machine)
-            .and_then(|held| held.values_for(self.record.as_ref()))
-            .or_else(|| {
-                let golden = self.golden().and(golden)?;
-                held.get(&self.ca_owner)?
-                    .values_for(golden.database_identity.as_ref())
-            });
+    ) -> Result<Vec<(String, Option<zeroize::Zeroizing<String>>)>> {
+        let supplied = self.supplied_values(golden);
+        let mut printed = BTreeMap::<String, zeroize::Zeroizing<String>>::new();
         let mut env = Vec::new();
         for (index, binding) in self.policy.credentials.iter().enumerate() {
-            let value = supplied
-                .and_then(|values| values.get(&binding.name))
-                .cloned();
-            if value.is_none() && !self.supplied_only && self.sources.contains_key(&binding.name) {
-                continue;
+            let mut value = supplied.get(&binding.name).cloned();
+            if value.is_none() && !self.supplied_only {
+                if let Some(source) = self.sources.get(&binding.name) {
+                    let Some(command) = &source.from_command else {
+                        continue;
+                    };
+                    if !printed.contains_key(command) {
+                        let output = crate::secrets::resolve_secret_ref(
+                            &binding.environment_variable,
+                            source,
+                            crate::secrets::ResolutionScope::RecordReplay,
+                        )?;
+                        printed.insert(command.clone(), output);
+                    }
+                    value = printed.get(command).cloned();
+                }
             }
             let var = supplied_var(index);
             self.sources
                 .insert(binding.name.clone(), crate::secrets::env_ref(var.clone()));
             env.push((var, value));
         }
-        env
+        Ok(env)
+    }
+
+    /// The values supplied for this launch. Copied, so the process-wide lock
+    /// is not held while a command runs.
+    fn supplied_values(&self, golden: Option<&VmRecord>) -> SuppliedValues {
+        let held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
+        // A branch uses its golden's values unless some were supplied for the
+        // branch itself: it restores guest state that already relies on them,
+        // and its own name is new to whoever supplied the golden's.
+        held.get(&self.machine)
+            .and_then(|held| held.values_for(self.record.as_ref()))
+            .or_else(|| {
+                let golden = self.golden().and(golden)?;
+                held.get(&self.ca_owner)?
+                    .values_for(golden.database_identity.as_ref())
+            })
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -1912,6 +1934,13 @@ impl CredentialResolver for SecretRefResolver {
             .get(&request.binding)
             .cloned()
             .ok_or(ResolveError::Unknown)?;
+        if source.from_command.is_some() {
+            // This process may not start programs. Whoever starts the machine
+            // or changes its bindings runs the command and hands the value over.
+            return Err(ResolveError::Unavailable(
+                "its command has not been run; use `machine credentials refresh`".into(),
+            ));
+        }
         crate::secrets::resolve_secret_ref_classified(
             &request.binding,
             &source,
@@ -2964,7 +2993,7 @@ mod tests {
         let (_dir, _db, record) = stored(machine);
         supply_values(machine, &record, value("a", "value-a"));
         let mut l = launch(&record, false);
-        let env = l.child_env(None);
+        let env = l.child_env(None).unwrap();
         // The supplied binding moves to a private variable carrying its value.
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, "SMOLVM_CREDENTIAL_0");
@@ -2978,7 +3007,7 @@ mod tests {
         // The launch, as written to the boot config, names but never holds it.
         assert!(!serde_json::to_string(&l).unwrap().contains("value-a"));
         forget_values(machine);
-        assert!(launch(&record, false).child_env(None).is_empty());
+        assert!(launch(&record, false).child_env(None).unwrap().is_empty());
     }
 
     /// This process holds values by machine name and hears of a delete only
@@ -2994,13 +3023,13 @@ mod tests {
         db.remove_vm(machine).unwrap();
         db.insert_vm(machine, &record).unwrap();
         let successor = db.get_vm(machine).unwrap().unwrap();
-        let env = launch(&successor, true).child_env(None);
+        let env = launch(&successor, true).child_env(None).unwrap();
         assert_eq!(env.len(), 2);
         assert!(env.iter().all(|(_, value)| value.is_none()), "{env:?}");
         // nor are they kept for it by a binding change that keeps `a`
         let kept = retain_and_supply_values(machine, &successor, &["a"], value("b", "value-b"));
         assert_eq!(kept.keys().collect::<Vec<_>>(), ["b"]);
-        let env = launch(&successor, true).child_env(None);
+        let env = launch(&successor, true).child_env(None).unwrap();
         assert!(env[0].1.is_none(), "{env:?}");
         assert_eq!(env[1].1.as_deref().map(String::as_str), Some("value-b"));
         // and a launch that names no record is handed none
@@ -3008,6 +3037,7 @@ mod tests {
         unidentified.record = None;
         assert!(unidentified
             .child_env(None)
+            .unwrap()
             .iter()
             .all(|(_, value)| value.is_none()));
         forget_values(machine);
@@ -3033,18 +3063,18 @@ mod tests {
         .unwrap();
         l.supplied_only = true;
         l.record = clone_record.database_identity.clone();
-        let env = l.child_env(Some(&golden_record));
+        let env = l.child_env(Some(&golden_record)).unwrap();
         assert_eq!(env[0].1.as_deref().map(String::as_str), Some("golden-a"));
         // not those of an earlier machine of the golden's name
         db.remove_vm(golden).unwrap();
         db.insert_vm(golden, &golden_record).unwrap();
         let successor = db.get_vm(golden).unwrap().unwrap();
-        let env = l.child_env(Some(&successor));
+        let env = l.child_env(Some(&successor)).unwrap();
         assert!(env[0].1.is_none(), "{env:?}");
-        let env = l.child_env(None);
+        let env = l.child_env(None).unwrap();
         assert!(env[0].1.is_none(), "{env:?}");
         supply_values(clone, &clone_record, value("a", "branch-a"));
-        let env = l.child_env(Some(&golden_record));
+        let env = l.child_env(Some(&golden_record)).unwrap();
         assert_eq!(env[0].1.as_deref().map(String::as_str), Some("branch-a"));
         forget_values(golden);
         forget_values(clone);
@@ -3056,7 +3086,7 @@ mod tests {
         let (_dir, _db, record) = stored(machine);
         forget_values(machine);
         let mut l = launch(&record, true);
-        let env = l.child_env(None);
+        let env = l.child_env(None).unwrap();
         // Nothing supplied: both bindings point at variables that are removed.
         assert_eq!(env.len(), 2);
         assert!(env
@@ -3070,6 +3100,48 @@ mod tests {
             l.sources["b"].from_env.as_deref(),
             Some("SMOLVM_CREDENTIAL_1")
         );
+    }
+
+    /// The process that starts the machine runs the command, once however many bindings share it, and the boot
+    /// config is left with neither the command nor its output.
+    #[cfg(unix)]
+    #[test]
+    fn a_bindings_command_is_run_by_the_process_that_starts_the_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs");
+        let policy = CredentialPolicy {
+            credentials: ["a=GH_TOKEN@api.github.com", "b=GH_TOKEN@uploads.github.com"]
+                .map(|b| parse_credential_flag(b).unwrap())
+                .into(),
+        };
+        let placeholders = smolvm_credentials::generate_placeholders(&policy);
+        let command = format!("echo x >> '{}'; echo hunter2", log.display());
+        let refs = BTreeMap::from([("GH_TOKEN".to_string(), crate::secrets::command_ref(command))]);
+        let mut launch =
+            CredentialLaunch::from_parts("m", &policy, &placeholders, &refs, None).unwrap();
+        let env = launch.child_env(None).unwrap();
+        assert_eq!(env.len(), 2);
+        assert!(env
+            .iter()
+            .all(|(_, v)| v.as_deref().map(String::as_str) == Some("hunter2")));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        assert!(launch.sources.values().all(|s| s.from_command.is_none()));
+        assert!(!serde_json::to_string(&launch).unwrap().contains("hunter2"));
+
+        let refs = BTreeMap::from([(
+            "GH_TOKEN".to_string(),
+            crate::secrets::command_ref("exit 1"),
+        )]);
+        let mut launch =
+            CredentialLaunch::from_parts("m", &policy, &placeholders, &refs, None).unwrap();
+        assert!(launch.child_env(None).is_err());
+        // A machine whose values only an API caller supplies runs nothing.
+        launch.supplied_only = true;
+        assert!(launch
+            .child_env(None)
+            .unwrap()
+            .iter()
+            .all(|(_, v)| v.is_none()));
     }
 
     #[test]
@@ -3521,7 +3593,7 @@ mod tests {
         .unwrap();
         assert_eq!(host_sources(&name, &api), vec!["gh"]);
         let mut launch = CredentialLaunch::for_record(&name, &api).unwrap();
-        let env = launch.child_env(None);
+        let env = launch.child_env(None).unwrap();
         // nothing supplied: both point at a variable the boot process does not get
         assert_eq!(env.len(), 2);
         assert!(env.iter().all(|(_, value)| value.is_none()));

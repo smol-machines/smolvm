@@ -248,7 +248,7 @@ impl LibkrunVm {
 
                 // `krun_add_virtiofs3` is already unwrapped above (the root fs
                 // requires it), so use it directly with the shared policy.
-                let dax_window = crate::agent::virtiofs::user_mount_dax_window(&mount.target);
+                let dax_window = crate::agent::virtiofs::user_mount_dax_window();
                 let ret = krun_add_virtiofs3(
                     ctx,
                     tag.as_ptr(),

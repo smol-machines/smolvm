@@ -1413,9 +1413,8 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             if !disks.is_empty() {
                 return Err(fixed("attached disks", TOPOLOGY));
             }
-            if !remote_volumes.is_empty() {
-                return Err(fixed("remote volumes", TOPOLOGY));
-            }
+            let remote_volumes =
+                crate::remote_volume::restored(&checkpoint.remote_volumes, remote_volumes)?;
             if !disk_volumes.is_empty() {
                 return Err(fixed("disk volumes", TOPOLOGY));
             }
@@ -1735,7 +1734,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 disks: Vec::new(),
                 cache_disk,
                 mounts,
-                remote_volumes: Vec::new(),
+                remote_volumes,
                 disk_volumes: Vec::new(),
                 net,
                 network_backend,
@@ -2091,6 +2090,7 @@ impl ResolvedSpec {
             init,
             // A restored guest already ran its first start.
             init_completed: is_restore,
+            cli_init_owner: None,
             remote_volumes,
             env,
             secret_refs,

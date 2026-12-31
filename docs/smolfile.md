@@ -116,6 +116,11 @@ GCP_CREDS    = { from_file = "/abs/creds.json" }  # absolute host file (at launc
 API_TOKEN    = { from_keychain = "acme-api/ci" }  # macOS Keychain or Linux Secret Service item, SERVICE[/ACCOUNT] (at launch)
 ```
 
+A Smolfile cannot name a command to run on the host, because it often comes with
+someone else's repository. To take a secret from a command, such as a password
+manager's CLI, pass `--secret-command GUEST_VAR=COMMAND` to `machine run`,
+`create`, `exec` or `branch`.
+
 Credential bindings are `[[network.credentials]]` tables, described in
 [credential substitution](credential-substitution.md). The other accepted keys
 are `net_backend`, `rosetta`, `cuda`, `auto_graph`, `docker_socket`,
@@ -125,6 +130,13 @@ are `net_backend`, `rosetta`, `cuda`, `auto_graph`, `docker_socket`,
 Smolfile form of `machine start`'s `--branchable`, `--branch-pool-size` and
 `--cuda-vram-limit-mib`. A `[service]` table (`port`, `protocol`) is accepted as
 deployment metadata and does not change the machine.
+
+For the [virtual NVIDIA device](gpu.md#virtual-nvidia-device), run
+`smolvm machine run --cuda -s Smolfile` on the preview build. A trusted
+project can keep `cuda = true` in its Smolfile. The operator must still
+pass `--cuda` to grant GPU access. Use an image with dependencies already
+installed. The device does not support `init`, branching, or `gpu = true`
+alongside CUDA. Set the GPU budget with `--cuda-vram-limit-mib` on the CLI.
 
 ## User names and numeric IDs
 

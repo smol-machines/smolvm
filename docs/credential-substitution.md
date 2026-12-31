@@ -150,6 +150,9 @@ a running machine the values in the current shell without a restart.
 1. A `[secrets]` reference (or `--secret-env` / `--secret-file`) under the
    **same variable name** as the binding's `environment_variable`. That
    reference feeds the substitution instead of being injected as plaintext.
+   An environment variable, file or keychain item is read on every request. A
+   `--secret-command` runs once when the machine starts; `machine credentials
+   refresh` runs it again and hands a running machine the new value.
 2. Otherwise, the host environment variable of that name, as `machine start`
    saw it. This is the `dotenvx run -- smolvm machine start …` path: decrypted
    values live only in the host process.
@@ -314,10 +317,27 @@ the destination. The interceptor reads the TLS server name:
   The server name is read again whenever the server asks for the ClientHello
   again (a TLS 1.3 HelloRetryRequest): a connection that then names another
   host is closed.
+- **Any other connection to an address a credential host is served from**:
+  relayed only when the server there presents a certificate, valid under a
+  trusted root, for the name the connection gives, as other sites of the same
+  CDN do. A connection that names no host, or one the server has no such
+  certificate for, is closed: the server could answer it as the credential
+  host, and that answer would go back unchecked. smolvm looks these addresses
+  up when the first connection is made and every minute, and adds each one an
+  intercepted request goes to.
 - **A TLS handshake whose server name cannot be read** (a ClientHello that is
   malformed, or that with its record headers takes more than 16 KiB): the
   connection is closed. The server could still read from it the name of a host
   some binding allows, and its responses would go back unchecked.
+
+Scrubbing covers what comes back through an intercepted connection. The guest
+can still read a value a host stores and shows on another path: a second host
+with its own certificate that serves the same data, even when only the `Host`
+header of a relayed connection asks for the credential host; a port other than
+443; or an address smolvm has not seen the host at. A wildcard such as
+`*.example.com` has no address to look up until a host under it is used. Bind
+every host that can show the value, and limit the rest with `--allow-host` and
+`--enforce-sni`.
 
 Bindings changed while the machine runs apply from the next request. A host a
 removed binding allowed stays intercepted until the machine stops, with nothing

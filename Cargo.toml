@@ -4,12 +4,6 @@ members = [
     "crates/mighty-sdk",
     "crates/smolvm-checkpoint",
     "crates/smolvm-agent",
-    "crates/smolvm-cuda",
-    "crates/smolvm-cuda-guest",
-    "crates/smolvm-cuda-shim",
-    "crates/smolvm-cuda-codegen",
-    "crates/smolvm-cudart-shim",
-    "crates/smolvm-nvml-shim",
     "crates/smolvm-network",
     "crates/smolvm-credentials",
     "crates/smolvm-oci-layer",
@@ -34,6 +28,10 @@ repository = "https://github.com/smol-machines/smolvm"
 keywords = ["microvm", "container", "virtualization"]
 categories = ["virtualization", "command-line-utilities"]
 
+[features]
+# Opt-in Linux x86-64 preview. Requires the matching VMM and guest kernel.
+cuda-device = ["dep:smol-nvidia"]
+
 [lib]
 name = "smolvm"
 path = "src/lib.rs"
@@ -41,6 +39,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "smolvm"
 path = "src/main.rs"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+smol-nvidia = { path = "crates/smol-nvidia", optional = true, features = ["supervisor"] }
 
 [dependencies]
 anyhow = "1"
@@ -50,7 +51,6 @@ smolvm-credentials = { path = "crates/smolvm-credentials", version = "1.40.12" }
 smolvm-checkpoint = { path = "crates/smolvm-checkpoint", version = "1.40.12" }
 smolvm-network = { path = "crates/smolvm-network", version = "1.40.12" }
 smolvm-protocol = { path = "crates/smolvm-protocol", version = "1.40.12" }
-smolvm-cuda = { path = "crates/smolvm-cuda", version = "1.40.12" }
 smolvm-pack = { path = "crates/smolvm-pack", version = "1.40.12" }
 smolvm-registry = { path = "crates/smolvm-registry", version = "1.40.12" }
 smolvm-oci-layer = { path = "crates/smolvm-oci-layer", version = "1.40.12" }
@@ -140,6 +140,7 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 mighty-sdk = { path = "crates/mighty-sdk", version = "0.1.0" }
 
 # Seccomp + Landlock for the VM boot subprocess (runtime isolation). Linux-only

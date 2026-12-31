@@ -237,10 +237,7 @@ No unreferenced layers to remove.
 So it is worth running while the machine still exists and before deleting it, which is the order
 `scripts/cleanup.sh` uses. Run after the delete it is a silent no-op.
 
-## Corrections
+## CUDA
 
-- **2026-12-04, v1.39.0 Windows run.** `SKILL.md` listed CUDA among the pack settings that are
-  defaults a flag replaces. From v1.38.3 (#2538) a pack made from a `--cuda` machine only asks for
-  CUDA: `machine create --from`, `pack run` and the stub open the host's CUDA bridge only on
-  `--cuda` (or `SMOLVM_CUDA=1` for `pack run` and the stub), and the stub run without it prints
-  `note: this pack asks for CUDA; pass --cuda to give it the host's GPU`. The line now says so.
+Older instructions for CUDA packs apply to the retired shim implementation.
+Use a trusted OCI image or rootfs with the [virtual NVIDIA device](../../gpu.md#virtual-nvidia-device).

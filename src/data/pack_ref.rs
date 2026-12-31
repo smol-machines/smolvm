@@ -242,7 +242,11 @@ pub async fn resolve_pack_ref(
     } else {
         format!("https://{}", effective_registry)
     };
-    let mut client = smolvm_registry::RegistryClient::new(base_url);
+    let mut client = crate::registry::reach_for_requests(
+        smolvm_registry::RegistryClient::new(base_url),
+        &parsed.registry,
+        &settings.machines,
+    );
     if let Some(token) = identity_token {
         client = client.with_identity_token(token.to_string());
     } else if let Some(cred) = configured_credential(&settings, effective_registry) {

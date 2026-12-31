@@ -123,7 +123,7 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
         ports: record.port_mappings().iter().map(PortSpec::from).collect(),
         network: record.network,
         gpu: record.gpu.unwrap_or(false),
-        cuda: record.cuda,
+        cuda: record.cuda_configured(),
         network_backend: record.network_backend,
         allowed_cidrs: record.allowed_cidrs.clone(),
         egress_rules: record.egress_rules.clone(),
@@ -1871,8 +1871,22 @@ fn checked_memory_url(raw: &str) -> Result<reqwest::Url, ApiError> {
 /// to the one job it exists for.
 const CHECKPOINT_SOURCE_HOSTS: [&str; 2] = ["storage.googleapis.com", "storage.cloud.google.com"];
 
+/// Whether `host` is an Amazon S3 bucket, `<bucket>.s3.<region>.amazonaws.com`.
+/// Nothing looser: other names under `amazonaws.com` are customers' own servers.
+fn is_s3_bucket_host(host: &str) -> bool {
+    host.strip_suffix(".amazonaws.com")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .is_some_and(|(service, region)| {
+            !region.is_empty()
+                && service
+                    .strip_suffix(".s3")
+                    .is_some_and(|bucket| !bucket.is_empty())
+        })
+}
+
 /// Validate a checkpoint source URL, returning it only when it is an HTTPS URL
-/// pointing at [`CHECKPOINT_SOURCE_HOSTS`] (or a bucket subdomain of one).
+/// pointing at [`CHECKPOINT_SOURCE_HOSTS`] (or a bucket subdomain of one) or an
+/// S3 bucket.
 fn checked_checkpoint_source(raw: &str) -> Result<reqwest::Url, ApiError> {
     let url = reqwest::Url::parse(raw)
         .map_err(|error| ApiError::BadRequest(format!("invalid checkpoint source url: {error}")))?;
@@ -1886,7 +1900,8 @@ fn checked_checkpoint_source(raw: &str) -> Result<reqwest::Url, ApiError> {
         .ok_or_else(|| ApiError::BadRequest("checkpoint source url has no host".to_string()))?;
     let allowed = CHECKPOINT_SOURCE_HOSTS
         .iter()
-        .any(|h| host == *h || host.ends_with(&format!(".{h}")));
+        .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+        || is_s3_bucket_host(host);
     if !allowed {
         return Err(ApiError::BadRequest(format!(
             "checkpoint source host {host} is not an allowed object store"
@@ -2404,6 +2419,12 @@ mod checkpoint_source_tests {
             "https://10.0.0.2/",
             "file:///etc/shadow",
             "https://storage.googleapis.com.evil.test/o",
+            "https://b.s3.us-east-1.amazonaws.com.evil.test/o",
+            "https://ec2-1-2-3-4.compute-1.amazonaws.com/o",
+            "https://my-lb.us-east-1.elb.amazonaws.com/o",
+            "https://s3.us-east-1.amazonaws.com/b/o",
+            "https://xs3.us-east-1.amazonaws.com/o",
+            "https://b.s3..amazonaws.com/o",
             "https://evil.test/storage.googleapis.com",
             "gopher://storage.googleapis.com/",
         ] {
@@ -2428,6 +2449,7 @@ mod checkpoint_source_tests {
         for raw in [
             "https://storage.googleapis.com/smolmachines-snapshots/o.smolcheckpoint?x-goog-signature=ab",
             "https://smolmachines-snapshots.storage.googleapis.com/o.smolcheckpoint?x-goog-signature=ab",
+            "https://snapshots.s3.eu-west-1.amazonaws.com/o.smolcheckpoint?X-Amz-Signature=ab",
             "https://storage.cloud.google.com/smolmachines-snapshots/o.smolcheckpoint",
         ] {
             assert!(
@@ -2445,6 +2467,7 @@ fn restore_create_request(
     name: &str,
     options: &RestoreCheckpointQuery,
     registry_token: Option<String>,
+    filesystems: Option<String>,
 ) -> Result<CreateMachineRequest, ApiError> {
     fn field<T: serde::de::DeserializeOwned>(
         raw: &Option<String>,
@@ -2462,6 +2485,7 @@ fn restore_create_request(
     let egress_rules: Vec<smolvm_protocol::EgressRule> =
         field(&options.egress_rules, "egress rules")?.unwrap_or_default();
     let volumes: Option<serde_json::Value> = field(&options.volumes, "volumes")?;
+    let filesystems: Option<serde_json::Value> = field(&filesystems, "filesystems")?;
     serde_json::from_value(serde_json::json!({
         "name": name,
         "ports": ports,
@@ -2473,6 +2497,7 @@ fn restore_create_request(
         "volumeNamespace": options.volume_namespace,
         "storageVolume": options.storage_volume,
         "volumes": volumes.unwrap_or_else(|| serde_json::json!([])),
+        "filesystems": filesystems.unwrap_or_else(|| serde_json::json!([])),
     }))
     .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))
 }
@@ -2501,12 +2526,17 @@ pub async fn restore_portable_checkpoint(
     validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
     // Pull credential for the pack a checkpoint's layers come from, sent as a
     // header so it stays out of URLs and request logs.
-    let registry_token = request
-        .headers()
-        .get("x-smolvm-registry-token")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let mut create = restore_create_request(&name, &options, registry_token)?;
+    let header = |headers: &axum::http::HeaderMap, name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let registry_token = header(request.headers(), "x-smolvm-registry-token");
+    // `filesystems` of a create request, for a checkpoint of a machine that has
+    // them mounted. A header too: each carries the pass that opens it.
+    let filesystems = header(request.headers(), "x-smolvm-filesystems");
+    let mut create = restore_create_request(&name, &options, registry_token, filesystems)?;
     // The machine's RAM starts on its way at once, beside the checkpoint's own
     // fetch, into the directory its restore tree is made in.
     let memory = match options.memory_url.as_deref() {
@@ -5806,7 +5836,6 @@ async fn prepare_and_boot_branches(
                         fork_env,
                         wait_ready,
                         hold: false,
-                        cuda_worker_ready_timeout: None,
                         boot_permit: None,
                     },
                 )
@@ -6094,7 +6123,6 @@ async fn fork_machine_transaction(
             fork_env,
             wait_ready,
             hold: req_hold,
-            cuda_worker_ready_timeout: None,
             boot_permit: None,
         },
     )
@@ -6223,7 +6251,6 @@ pub(crate) async fn fork_held_machines_inner(
                             fork_env: Vec::new(),
                             wait_ready: true,
                             hold: true,
-                            cuda_worker_ready_timeout: Some(ready_timeout),
                             boot_permit: Some(boot_permit),
                         },
                     )
@@ -6236,10 +6263,7 @@ pub(crate) async fn fork_held_machines_inner(
             (clone, result)
         }
     });
-    // Poll every boot future so an agent-ready clone can release its launch
-    // permit and wait for CUDA reconstruction without blocking the next VM.
-    // The semaphore, not this result stream, preserves the qualified launch
-    // width; completed results are still reported as soon as each is usable.
+    // Release the launch permit when the guest agent is ready.
     run_bounded_futures(boots, pending_boots, |result| {
         let succeeded = result.1.is_ok();
         if succeeded {
@@ -6289,7 +6313,6 @@ struct PreparedForkBoot {
     fork_env: Vec<(String, String)>,
     wait_ready: bool,
     hold: bool,
-    cuda_worker_ready_timeout: Option<std::time::Duration>,
     boot_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -6349,7 +6372,6 @@ async fn boot_prepared_fork_inner(
         fork_env,
         wait_ready,
         hold,
-        cuda_worker_ready_timeout,
         mut boot_permit,
     } = boot;
     // Backstop for every fork path: a clone inherits its golden's nesting.
@@ -6426,35 +6448,7 @@ async fn boot_prepared_fork_inner(
         )
         .map_err(|e| format!("fork env delivery failed: {}", e))?;
 
-        // Preserve the measured VM-launch bound, but do not make CUDA
-        // reconstruction occupy that scarce slot. At this point the guest
-        // agent and per-clone setup are complete, so another VM can safely
-        // boot while this clone finishes rebuilding its isolated GPU state.
         drop(boot_permit.take());
-        #[cfg(unix)]
-        if record.cuda
-            && cuda_worker_ready_timeout.is_some()
-            && crate::cuda_daemon::clone_worker_readiness_supported()
-            && std::env::var("SMOLVM_CUDA_WARM_DIAL").as_deref() != Ok("0")
-        {
-            let worker_ready = pid
-                .and_then(|pid| process_start_time(pid).map(|started| (pid, started)))
-                .ok_or_else(|| "clone process identity unavailable for CUDA readiness".to_string())
-                .and_then(|(pid, started)| {
-                    crate::cuda_daemon::wait_for_clone_worker_ready(
-                        pid,
-                        started,
-                        cuda_worker_ready_timeout.expect("checked above"),
-                    )
-                    .map_err(|error| error.to_string())
-                });
-            if let Err(error) = worker_ready {
-                teardown();
-                return Err(format!("CUDA clone worker readiness failed: {error}").into());
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = cuda_worker_ready_timeout;
         if wait_ready && !hold {
             crate::agent::fork::fail_closed_on_rejuvenation(
                 crate::agent::fork::release_forkpoint(&clone_b, &fork_env),
@@ -9281,6 +9275,10 @@ async fn smolmachine_registry_client(
     };
 
     let mut client = smolvm_registry::RegistryClient::new(base_url);
+    // The check above looked the name up once; the pull looks it up again.
+    if !configured {
+        client = client.public_addresses_only();
+    }
     // Only a registry the operator configured may vouch that a repository
     // holds a blob, letting a copy cached here or on a peer serve the pull.
     if registry_is_configured(&settings.machines, &parsed.registry) {
@@ -9413,10 +9411,12 @@ pub(crate) fn create_spec_from_request(
     // map on the API surface is refused; secrets are configured locally.
     crate::api::handlers::validate_request_secrets(secrets)?;
     crate::api::handlers::validate_request_env(env)?;
-    let mut env = crate::api::types::EnvVar::to_tuples(env);
-    if *auto_graph {
-        crate::util::enable_cuda_auto_graph_env(&mut env);
+    if *cuda || *auto_graph {
+        return Err(ApiError::BadRequest(
+            "CUDA requires a local virtual NVIDIA device. Use machine run --cuda".into(),
+        ));
     }
+    let env = crate::api::types::EnvVar::to_tuples(env);
     // A request workload replaces the source's entrypoint and command together.
     let (entrypoint, cmd) = if entrypoint.is_empty() && cmd.is_empty() {
         (None, None)
@@ -9468,7 +9468,7 @@ pub(crate) fn create_spec_from_request(
         gpu: *gpu,
         nested_virt: *nested_virt,
         no_workspace: *no_workspace,
-        cuda: *cuda || *auto_graph,
+        cuda: false,
         docker_socket: *docker_socket,
         labels: labels.clone(),
         ..Default::default()
@@ -9609,14 +9609,14 @@ mod tests {
             ..Default::default()
         };
         let named = options(r#"[{"name":"new","target":"/data"}]"#);
-        let create = restore_create_request("restored", &named, None).unwrap();
+        let create = restore_create_request("restored", &named, None, None).unwrap();
         let named: Vec<_> = create
             .volumes
             .iter()
             .map(|v| (&*v.name, &*v.target))
             .collect();
         assert_eq!(named, [("new", "/data")]);
-        assert!(restore_create_request("restored", &options("new"), None).is_err());
+        assert!(restore_create_request("restored", &options("new"), None, None).is_err());
     }
 
     /// A restore's egress fields reach the create request it runs, so the
@@ -9628,7 +9628,7 @@ mod tests {
             let url = reqwest::Url::parse_with_params("http://node/checkpoint", query).unwrap();
             let uri: axum::http::Uri = url.as_str().parse().unwrap();
             let Query(options) = Query::<RestoreCheckpointQuery>::try_from_uri(&uri).unwrap();
-            restore_create_request("restored", &options, None)
+            restore_create_request("restored", &options, None, None)
         };
         let captured = restore(&[]).unwrap();
         assert_eq!(captured.allowed_cidrs, None);
@@ -10387,6 +10387,17 @@ mod tests {
     }
 
     #[test]
+    fn info_reports_virtual_cuda() {
+        let mut record = VmRecord::new("device".into(), 2, 2048, vec![], vec![], false);
+        assert!(!record_to_info("device", &record).cuda);
+        record
+            .mounts
+            .push(("/bundle/guest".into(), "/opt/smolvm-nvidia".into(), true));
+        assert!(record_to_info("device", &record).cuda);
+        assert!(!record.cuda);
+    }
+
+    #[test]
     fn test_record_to_info_with_running_state() {
         let mut record = VmRecord::new("running-vm".to_string(), 1, 512, vec![], vec![], false);
         record.state = RecordState::Running;
@@ -10517,30 +10528,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_graph_policy_overrides_conflicting_request_env() {
-        let req: CreateMachineRequest = serde_json::from_value(serde_json::json!({
-            "autoGraph": true,
-            "env": [
-                {"name": crate::util::CUDA_AUTO_GRAPH_ENV, "value": "0"},
-                {"name": crate::util::TORCHINDUCTOR_CUDAGRAPHS_ENV, "value": "0"}
-            ]
-        }))
-        .unwrap();
-        let spec = create_spec_from_request(&req, None).unwrap();
-        assert!(spec.cuda, "autoGraph implies CUDA");
-        assert_eq!(
-            spec.env,
-            vec![
-                (
-                    crate::util::CUDA_AUTO_GRAPH_ENV.to_string(),
-                    "1".to_string()
-                ),
-                (
-                    crate::util::TORCHINDUCTOR_CUDAGRAPHS_ENV.to_string(),
-                    "1".to_string(),
-                ),
-            ]
-        );
+    fn reject_remote_cuda_before_creating_a_machine() {
+        for field in ["cuda", "autoGraph"] {
+            let req: CreateMachineRequest =
+                serde_json::from_value(serde_json::json!({(field): true})).unwrap();
+            assert!(
+                matches!(create_spec_from_request(&req, None), Err(ApiError::BadRequest(reason)) if reason.contains("virtual NVIDIA device"))
+            );
+        }
     }
     #[test]
     fn create_request_deserialization_keeps_resource_omission_distinct() {

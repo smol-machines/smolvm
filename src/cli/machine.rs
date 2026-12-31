@@ -192,13 +192,14 @@ fn resolve_egress_flags(
     })
 }
 
-/// Parse `--secret-env KEY=HOST_VAR` and `--secret-file KEY=PATH` flag values
+/// Parse the `--secret-env`, `--secret-file`, `--secret-keychain` and
+/// `--secret-command` flag values
 /// into validated [`SecretRef`]s keyed by the guest-side env var name.
 ///
 /// CLI-supplied refs are `TrustedLocal` (the host user invoked the command), so
-/// both source kinds are allowed; `validate_ref` still enforces structure and
+/// every source kind is allowed; `validate_ref` still enforces structure and
 /// absolute `from_file` paths. A key that appears more than once — across or
-/// within the two flags — is a hard error, since silently keeping the last
+/// within the flags — is a hard error, since silently keeping the last
 /// occurrence would mask a typo.
 /// `--auto-ports` and `--auto-ports-exclude` laid over what a Smolfile asked
 /// for: either flag turns auto ports on, and the exclusions add up.
@@ -338,9 +339,10 @@ fn parse_cli_secret_refs(
     secret_env: &[String],
     secret_file: &[String],
     secret_keychain: &[String],
+    secret_command: &[String],
 ) -> smolvm::Result<std::collections::BTreeMap<String, smolvm::secrets::SecretRef>> {
     use smolvm::secrets::{
-        env_ref, file_ref, keychain_ref, validate_ref, ResolutionScope, SecretRef,
+        command_ref, env_ref, file_ref, keychain_ref, validate_ref, ResolutionScope, SecretRef,
     };
     use std::collections::BTreeMap;
 
@@ -377,6 +379,9 @@ fn parse_cli_secret_refs(
     }
     for spec in secret_keychain {
         add("--secret-keychain", spec, &|v| keychain_ref(v))?;
+    }
+    for spec in secret_command {
+        add("--secret-command", spec, &|v| command_ref(v))?;
     }
     Ok(out)
 }
@@ -688,7 +693,7 @@ pub struct RunCmd {
     #[arg(
         long,
         value_name = "PATH",
-        conflicts_with_all = ["image", "smolfile", "detach", "name", "gpu", "gpu_vram_mib", "oci_platform", "allow_cidr", "deny_cidr", "allow_udp", "allow_host", "allow_host_pattern", "outbound_localhost_only", "secret_env", "secret_file", "secret_keychain",
+        conflicts_with_all = ["image", "smolfile", "detach", "name", "gpu", "gpu_vram_mib", "oci_platform", "allow_cidr", "deny_cidr", "allow_udp", "allow_host", "allow_host_pattern", "outbound_localhost_only", "secret_env", "secret_file", "secret_keychain", "secret_command",
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
@@ -1027,13 +1032,16 @@ pub struct RunCmd {
     #[arg(long, help_heading = "Security")]
     pub ssh_agent: bool,
 
-    /// Remote guest CUDA Driver-API calls to the host NVIDIA GPU over vsock
-    #[arg(long, help_heading = "Hardware")]
+    /// Grant a trusted image or Smolfile access to a virtual NVIDIA device on Linux x86-64.
+    #[arg(long, help_heading = "Hardware", hide = !cfg!(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64")))]
     pub cuda: bool,
 
-    /// Ask compatible CUDA frameworks to graph safe compiled regions.
-    /// Implies --cuda; arbitrary eager CUDA calls are not captured.
-    #[arg(long, help_heading = "Hardware")]
+    /// Device VRAM budget in MiB (1024 to 262144 in steps of 1024).
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    #[arg(long, value_name = "MIB", requires = "cuda", help_heading = "Hardware")]
+    pub cuda_vram_limit_mib: Option<u32>,
+
+    #[arg(long, hide = true)]
     pub auto_graph: bool,
 
     /// Expose the guest's Docker daemon socket to the host as a Unix socket
@@ -1115,6 +1123,16 @@ pub struct RunCmd {
         help_heading = "Security"
     )]
     pub secret_keychain: Vec<String>,
+
+    /// Inject what a host command prints (GUEST_VAR=COMMAND), such as a
+    /// password manager's CLI. It runs in the host's shell at each launch and
+    /// exec, for up to 60 seconds; the command is saved, never its output.
+    #[arg(
+        long = "secret-command",
+        value_name = "GUEST_VAR=COMMAND",
+        help_heading = "Security"
+    )]
+    pub secret_command: Vec<String>,
 
     /// Run command before the workload (can be used multiple times); the same
     /// as `init` in a Smolfile, which the CLI form extends when both are given.
@@ -1847,9 +1865,12 @@ impl RunCmd {
         );
         // CLI `--secret-env`/`--secret-file` refs merge over any Smolfile
         // `[secrets]` of the same name (CLI wins).
-        for (key, r) in
-            parse_cli_secret_refs(&self.secret_env, &self.secret_file, &self.secret_keychain)?
-        {
+        for (key, r) in parse_cli_secret_refs(
+            &self.secret_env,
+            &self.secret_file,
+            &self.secret_keychain,
+            &self.secret_command,
+        )? {
             params.secret_refs.insert(key, r);
         }
         vm_common::warn_hosts_blocked_by_private_floor(
@@ -1978,6 +1999,20 @@ impl RunCmd {
         }
         let (params, cli_host_cidrs) = self.build_params(&vm_name)?;
 
+        let virtual_gpu = self.cuda;
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        let (params, cuda_device) = {
+            let mut params = params;
+            let device = super::cuda_device::prepare(&self, &mut params)?;
+            (params, device)
+        };
+
+        if params.cuda {
+            return Err(Error::config(
+                "--cuda",
+                "use a Linux x86-64 device build with machine run --cuda and a trusted image",
+            ));
+        }
         // A registry --image can name a smolmachine PACK artifact (e.g.
         // registry.smolmachines.com/library/alpine), whose single "layer" is a
         // full .smolmachine sidecar — not an OCI filesystem layer. The in-guest
@@ -1987,6 +2022,12 @@ impl RunCmd {
         // the normal in-guest pull.
         if let Some(img) = params.image.clone() {
             if let Some(sidecar) = smolvm::data::pack_ref::resolve_pack_ref_blocking(&img)? {
+                if virtual_gpu {
+                    return Err(Error::config(
+                        "--cuda",
+                        "virtual GPUs require an OCI image, not a packed machine",
+                    ));
+                }
                 if params
                     .credential_policy
                     .as_ref()
@@ -2083,7 +2124,8 @@ impl RunCmd {
         // A cached bake runs through the packed launcher, which cannot
         // substitute credentials or apply options `machine run --from` refuses,
         // so those runs take the direct path.
-        if !self.no_init_cache
+        if !virtual_gpu
+            && !self.no_init_cache
             && !self.detach
             && can_run_via_packed_launcher(
                 &params,
@@ -2272,11 +2314,15 @@ impl RunCmd {
         }
 
         let has_smolfile_command = !params.entrypoint.is_empty() || !params.cmd.is_empty();
+        // The virtual device can use a saved image's command. Check it
+        // after loading the image metadata, before falling back to a shell.
+        let defer_to_image = virtual_gpu;
         let (interactive, tty) = if !self.interactive
             && !self.tty
             && !self.detach
             && self.command.is_empty()
             && !has_smolfile_command
+            && !defer_to_image
         {
             return Err(smolvm::Error::config(
                 "machine run",
@@ -2349,7 +2395,7 @@ impl RunCmd {
             gpu: self.gpu || params.gpu,
             nested_virt: self.nested_virt,
             gpu_vram_mib: self.gpu_vram_mib.or(params.gpu_vram_mib),
-            cuda: self.cuda || params.cuda,
+            cuda: params.cuda,
             rosetta: self.rosetta || params.rosetta,
             no_workspace: self.no_workspace,
             storage_gib: params.storage_gb,
@@ -2494,6 +2540,15 @@ impl RunCmd {
         let manager =
             AgentManager::for_vm_with_sizes(&vm_name, params.storage_gb, params.overlay_gb)
                 .map_err(|e| Error::agent("create agent manager", e.to_string()))?;
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        let (manager, gpu_broker) = {
+            let mut manager = manager;
+            let broker = match &cuda_device {
+                Some(device) => device.attach(&mut manager, self.detach)?,
+                None => None,
+            };
+            (manager, broker)
+        };
 
         if self.detach {
             eprintln!("Starting persistent machine...");
@@ -2519,7 +2574,7 @@ impl RunCmd {
 
         let features = smolvm::agent::LaunchFeatures {
             ssh_agent_socket,
-            cuda: self.cuda || params.cuda,
+            cuda: params.cuda,
             expose_docker: self.docker_socket || params.docker_socket,
             auto_ports: params.auto_ports.clone(),
             dns_filter_hosts: params.dns_filter_hosts.clone(),
@@ -2724,6 +2779,12 @@ impl RunCmd {
             let mut cmd = info.entrypoint.clone();
             cmd.extend(info.cmd.clone());
             if cmd.is_empty() {
+                if defer_to_image && !interactive && !tty {
+                    return Err(Error::config(
+                        "machine run",
+                        "image has no entrypoint or command. Provide -- <command> or use -it",
+                    ));
+                }
                 if self.detach {
                     DEFAULT_IDLE_CMD.iter().map(|s| s.to_string()).collect()
                 } else {
@@ -2750,6 +2811,16 @@ impl RunCmd {
                 params.workdir.as_deref(),
                 params.user.as_deref(),
             );
+            // Wrap the resolved command so image ENTRYPOINT and CMD survive.
+            // The agent configures the device for the resolved workload user.
+            #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+            let command = if cuda_device.is_some() {
+                let mut argv = command;
+                argv.insert(0, "/opt/smolvm-nvidia/init".into());
+                argv
+            } else {
+                command
+            };
             // Credentials and endpoint come from the workload's own env, the
             // same place every AWS SDK reads them, so a remote volume needs no
             // configuration beyond the `-v` spec and the usual variables.
@@ -2814,6 +2885,14 @@ impl RunCmd {
                                 }
                                 r.entrypoint = Vec::new();
                                 r.cmd = command.clone();
+                                #[cfg(all(
+                                    feature = "cuda-device",
+                                    target_os = "linux",
+                                    target_arch = "x86_64"
+                                ))]
+                                if let Some(device) = &cuda_device {
+                                    r.cuda_vram_limit_mib = Some(u64::from(device.gib) * 1024);
+                                }
                                 o
                             }),
                         )
@@ -2909,6 +2988,16 @@ impl RunCmd {
                     }
                 }
 
+                #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+                if let Some(device) = gpu_broker {
+                    // Keep the broker alive until the VMM has stopped using its mappings.
+                    manager.stop()?;
+                    let result = device.finish();
+                    vm_common::deregister_ephemeral_vm(&vm_name);
+                    manager.cleanup_data_dir();
+                    result?;
+                    std::process::exit(exit_code);
+                }
                 // Ephemeral run — tear down VM and its data directory.
                 // Spawn a detached helper so the parent exits immediately after
                 // flushing output. Falls back to synchronous cleanup if spawn fails.
@@ -3775,6 +3864,7 @@ mod tests {
             &["GUEST_TOKEN=HOST_TOKEN".to_string()],
             &["GUEST_KEY=/abs/key".to_string()],
             &["GUEST_API=anthropic/me".to_string()],
+            &["GUEST_PW=op read op://v/i/k?a=b".to_string()],
         )
         .unwrap();
         assert_eq!(refs["GUEST_TOKEN"].from_env.as_deref(), Some("HOST_TOKEN"));
@@ -3789,34 +3879,48 @@ mod tests {
             refs["GUEST_API"].from_keychain.as_deref(),
             Some("anthropic/me")
         );
+        assert_eq!(
+            refs["GUEST_PW"].from_command.as_deref(),
+            Some("op read op://v/i/k?a=b")
+        );
     }
 
     #[test]
     fn parse_cli_secret_refs_rejects_bad_specs() {
         // Missing '='.
-        assert!(parse_cli_secret_refs(&["NO_EQUALS".to_string()], &[], &[]).is_err());
+        assert!(parse_cli_secret_refs(&["NO_EQUALS".to_string()], &[], &[], &[]).is_err());
         // Empty key.
-        assert!(parse_cli_secret_refs(&["=HOST".to_string()], &[], &[]).is_err());
+        assert!(parse_cli_secret_refs(&["=HOST".to_string()], &[], &[], &[]).is_err());
         // Relative from_file path (validate_ref under TrustedLocal).
-        assert!(parse_cli_secret_refs(&[], &["K=relative/path".to_string()], &[]).is_err());
+        assert!(parse_cli_secret_refs(&[], &["K=relative/path".to_string()], &[], &[]).is_err());
         // Duplicate key across the two flags.
         assert!(parse_cli_secret_refs(
             &["DUP=HOST".to_string()],
             &["DUP=/abs/path".to_string()],
+            &[],
             &[]
         )
         .is_err());
         // A keychain item needs a service, and an account when it has a '/'.
         for bad in ["K=", "K=/me", "K=svc/"] {
             assert!(
-                parse_cli_secret_refs(&[], &[], &[bad.to_string()]).is_err(),
+                parse_cli_secret_refs(&[], &[], &[bad.to_string()], &[]).is_err(),
                 "{bad}"
             );
         }
-        assert!(
-            parse_cli_secret_refs(&["DUP=HOST".to_string()], &[], &["DUP=svc".to_string()])
-                .is_err()
-        );
+        assert!(parse_cli_secret_refs(
+            &["DUP=HOST".to_string()],
+            &[],
+            &["DUP=svc".to_string()],
+            &[]
+        )
+        .is_err());
+        for bad in ["K=", "K=./get-key.sh"] {
+            assert!(
+                parse_cli_secret_refs(&[], &[], &[], &[bad.to_string()]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[derive(Parser, Debug)]
@@ -5548,6 +5652,16 @@ pub struct ExecCmd {
     )]
     pub secret_keychain: Vec<String>,
 
+    /// Inject what a host command prints (GUEST_VAR=COMMAND), such as a
+    /// password manager's CLI. It runs in the host's shell at each launch and
+    /// exec, for up to 60 seconds; the command is saved, never its output.
+    #[arg(
+        long = "secret-command",
+        value_name = "GUEST_VAR=COMMAND",
+        help_heading = "Security"
+    )]
+    pub secret_command: Vec<String>,
+
     /// Kill command after duration (e.g., "30s", "5m")
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
     pub timeout: Option<Duration>,
@@ -5620,8 +5734,12 @@ impl ExecCmd {
         // Ad-hoc `--secret-env`/`--secret-file` refs for this exec only. The CLI
         // user is TrustedLocal; resolved plaintext lives only in this local and
         // is layered under any explicit `--env` overrides below.
-        let exec_secret_refs =
-            parse_cli_secret_refs(&self.secret_env, &self.secret_file, &self.secret_keychain)?;
+        let exec_secret_refs = parse_cli_secret_refs(
+            &self.secret_env,
+            &self.secret_file,
+            &self.secret_keychain,
+            &self.secret_command,
+        )?;
         record_env.extend(smolvm::secrets::expose_into_env(
             smolvm::secrets::resolve_refs_to_env(
                 &exec_secret_refs,
@@ -5648,6 +5766,22 @@ impl ExecCmd {
                 workdir.as_deref(),
                 user.as_deref(),
             );
+            // Exec enters through crun without inheriting PID 1's address
+            // layout. Apply the same device setup before each CUDA command.
+            let command = self.command.clone();
+            #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+            let command = if record.as_ref().is_some_and(|r| {
+                r.has_virtual_nvidia_device()
+                    && r.cmd
+                        .first()
+                        .is_some_and(|c| c == "/opt/smolvm-nvidia/init")
+            }) {
+                let mut argv = command;
+                argv.insert(0, "/opt/smolvm-nvidia/init".into());
+                argv
+            } else {
+                command
+            };
             // Image-based machine: exec inside the image's rootfs via crun.
             // Fork clones address the golden's inherited overlay; ordinary
             // machines use their own name.
@@ -5667,7 +5801,7 @@ impl ExecCmd {
             // user even when this exec runs as another (`--user`).
             let workload_user = record.as_ref().and_then(|r| r.user.clone());
             if self.detach {
-                let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+                let config = smolvm::agent::RunConfig::new(image, command)
                     .with_env(defaults.env)
                     .with_workdir(defaults.workdir)
                     .with_user(defaults.user)
@@ -5681,7 +5815,7 @@ impl ExecCmd {
                 return Ok(());
             }
             if self.interactive || self.tty {
-                let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+                let config = smolvm::agent::RunConfig::new(image, command)
                     .with_env(defaults.env.clone())
                     .with_workdir(defaults.workdir.clone())
                     .with_user(defaults.user.clone())
@@ -5696,7 +5830,7 @@ impl ExecCmd {
             }
 
             if self.stream {
-                let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+                let config = smolvm::agent::RunConfig::new(image, command)
                     .with_env(defaults.env.clone())
                     .with_workdir(defaults.workdir.clone())
                     .with_user(defaults.user.clone())
@@ -5712,7 +5846,7 @@ impl ExecCmd {
                 std::process::exit(printer.exit_code);
             }
 
-            let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+            let config = smolvm::agent::RunConfig::new(image, command)
                 .with_env(defaults.env)
                 .with_workdir(defaults.workdir)
                 .with_user(defaults.user)
@@ -5861,6 +5995,7 @@ impl ShellCmd {
             secret_env: vec![],
             secret_file: vec![],
             secret_keychain: vec![],
+            secret_command: vec![],
             timeout: None,
             interactive: true,
             tty: true,
@@ -6281,13 +6416,10 @@ pub struct CreateCmd {
     #[arg(long, value_name = "SECONDS", value_parser = parse_stop_timeout_arg)]
     pub stop_timeout: Option<u64>,
 
-    /// Remote guest CUDA Driver-API calls to the host NVIDIA GPU over vsock
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub cuda: bool,
 
-    /// Ask compatible CUDA frameworks to graph safe compiled regions.
-    /// Implies --cuda; arbitrary eager CUDA calls are not captured.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub auto_graph: bool,
 
     /// Expose the guest's Docker daemon socket to the host as a Unix socket
@@ -6326,6 +6458,16 @@ pub struct CreateCmd {
         help_heading = "Security"
     )]
     pub secret_keychain: Vec<String>,
+
+    /// Inject what a host command prints (GUEST_VAR=COMMAND), such as a
+    /// password manager's CLI. It runs in the host's shell at each launch and
+    /// exec, for up to 60 seconds; the command is saved, never its output.
+    #[arg(
+        long = "secret-command",
+        value_name = "GUEST_VAR=COMMAND",
+        help_heading = "Security"
+    )]
+    pub secret_command: Vec<String>,
 
     /// Load configuration from a Smolfile (TOML)
     #[arg(long = "smolfile", visible_short_alias = 's', value_name = "PATH")]
@@ -6440,6 +6582,12 @@ impl CreateCmd {
         mut self,
         _sizes: &std::collections::HashMap<String, u64>,
     ) -> smolvm::Result<smolvm::VmRecord> {
+        if self.cuda || self.auto_graph {
+            return Err(smolvm::Error::config(
+                "--cuda",
+                "use machine run --cuda --detach with a local image",
+            ));
+        }
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
@@ -6474,6 +6622,12 @@ impl CreateCmd {
             std::env::set_var("SMOLVM_MAX_IMAGE_BYTES", bytes.to_string());
         }
         let (image, spec, caller) = self.create_spec()?;
+        if spec.cuda {
+            return Err(smolvm::Error::config(
+                "--cuda",
+                "use machine run --cuda --detach with a local image",
+            ));
+        }
 
         // --from: a .smolmachine pack or a live checkpoint.
         if let Some(ref sidecar_path) = self.from {
@@ -6732,6 +6886,7 @@ impl CreateCmd {
             secret_env,
             secret_file,
             secret_keychain,
+            secret_command,
             smolfile,
             spec_stdin,
             // The source.
@@ -6862,7 +7017,9 @@ impl CreateCmd {
         cli.published_sockets = parse_published_sockets(expose_socket, mount_socket)?;
         cli.published_sockets.extend(parse_serial_flags(serial)?);
         // CLI `--secret-*` refs win over Smolfile `[secrets]` of the same name.
-        for (key, r) in parse_cli_secret_refs(secret_env, secret_file, secret_keychain)? {
+        for (key, r) in
+            parse_cli_secret_refs(secret_env, secret_file, secret_keychain, secret_command)?
+        {
             cli.secret_refs.insert(key, r);
         }
         cli.ssh_agent |= *ssh_agent;
@@ -7545,6 +7702,16 @@ pub struct ForkCmd {
     )]
     pub secret_keychain: Vec<String>,
 
+    /// Inject what a host command prints (GUEST_VAR=COMMAND), such as a
+    /// password manager's CLI. It runs in the host's shell at each launch and
+    /// exec, for up to 60 seconds; the command is saved, never its output.
+    #[arg(
+        long = "secret-command",
+        value_name = "GUEST_VAR=COMMAND",
+        help_heading = "Security"
+    )]
+    pub secret_command: Vec<String>,
+
     /// Rebind a host egress interceptor for each branched child.
     #[arg(long, value_name = "ADDR")]
     pub egress_interceptor: Option<std::net::SocketAddr>,
@@ -7595,8 +7762,12 @@ impl ForkCmd {
         let ports: Vec<(u16, u16)> = ports.into_iter().map(|port| port.to_tuple()).collect();
         // Parse per-fork secret refs (TrustedLocal — host env/absolute file);
         // they merge into the clone's secret_refs and resolve fresh per exec.
-        let fork_secrets =
-            parse_cli_secret_refs(&self.secret_env, &self.secret_file, &self.secret_keychain)?;
+        let fork_secrets = parse_cli_secret_refs(
+            &self.secret_env,
+            &self.secret_file,
+            &self.secret_keychain,
+            &self.secret_command,
+        )?;
         let labels: Vec<(String, String)> = smolvm::util::parse_labels(&self.labels)?
             .into_iter()
             .collect();

@@ -1,0 +1,279 @@
+--- a/src/libkrun/src/lib.rs
++++ b/src/libkrun/src/lib.rs
+@@ -2895,6 +2895,37 @@
+     }
+ }
+
++/// Register the host-only NVIDIA broker path for this VM before boot.
++///
++/// # Safety
++/// A null probe returns -EPROTO on ABI mismatch or -EINVAL on a match.
++/// Otherwise the caller supplies a valid, NUL-terminated host socket path.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn krun_set_nvidia_bridge_v2(ctx_id: u32, path: *const libc::c_char, abi: u8) -> i32 {
++    use std::os::unix::ffi::OsStrExt;
++    if abi != vmm::resources::nvidia_protocol_version() {
++        return -libc::EPROTO;
++    }
++    if path.is_null() {
++        return -libc::EINVAL;
++    }
++    // SAFETY: the caller keeps the string alive until this call returns.
++    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
++    let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
++    if !path.is_absolute() {
++        return -libc::EINVAL;
++    }
++    let mut contexts = CTX_MAP.lock().unwrap();
++    let Some(ctx) = contexts.get_mut(&ctx_id) else {
++        return -libc::ENOENT;
++    };
++    if ctx.vmr.nvidia_bridge.is_some() {
++        return -libc::EALREADY;
++    }
++    ctx.vmr.nvidia_bridge = Some(path);
++    KRUN_SUCCESS
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn krun_set_vm_config(ctx_id: u32, num_vcpus: u8, ram_mib: u32) -> i32 {
+     let mem_size_mib: usize = match ram_mib.try_into() {
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -174,7 +174,11 @@
++pub use smol_nvidia::protocol_version as nvidia_protocol_version;
++
+ /// A data structure that encapsulates the device configurations
+ /// held in the Vmm.
+ #[derive(Default)]
+ pub struct VmResources {
++    /// Private NVIDIA broker socket for this VM only.
++    pub nvidia_bridge: Option<std::path::PathBuf>,
+     /// Reserve guest topology for adding CPUs after boot (Linux x86_64).
+     pub live_cpu_growth: bool,
+     /// Attach virtio-mem for adding RAM after boot (Linux x86_64).
+@@ -457,6 +461,7 @@
+
+     fn default_vm_resources() -> VmResources {
+         VmResources {
++            nvidia_bridge: None,
+             live_cpu_growth: false,
+             live_memory_growth: false,
+             vm_config: VmConfig::default(),
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -979,9 +979,17 @@
+         kernel_cmdline.insert_str(cmdline.as_str()).unwrap();
+     } else if let Some(cmdline) = &vm_resources.kernel_cmdline.prolog {
+         kernel_cmdline.insert_str(cmdline).unwrap();
++        // Group CUDA host pins into longer runs.
++        // Keep small guests and custom payload command lines unchanged.
++        if boot_memory_mib >= 4096 && vm_resources.nvidia_bridge.is_some() {
++            kernel_cmdline.insert_kernel_args(smol_nvidia::PIN_PAGE_HINTS)?;
++        }
+     } else {
+         kernel_cmdline.insert_str(DEFAULT_KERNEL_CMDLINE).unwrap();
+     }
++    if vm_resources.nvidia_bridge.is_some() {
++        kernel_cmdline.insert_kernel_arg("smolnv.enabled=1")?;
++    }
+
+     // Apple silicon signs pointers with an implementation-defined algorithm
+     // no other CPU can verify, so a guest that used it could never resume on
+@@ -1011,7 +1016,11 @@
+
+     #[cfg(all(not(feature = "tee"), not(target_os = "windows")))]
+     #[allow(unused_mut)]
+-    let mut vm = setup_vm(&guest_memory, vm_resources.nested_enabled)?;
++    let mut vm = if let Some(path) = vm_resources.nvidia_bridge.as_deref() {
++        setup_device_vm(&guest_memory, Some(path))?
++    } else {
++        setup_vm(&guest_memory, vm_resources.nested_enabled)?
++    };
+     // Intel GPU memory mapped into the guest keeps the cache type the host
+     // driver needs only if KVM applies the guest's PAT. Hosts without an
+     // Intel GPU keep KVM's default.
+@@ -2371,7 +2380,7 @@
+                 }
+                 #[cfg(not(all(feature = "vhost-user", target_os = "linux")))]
+                 unreachable!()
+-            } else if memfd_backed_ram_enabled() {
++            } else if _vm_resources.nvidia_bridge.is_some() || memfd_backed_ram_enabled() {
+                 // Forkable: back the kernel region with a memfd (copying the
+                 // kernel image in) so its runtime-mutated pages (.data/.bss) are
+                 // CoW-shareable to clones — a `build_raw` view of libkrunfw's
+@@ -3160,7 +3169,7 @@
+         }
+         #[cfg(not(all(feature = "vhost-user", target_os = "linux")))]
+         unreachable!()
+-    } else if memfd_backed_ram_enabled() {
++    } else if vm_resources.nvidia_bridge.is_some() || memfd_backed_ram_enabled() {
+         // Back ALL guest regions (RAM *and* device-SHM such as the virtiofs-DAX
+         // rootfs window) with memfds so a fork clone can CoW-share every region.
+         // Backing only the RAM regions left SHM windows anonymous → zeroed on the
+@@ -3170,7 +3179,12 @@
+             .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("memfd backing: {e}")))?;
+         let memory = GuestMemoryMmap::from_ranges_with_files(ranges)
+             .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
+-        advise_huge_pages(&memory);
++        // Large GPU guests can pin several GiB during model offload.
++        // With defrag=madvise, requesting huge pages here can stall
++        // first touch on synchronous host compaction.
++        if mem_size < (20usize << 30) || vm_resources.nvidia_bridge.is_none() {
++            advise_huge_pages(&memory);
++        }
+         memory
+     } else {
+         #[cfg(target_os = "linux")]
+@@ -3238,6 +3252,13 @@
+     guest_memory: &GuestMemoryMmap,
+     _nested_enabled: bool,
+ ) -> std::result::Result<Vm, StartMicrovmError> {
++    setup_device_vm(guest_memory, None)
++}
++
++fn setup_device_vm(
++    guest_memory: &GuestMemoryMmap,
++    bridge: Option<&std::path::Path>,
++) -> std::result::Result<Vm, StartMicrovmError> {
+     let kvm = KvmContext::new()
+         .map_err(Error::KvmContext)
+         .map_err(StartMicrovmError::Internal)?;
+@@ -3247,6 +3268,11 @@
+     vm.memory_init(guest_memory, kvm.max_memslots())
+         .map_err(Error::Vm)
+         .map_err(StartMicrovmError::Internal)?;
++    if let Some(path) = bridge {
++        vm.install_nvidia(guest_memory, kvm.max_memslots(), path)
++            .map_err(Error::Vm)
++            .map_err(StartMicrovmError::Internal)?;
++    }
+     Ok(vm)
+ }
+
+--- a/src/vmm/src/linux/vstate.rs
++++ b/src/vmm/src/linux/vstate.rs
+@@ -151,6 +151,8 @@
+     MSRSConfiguration(arch::x86_64::msr::Error),
+     /// The number of configured slots is bigger than the maximum reported by KVM.
+     NotEnoughMemorySlots,
++    /// NVIDIA device initialization failed.
++    Nvidia(io::Error),
+     #[cfg(target_arch = "aarch64")]
+     /// Error configuring the general purpose aarch64 registers.
+     REGSConfiguration(arch::aarch64::regs::Error),
+@@ -378,6 +380,7 @@
+                 "Failed to set vm APIC bus clock rate (in nanoseconds): {e}"
+             ),
+             VcpuRun(e) => write!(f, "Cannot run the VCPUs: {e}"),
++            Nvidia(e) => write!(f, "NVIDIA device setup failed: {e}"),
+             NotEnoughMemorySlots => write!(
+                 f,
+                 "The number of configured slots is bigger than the maximum reported by KVM"
+@@ -884,6 +887,43 @@
+
+         Ok(())
+     }
++    pub(crate) fn install_nvidia(
++        &mut self,
++        guest_mem: &GuestMemoryMmap,
++        kvm_max_memslots: usize,
++        path: &std::path::Path,
++    ) -> Result<()> {
++        use arch::x86_64::layout::{FIRST_ADDR_PAST_32BITS, MMIO_MEM_START};
++        use std::os::fd::BorrowedFd;
++        let slots = smol_nvidia::required_slots();
++        if self.next_mem_slot as usize + slots as usize > kvm_max_memslots {
++            return Err(Error::NotEnoughMemorySlots);
++        }
++        let regions = crate::snapshot::memfd_region_descs(guest_mem);
++        let split = regions.iter().any(|r| r.gpa.checked_add(r.len) == Some(MMIO_MEM_START));
++        let mut ram = Vec::new();
++        for r in regions.iter().filter(|r| r.gpa < MMIO_MEM_START
++            || (split && r.gpa == FIRST_ADDR_PAST_32BITS)) {
++            if r.fd < 0 || r.offset != 0 {
++                return Err(Error::Nvidia(io::Error::other("requires shared guest RAM")));
++            }
++            ram.push(smol_nvidia::Ram {
++                // SAFETY: guest_mem owns the backing file throughout setup.
++                fd: unsafe { BorrowedFd::borrow_raw(r.fd) },
++                gpa: r.gpa,
++                len: r.len,
++            });
++        }
++        // SAFETY: the isolated test VMM reserves [64,128) GiB for this
++        // device and keeps guest RAM stable for the life of the VM.
++        unsafe {
++            smol_nvidia::install(BorrowedFd::borrow_raw(self.fd.as_raw_fd()),
++                self.next_mem_slot, &ram, path).map_err(Error::Nvidia)?;
++        }
++        self.next_mem_slot += slots;
++        Ok(())
++    }
++
+
+     /// Register new RAM before publishing it to existing device views.
+     /// The caller must hold the VMM lifecycle lock and notify the guest only
+@@ -2946,6 +2986,9 @@
+                     }
+                 }
+                 VcpuExit::MmioRead(addr, data) => {
++                    if smol_nvidia::handles(addr) {
++                        return Err(Error::VcpuUnhandledKvmExit);
++                    }
+                     if std::env::var_os("SMOLVM_TRACE_MMIO").is_some() {
+                         eprintln!("[mmio] R {addr:#x} len={}", data.len());
+                     }
+@@ -2955,6 +2998,10 @@
+                     Ok(VcpuEmulation::Handled)
+                 }
+                 VcpuExit::MmioWrite(addr, data) => {
++                    if smol_nvidia::handles(addr) {
++                        smol_nvidia::write(addr, data).map_err(|_| Error::VcpuUnhandledKvmExit)?;
++                        return Ok(VcpuEmulation::Handled);
++                    }
+                     if std::env::var_os("SMOLVM_TRACE_MMIO").is_some() {
+                         eprintln!("[mmio] W {addr:#x} len={}", data.len());
+                     }
+@@ -3731,6 +3778,15 @@
+         }
+     }
+
++    // A newly spawned KVM thread is waiting in paused() on this channel.
++    // Sending an extra kick can interrupt worker creation inside the first
++    // KVM_RUN. On affected kernels that failure persists for the VM lifetime.
++    pub(crate) fn initial_resume(&self) -> Result<()> {
++        self.event_sender
++            .send(VcpuEvent::Resume { paused_ns: 0 })
++            .map_err(|_| Error::SignalVcpu(utils::errno::Error::new(libc::EPIPE)))
++    }
++
+     pub fn send_event(&self, event: VcpuEvent) -> Result<()> {
+         // Use expect() to crash if the other thread closed this channel.
+         self.event_sender
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -1468,7 +1468,11 @@
+         // one is sent.
+         #[cfg(target_os = "linux")]
+         if resume_after {
+-            self.resume_vcpus(Duration::ZERO)?;
++            self.ensure_restore_complete()?;
++            for handle in &self.vcpus_handles {
++                handle.initial_resume().map_err(Error::VcpuEvent)?;
++            }
++            self.wait_for_resume()?;
+         }
+
+         sv_timing!("vcpus started");
+@@ -1509,6 +1513,10 @@
+                 .map_err(Error::VcpuEvent)?;
+         }
+
++        self.wait_for_resume()
++    }
++
++    fn wait_for_resume(&self) -> Result<()> {
+         let deadline = Instant::now() + Duration::from_millis(1000);
+         for handle in self.vcpus_handles.iter() {
+             Self::wait_for_vcpu_response(handle, VcpuResponse::Resumed, deadline)

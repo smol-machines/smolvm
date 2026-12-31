@@ -1915,6 +1915,35 @@ pub(crate) fn archive_scratch_dir() -> PathBuf {
     }
 }
 
+/// Delete the uploads that a stop cut off on the storage disk. Agents that
+/// named these files left them there; today's have no name.
+pub(crate) fn remove_interrupted_uploads() {
+    let uploads = interrupted_uploads(&Path::new(STORAGE_ROOT).join("tmp"));
+    if !uploads.is_empty() {
+        info!(
+            count = uploads.len(),
+            "removing uploads interrupted before this boot"
+        );
+        delete_in_background(uploads);
+    }
+}
+
+fn interrupted_uploads(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            (name.contains(".smolvm-upload.") || name.starts_with(".smol-directory-upload-"))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
 /// If `packed_dir` is a staged local image archive (it contains `archive.tar`),
 /// flatten it once into a rootfs on the storage disk and return that directory
 /// (holding `0000_rootfs/` + `config.json`). Returns `None` for an ordinary
@@ -4625,9 +4654,13 @@ fn sweep_tmp_trash(overlay_root: &Path) {
         return;
     };
     let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    if paths.is_empty() {
-        return;
+    if !paths.is_empty() {
+        delete_in_background(paths);
     }
+}
+
+/// Delete `paths` on a background thread, so a boot does not wait for it.
+fn delete_in_background(paths: Vec<PathBuf>) {
     let spawned = std::thread::Builder::new()
         .name("tmp-trash".into())
         .spawn(move || {
@@ -4639,13 +4672,13 @@ fn sweep_tmp_trash(overlay_root: &Path) {
                 };
                 if let Err(e) = removed {
                     if e.kind() != std::io::ErrorKind::NotFound {
-                        warn!(path = %path.display(), error = %e, "could not delete a previous /tmp");
+                        warn!(path = %path.display(), error = %e, "could not delete a previous boot's file");
                     }
                 }
             }
         });
     if let Err(e) = spawned {
-        warn!(error = %e, "could not start the /tmp trash sweep; a later boot retries");
+        warn!(error = %e, "could not start deleting old files; a later boot retries");
     }
 }
 
@@ -5746,7 +5779,6 @@ pub fn run_command(
                 crate::ssh_agent::inject_into_container(&mut spec);
                 crate::publish_socket::inject_into_container(&mut spec);
                 crate::forkpoint::inject_into_container(&mut spec);
-                crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
                 crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
                 crate::credentials::inject_into_container(
                     &mut spec,
@@ -5898,7 +5930,6 @@ pub fn spawn_in_overlay(
     crate::ssh_agent::inject_into_container(&mut spec);
     crate::publish_socket::inject_into_container(&mut spec);
     crate::forkpoint::inject_into_container(&mut spec);
-    crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
     crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
     crate::credentials::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path), mounts);
     spec.add_vm_devices_if_available();
@@ -6075,7 +6106,7 @@ where
 /// Setup volume mounts for a rootfs (public wrapper).
 /// Request mounts merged with the BOOT env mounts (SMOLVM_MOUNT_*): boot-time
 /// binds land in a rootfs the workload's overlay later mounts OVER, so
-/// launcher-injected mounts (e.g. the CUDA ring mount) must ride every
+/// launcher-injected mounts (including the NVIDIA driver bundle) must ride every
 /// container's own mount list. Boot entries win on target collision because
 /// they retain the launch-time positional tag and staged/live mode; a caller
 /// rebuilding bindings from an older persisted shape may not have either.
@@ -9377,6 +9408,30 @@ mod tests {
         );
 
         std::env::remove_var(guest_env::DNS);
+    }
+
+    #[test]
+    fn only_interrupted_uploads_are_picked_for_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "f.bin.smolvm-upload.467.0",
+            ".smol-directory-upload-a1b2",
+            "f.bin",
+            "image.tar",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("d.smolvm-upload.1.0")).unwrap();
+        let mut found = interrupted_uploads(dir.path());
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                dir.path().join(".smol-directory-upload-a1b2"),
+                dir.path().join("f.bin.smolvm-upload.467.0"),
+            ]
+        );
+        assert!(interrupted_uploads(&dir.path().join("absent")).is_empty());
     }
 
     #[test]

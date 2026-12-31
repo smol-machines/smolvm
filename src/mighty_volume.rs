@@ -250,21 +250,22 @@ fn record_left(vm_dir: &Path, volume: &str, left: Left) -> Result<()> {
     Ok(())
 }
 
-/// Let go of `volume` as a resume that did not finish left it, and say where
-/// it stands now, or `None` if it was written to since the pause.
+/// Take `volume` and let it go, and say where it stands now, or `None` if it
+/// was written to since the pause.
 ///
-/// That resume may have attached it any number of times (a daemon that went
-/// away mid-request, a VMM that did not start), so which attachment this is
-/// says nothing. The commit does: a detach commits every write there is
-/// before it answers, and a commit is made only of writes, so a volume let go
-/// at the commit the pause left it at holds what it held then.
-fn left_by_unfinished_resume(volume: &StorageVolume, left: Left) -> Result<Option<Left>> {
+/// It may have been attached any number of times (a daemon that went away
+/// mid-request, a VMM that did not start, a store's own upkeep on another
+/// host), so which attachment this is says nothing. The commit does: a detach
+/// commits every write there is before it answers, and a commit is made only
+/// of writes, so a volume let go at the commit the pause left it at holds what
+/// it held then.
+fn left_unwritten(volume: &StorageVolume, left: Left) -> Result<Option<Left>> {
     volume.attach_served(true)?;
     let now = volume.detach().ok_or_else(|| {
         Error::agent(
             "resume machine",
             format!(
-                "volume '{}' could not be released after an earlier resume did not finish; try again",
+                "volume '{}' could not be released to check that nothing has written to it; try again",
                 volume.name
             ),
         )
@@ -306,11 +307,9 @@ pub(crate) fn verify_pause(vm_dir: &Path) -> Result<()> {
 /// unless each is exactly as the machine left it at its pause: the machine's
 /// saved memory holds its filesystems' own account of those disks, and over
 /// a disk that anything has written since, it would write that stale account
-/// back. A volume another host has attached in the meantime, even to read, is
-/// taken to have changed.
-///
-/// A resume that did not finish can be tried again: each volume is first let
-/// go as that one left it, and must hold what it held at the pause.
+/// back. A volume that something else attached in the meantime, or an earlier
+/// resume that did not finish, is let go once more to see that nothing was
+/// written to it ([`left_unwritten`]).
 pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
     let mounts = paused_mounts(vm_dir, "resume machine")?;
     if mounts.is_empty() {
@@ -323,21 +322,22 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
         ensure_daemon(&mount.volume.daemon_dir)?;
         hold(vm_dir, name)?;
         let attached = || -> Result<bool> {
-            let left = if again {
-                let Some(now) = left_by_unfinished_resume(&mount.volume, left)? else {
-                    return Ok(false);
-                };
-                record_left(vm_dir, name, now)?;
-                now
-            } else {
-                left
+            let as_left = |left: Left| -> Result<bool> {
+                mount.volume.attach_served(true)?;
+                if left.is_next(mount.volume.standing()?) {
+                    return Ok(true);
+                }
+                mount.volume.detach();
+                Ok(false)
             };
-            mount.volume.attach_served(true)?;
-            if left.is_next(mount.volume.standing()?) {
+            if !again && as_left(left)? {
                 return Ok(true);
             }
-            mount.volume.detach();
-            Ok(false)
+            let Some(now) = left_unwritten(&mount.volume, left)? else {
+                return Ok(false);
+            };
+            record_left(vm_dir, name, now)?;
+            as_left(now)
         };
         let as_left = attached().inspect_err(|_| release_hold(vm_dir, name))?;
         if !as_left {
@@ -346,7 +346,7 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
             return Err(Error::agent_conflict(
                 "resume machine".to_string(),
                 format!(
-                    "volume '{name}' has been attached since this machine was paused, so its saved memory no longer matches the disk and it cannot be resumed; `machine stop` gives the pause up and leaves the machine stopped, to start from the volume as it is now"
+                    "volume '{name}' has been written to since this machine was paused, so its saved memory no longer matches the disk and it cannot be resumed; `machine stop` gives the pause up and leaves the machine stopped, to start from the volume as it is now"
                 ),
             ));
         }
@@ -2009,6 +2009,20 @@ pub(crate) fn clone_for_branches(source_dir: &Path, targets: &[CloneTarget]) -> 
     Ok(true)
 }
 
+/// Run a clone, and once more when the daemon answers that it took too long and
+/// was undone. One request the store leaves unanswered is enough for that, and
+/// the next clone takes its usual fraction of a second. Only that answer says
+/// nothing was created: any other failure may have left something, so it stands.
+fn again_if_undone<T>(mut clone: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    match clone() {
+        Err(error) if error.to_string().contains("nothing was created, try again") => {
+            tracing::warn!(%error, "cloning again");
+            clone()
+        }
+        done => done,
+    }
+}
+
 fn clone_mounts(
     sources: Vec<(Mount, String)>,
     targets: &[CloneTarget],
@@ -2053,20 +2067,16 @@ fn clone_mounts(
                     names.push(name);
                 }
                 if batch && names.len() > 1 {
-                    batch = client.clone_batch(source, snapshot, &names).map_err(fail)?;
+                    batch = again_if_undone(|| client.clone_batch(source, snapshot, &names))
+                        .map_err(fail)?;
                     if batch {
                         created.extend(names.into_iter().map(|name| (dir, name)));
                         continue;
                     }
                 }
                 for name in names {
-                    client
-                        .clone_volume(
-                            source,
-                            (!snapshot.is_empty()).then_some(snapshot.as_str()),
-                            &name,
-                        )
-                        .map_err(fail)?;
+                    let at = (!snapshot.is_empty()).then_some(snapshot.as_str());
+                    again_if_undone(|| client.clone_volume(source, at, &name)).map_err(fail)?;
                     created.push((dir, name));
                 }
             }
@@ -2813,6 +2823,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_clone_that_was_undone_is_made_again() {
+        let run = |answers: Vec<std::io::Result<bool>>| {
+            let mut left = answers.into_iter();
+            let mut asked = 0;
+            let got = again_if_undone(|| {
+                asked += 1;
+                left.next().unwrap()
+            });
+            (got.is_ok(), asked)
+        };
+        let slow = || {
+            Err(std::io::Error::other(
+                "error the clone took 6260 ms, too long to be safe against collection: \
+                 nothing was created, try again",
+            ))
+        };
+        assert_eq!(run(vec![Ok(true)]), (true, 1));
+        assert_eq!(run(vec![slow(), Ok(true)]), (true, 2));
+        assert_eq!(run(vec![slow(), slow()]), (false, 2));
+        let left = Err(std::io::Error::other(
+            "error the clone failed or was too slow, and these could not be taken back",
+        ));
+        assert_eq!(run(vec![left]), (false, 1));
+    }
+
+    #[test]
     fn pause_requires_every_detach_record_before_any_attach() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("vms").join("demo");
@@ -3178,13 +3214,31 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_another_host_had_since_the_pause_is_refused() {
-        // Before any resume was begun, even a volume nobody wrote to.
+    fn a_volume_opened_but_not_written_since_the_pause_is_still_the_machines() {
         let root = tempfile::tempdir().unwrap();
         let (daemon, dir) = paused_on(root.path());
-        daemon.with(|v| v.generation += 1);
-        assert!(attach_as_left(&dir).is_err());
-        assert!(pause_lost(&dir));
+        daemon.with(|v| v.generation += 14);
+        attach_as_left(&dir).unwrap();
+        assert!(!pause_lost(&dir));
+        assert!(holds(&dir, "db") && daemon.with(|v| v.attached && v.epoch == 10));
+    }
+
+    #[test]
+    fn a_volume_written_since_the_pause_is_refused() {
+        // By another host that let it go, and by one whose last writes are
+        // committed only when it is next let go.
+        for committed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (daemon, dir) = paused_on(root.path());
+            daemon.with(|v| {
+                v.generation += 1;
+                v.epoch += u64::from(committed);
+                v.written = !committed;
+            });
+            assert!(attach_as_left(&dir).is_err());
+            assert!(pause_lost(&dir) && !holds(&dir, "db"));
+            assert!(daemon.with(|v| !v.attached));
+        }
         // Between a resume that was cut short and the next, once written to.
         let root = tempfile::tempdir().unwrap();
         let (daemon, dir) = paused_on(root.path());
@@ -3940,6 +3994,42 @@ mod tests {
                 "delete org.db.failed",
                 "delete org.new-failed"
             ]
+        );
+    }
+
+    /// A create or restore that never finished took its clones' records with
+    /// it only when they were inside its directory, and they are not: the
+    /// clones stayed in the store and the record attached them to the next
+    /// machine of that name. A caller that removed the directory first counts.
+    #[test]
+    fn a_creation_that_never_finished_leaves_no_volume_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let volume = StorageVolume::new("org.db", Some(root.path()), None).unwrap();
+        record_mounts(&source, &mounted(&volume)).unwrap();
+        std::fs::write(branch_snapshot_file(&source), "base").unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("test.db")).unwrap();
+        // One left as it was, one whose caller rolled back by removing its
+        // directory first, as a server restore does.
+        for (machine, remove_dir) in [("kept-dir", false), ("removed-dir", true)] {
+            let lease = crate::db::VmCreationLease::reserve(db.clone(), machine).unwrap();
+            let dir = crate::agent::vm_data_dir(machine);
+            clone_for_branch(&source, &dir, machine).unwrap();
+            assert!(records_dir(&dir).exists());
+            if remove_dir {
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+            drop(lease);
+            assert!(!records_dir(&dir).exists(), "{machine}");
+        }
+        let deleted: Vec<_> = asked_of(daemon, root.path())
+            .into_iter()
+            .filter(|asked| asked.starts_with("delete"))
+            .collect();
+        assert_eq!(
+            deleted,
+            ["delete org.db.kept-dir", "delete org.db.removed-dir"]
         );
     }
 

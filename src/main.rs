@@ -83,28 +83,6 @@ enum Commands {
         token: String,
     },
 
-    /// Internal: run the shared CUDA daemon (not for direct use)
-    #[command(name = "_cuda-daemon", hide = true)]
-    CudaDaemon {
-        /// Control-socket path to bind
-        socket: std::path::PathBuf,
-    },
-
-    /// Internal: serve one isolating fork-clone connection in its own process
-    /// (Path 3 per-clone worker; not for direct use)
-    #[command(name = "_cuda-clone-worker", hide = true)]
-    CudaCloneWorker {
-        /// Accepted connection fd handed over by the daemon
-        fd: i32,
-    },
-
-    /// Internal: own an NVIDIA MPS controller until the CUDA daemon exits
-    #[command(name = "_cuda-mps-supervisor", hide = true)]
-    CudaMpsSupervisor {
-        /// Bidirectional lifecycle fd handed over by the CUDA daemon
-        fd: i32,
-    },
-
     /// Internal: broker a host video encoder for one VM
     #[command(name = "_video-encoder", hide = true)]
     VideoEncoder {
@@ -262,13 +240,7 @@ fn run_cli() {
             .nth(1)
             .as_deref()
             .and_then(|s| s.to_str()),
-        Some("_boot-vm")
-            | Some("_boot-vm-owned")
-            | Some("_cuda-daemon")
-            | Some("_cuda-clone-worker")
-            | Some("_cuda-mps-supervisor")
-            | Some("_video-encoder")
-            | Some("_tmpfs-holder")
+        Some("_boot-vm") | Some("_boot-vm-owned") | Some("_video-encoder") | Some("_tmpfs-holder")
     );
     if !internal {
         if let Some(mode) = smolvm_pack::detect_packed_mode() {
@@ -308,33 +280,6 @@ fn run_cli() {
         }
         Commands::BootVm { config } => smolvm::internal_boot::run(config),
         Commands::BootVmOwned { config, token } => smolvm::internal_boot::run_owned(config, token),
-        #[cfg(unix)]
-        Commands::CudaDaemon { socket } => {
-            smolvm::cuda_daemon::run(&socket).map_err(smolvm::Error::Io)
-        }
-        #[cfg(not(unix))]
-        Commands::CudaDaemon { .. } => Err(smolvm::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "the shared CUDA daemon is unix-only",
-        ))),
-        #[cfg(unix)]
-        Commands::CudaCloneWorker { fd } => {
-            smolvm::cuda_daemon::run_clone_worker(fd).map_err(smolvm::Error::Io)
-        }
-        #[cfg(not(unix))]
-        Commands::CudaCloneWorker { .. } => Err(smolvm::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "the CUDA clone worker is unix-only",
-        ))),
-        #[cfg(target_os = "linux")]
-        Commands::CudaMpsSupervisor { fd } => {
-            smolvm::cuda_daemon::run_mps_supervisor(fd).map_err(smolvm::Error::Io)
-        }
-        #[cfg(not(target_os = "linux"))]
-        Commands::CudaMpsSupervisor { .. } => Err(smolvm::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "NVIDIA MPS supervision is Linux-only",
-        ))),
         Commands::VideoEncoder {
             socket,
             owner_pid,

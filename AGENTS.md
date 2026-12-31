@@ -10,7 +10,7 @@ A tool to build and run portable, self-contained virtual machines locally. <200m
 | Linux x86_64 / aarch64 | matching Linux | KVM | `/dev/kvm` |
 | Windows x86_64 | x86_64 Linux | Windows Hypervisor Platform (WHP) | WHP feature enabled |
 
-Windows caveats (branches need `--freeze-source`, checkpoint capture rejects active virtiofs DAX mappings, no Vulkan `--gpu` though `--cuda` works, the pack templates): `docs/limitations.md`. Set `SMOLVM_LIB_DIR` (folder holding `krun.dll` + `libkrunfw.dll`) and `SMOLVM_AGENT_ROOTFS` when running from a non-standard layout.
+Windows caveats (branches need `--freeze-source`, checkpoint capture rejects active virtiofs DAX mappings, no Vulkan `--gpu` or NVIDIA `--cuda`, the pack templates): `docs/limitations.md`. Set `SMOLVM_LIB_DIR` (folder holding `krun.dll` + `libkrunfw.dll`) and `SMOLVM_AGENT_ROOTFS` when running from a non-standard layout.
 
 ## Documentation
 
@@ -79,7 +79,7 @@ smolvm machine create --name myvm --image ./myapp.tar     # persistent, from a l
 | Fast persistent machine from packed artifact | `machine create --name NAME --from FILE.smolmachine` |
 | Use local container images (CI / air-gapped / fast iteration) | `--image ./archive.tar`, `--image -` (stdin), or `--image ./rootfs/` |
 | Use git/ssh with private keys safely | Add `--ssh-agent` to run or create |
-| Inject API keys / tokens without putting them on the command line | `--secret-env`/`--secret-file`/`--secret-keychain` flags or Smolfile `[secrets]` |
+| Inject API keys / tokens without putting them on the command line | `--secret-env`/`--secret-file`/`--secret-keychain`/`--secret-command` flags or Smolfile `[secrets]` |
 | Minimal VM without image | `smolvm machine run -s Smolfile` (bare VM) |
 | A disk that outlives the machine and moves between Linux hosts | `machine create -v NAME:/path` (see Named Volumes) |
 | Change mounts/ports/resources on existing VM | `machine update --name NAME -v ./src:/app -p 8080:8080` |
@@ -390,12 +390,9 @@ headless Chromium example and when to set `VK_ICD_FILENAMES`: `docs/gpu.md`.
 
 ## CUDA (experimental)
 
-`--cuda` (or `cuda = true`) remotes guest CUDA calls to the host NVIDIA GPU over
-vsock, separate from `--gpu`. The host needs a working NVIDIA driver and no CUDA
-toolkit; the guest gets no `/dev/nvidia*`, only Driver and Runtime API shims at
-`/opt/smolvm-cuda` that need a glibc image. Without an NVIDIA driver the host
-answers with a CPU-emulation device, so check the device name, not the exit code.
-Coverage: `docs/gpu.md`; the tested procedure: `docs/gpu-cuda/`.
+The virtual NVIDIA device is Linux x86-64 only and requires a matching guest kernel,
+VMM and driver bundle. Use trusted workloads on a dedicated GPU. See `docs/gpu.md`
+and `tests/cuda-device/README.md`.
 
 ## Secrets
 
@@ -433,6 +430,10 @@ smolvm machine run --secret-file GCP_CREDS=/abs/creds.json -- ./app
 # generic password or a Linux Secret Service item
 smolvm machine run --secret-keychain API_TOKEN=acme-api/ci -- ./app
 
+# From a host command (GUEST_VAR=COMMAND), such as a password manager's CLI
+smolvm machine create --name web --secret-command API_KEY='op read op://dev/api/key'
+smolvm machine exec --name web --secret-command GH_TOKEN='gh auth token' -- ./deploy
+
 # Bridge any external manager through the env/file seam, e.g. 1Password:
 op run --env-file=secrets.env -- smolvm machine run -- ./app
 ```
@@ -453,6 +454,15 @@ top-level `env` and CLI `-e` flags. Resolution is late-bound, so rotating the
 underlying env var, file or keychain item takes effect at the next launch with
 nothing to re-sync.
 
+`--secret-command` runs its command in the host's shell (`sh`, or `cmd` on
+Windows) each time a value is needed: at every start, and at every `exec` for a
+command saved with the machine. The value is what it prints, without the last
+newline. It fails the launch if it exits with an error, prints nothing, or runs
+longer than 60 seconds. Use an absolute path or a program on `PATH`. The command
+is saved with the machine, so do not write the secret itself in it. A Smolfile
+cannot name a command. For a variable bound with `--credential`, the command runs
+once per start, and `machine credentials refresh` runs it again.
+
 **Threat model:** this is defense-in-depth, not zero-knowledge. The target
 process sees plaintext in its own environment, and root inside the guest can
 read any `/proc/*/environ`. Use SSH agent forwarding instead when a secret must
@@ -463,8 +473,8 @@ and `machine exec` resolve refs against *this host* under a trusted-local scope.
 Untrusted surfaces — HTTP API request bodies and portable `.smolmachine` packs —
 are treated as untrusted callers and may carry **no** resolvable secret ref:
 `from_env` would expose the server's env, `from_file` would be an arbitrary
-host-file read and `from_keychain` would read the host keychain, so all three
-are rejected. Configure secrets locally instead.
+host-file read, `from_keychain` would read the host keychain and `from_command`
+would run a program on the host, so all four are rejected. Configure secrets locally instead.
 
 ## Named Volumes (Linux, experimental)
 
@@ -520,7 +530,7 @@ current directory. `./NAME:/path` is always a host directory.
   by default, `--volume-fs ext4` to choose. A volume that holds a filesystem
   keeps it and is never formatted again.
 - **Pause and resume.** A paused machine's volume is released at the pause
-  and taken back at the resume, on the same host. If anything has attached
+  and taken back at the resume, on the same host. If anything has written to
   the volume in between, the resume is refused (the saved memory no longer
   matches the disk) and `machine stop` gives the pause up.
 - **Branching.** A machine with volumes is branched with its source frozen

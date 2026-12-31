@@ -85,8 +85,17 @@ impl AddCmd {
             .map(|b| (b.name.clone(), b.environment_variable.clone()))
             .collect();
         let names: Vec<String> = vars.iter().map(|(n, _)| n.clone()).collect();
-        let values = refresh_values(&vars, &names, |var| std::env::var(var).ok())
-            .map_err(|why| smolvm::Error::config("credentials", why))?;
+        let printed = match smolvm::db::SmolvmDb::open()?.get_vm(&name)? {
+            Some(record) => command_values(&record, &vars, &names)?,
+            None => BTreeMap::new(),
+        };
+        let values = refresh_values(&vars, &names, |var| {
+            printed
+                .get(var)
+                .cloned()
+                .or_else(|| std::env::var(var).ok())
+        })
+        .map_err(|why| smolvm::Error::config("credentials", why))?;
         // held until the values are handed over, so no other change can retarget a binding in between
         let lock = smolvm::credentials::lock_bindings(&name)?;
         let set = smolvm::credentials::set_bindings(
@@ -207,6 +216,33 @@ pub fn refresh_values(
     Ok(values)
 }
 
+/// What the commands feeding `bindings` (those `chosen`, or all) print now, by variable. Run before the shell's
+/// variables are read, so a command that fails says so instead of its variable being called unset.
+fn command_values(
+    record: &smolvm::config::VmRecord,
+    bindings: &[(String, String)],
+    chosen: &[String],
+) -> smolvm::Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (_, var) in bindings
+        .iter()
+        .filter(|(name, _)| chosen.is_empty() || chosen.contains(name))
+    {
+        let Some(source) = record.secret_refs.get(var) else {
+            continue;
+        };
+        if source.from_command.is_some() && !values.contains_key(var) {
+            let value = smolvm::secrets::resolve_secret_ref(
+                var,
+                source,
+                smolvm::secrets::ResolutionScope::TrustedLocal,
+            )?;
+            values.insert(var.clone(), value.to_string());
+        }
+    }
+    Ok(values)
+}
+
 /// The bindings `refresh` reads from this shell: only those this host's operator defined. A binding an HTTP API caller
 /// or embedder set takes only the values that caller supplies, so this shell's variable must never reach it.
 pub fn host_sourced_bindings(record: &smolvm::config::VmRecord) -> Vec<(String, String)> {
@@ -288,8 +324,14 @@ impl RefreshCmd {
                 ),
             ));
         }
-        let values = refresh_values(&bindings, &self.bindings, |var| std::env::var(var).ok())
-            .map_err(|why| smolvm::Error::config("credentials", why))?;
+        let printed = command_values(&record, &bindings, &self.bindings)?;
+        let values = refresh_values(&bindings, &self.bindings, |var| {
+            printed
+                .get(var)
+                .cloned()
+                .or_else(|| std::env::var(var).ok())
+        })
+        .map_err(|why| smolvm::Error::config("credentials", why))?;
         let names: Vec<&str> = values.keys().map(String::as_str).collect();
         if smolvm::agent::state_probe::resolve_state(&name, &record)
             != smolvm::config::RecordState::Running
