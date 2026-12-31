@@ -349,11 +349,18 @@ pub fn extract_registry(image: &str) -> String {
     split_image_registry(image).0.to_string()
 }
 
+/// Whether a leading `/`-separated component names an explicit registry host
+/// (`host.tld/...`, `host:port/...`, or bare `localhost/...`), matching Docker
+/// and `ImageRef::parse`.
+fn is_explicit_registry_host(host: &str) -> bool {
+    host.contains(['.', ':']) || host == "localhost"
+}
+
 /// Split off an explicit registry, keeping the tag or digest on the repository.
 fn split_image_registry(image: &str) -> (&str, &str) {
     image
         .split_once('/')
-        .filter(|(host, _)| host.contains(['.', ':']))
+        .filter(|(host, _)| is_explicit_registry_host(host))
         .unwrap_or((DEFAULT_REGISTRY, image))
 }
 
@@ -748,7 +755,7 @@ impl Reference {
             }
             2 => {
                 let first = parts[0];
-                if first.contains('.') || first.contains(':') {
+                if is_explicit_registry_host(first) {
                     // "smolmachines.com/python-dev" — registry + name (official)
                     (first.to_string(), None, parts[1].to_string())
                 } else {
@@ -763,7 +770,7 @@ impl Reference {
             3 => {
                 // "smolmachines.com/binsquare/custom" — registry + namespace + name
                 let first = parts[0];
-                if !first.contains('.') && !first.contains(':') {
+                if !is_explicit_registry_host(first) {
                     return Err(ReferenceError {
                         input: raw_input.to_string(),
                         reason: format!(
@@ -780,14 +787,14 @@ impl Reference {
             }
             n => {
                 // 4+ components — only valid when the first component is an explicit
-                // registry hostname (contains '.' or ':'). All middle components
-                // become the namespace, preserving arbitrary repository depth.
+                // registry hostname (contains '.', ':', or is "localhost"). All middle
+                // components become the namespace, preserving arbitrary repository depth.
                 // Examples:
                 //   ghcr.io/org/team/machine:latest  → ns="org/team", name="machine"
                 //   us-docker.pkg.dev/proj/repo/img  → ns="proj/repo", name="img"
                 //   localhost:5000/a/b/c:dev         → ns="a/b",       name="c"
                 let first = parts[0];
-                if !first.contains('.') && !first.contains(':') {
+                if !is_explicit_registry_host(first) {
                     return Err(ReferenceError {
                         input: raw_input.to_string(),
                         reason: format!(
@@ -1085,6 +1092,23 @@ mod tests {
             "registry.example.com"
         );
         assert_eq!(extract_registry("localhost:5000/image"), "localhost:5000");
+    }
+
+    #[test]
+    fn localhost_without_port_is_an_explicit_registry() {
+        assert_eq!(extract_registry("localhost/myimage:v1"), "localhost");
+        assert_eq!(
+            rewrite_image_registry("localhost/myimage:v1", "mirror.example.com"),
+            "mirror.example.com/myimage:v1"
+        );
+        let r = Reference::parse("localhost/myimage:v1").unwrap();
+        assert_eq!(r.registry, "localhost");
+        assert_eq!(r.namespace, None);
+        assert_eq!(r.name, "myimage");
+        let nested = Reference::parse("localhost/org/myimage:v1").unwrap();
+        assert_eq!(nested.registry, "localhost");
+        assert_eq!(nested.namespace.as_deref(), Some("org"));
+        assert_eq!(nested.name, "myimage");
     }
 
     #[test]
