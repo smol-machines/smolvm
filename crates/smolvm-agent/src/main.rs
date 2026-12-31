@@ -3759,8 +3759,18 @@ fn resolve_guest_io_path_with_roots(
 ) -> std::result::Result<std::path::PathBuf, AgentResponse> {
     let normalized = normalize_guest_path(path)?;
 
+    let refuse_link = |target: &std::path::Path, root: &std::path::Path| {
+        if !matches!(access, FilePathAccess::Write) {
+            return Ok(());
+        }
+        nsfile::refuse_link_to_node_files(target, root)
+            .map_err(|why| invalid_guest_path_error(&normalized, &why))
+    };
+
     let Some(overlay_root) = overlay_merged_root else {
-        return Ok(std::path::PathBuf::from(normalized));
+        let target = std::path::PathBuf::from(&normalized);
+        refuse_link(&target, std::path::Path::new("/"))?;
+        return Ok(target);
     };
 
     let (target, allowed_root): (std::path::PathBuf, &std::path::Path) = if let Some(relative) =
@@ -3777,6 +3787,7 @@ fn resolve_guest_io_path_with_roots(
         (overlay_root.join(relative), overlay_root)
     };
 
+    refuse_link(&target, allowed_root)?;
     ensure_descendant_after_canonicalize(&target, allowed_root, &normalized, access)?;
     Ok(target)
 }
@@ -3916,6 +3927,18 @@ fn workload_owner(root: &io_target::IoRoot) -> (Option<u32>, Option<u32>) {
     }
 }
 
+/// Why the workload container did not take a file: a path it refuses is the
+/// caller's to correct, anything else is a failed write.
+fn container_write_error(path: &str, why: &str) -> AgentResponse {
+    if why.starts_with(nsfile::LINK_TO_NODE_FILES) {
+        return invalid_guest_path_error(path, why);
+    }
+    AgentResponse::error(
+        format!("failed to write {path} in the workload container: {why}"),
+        error_codes::FILE_IO_FAILED,
+    )
+}
+
 fn handle_file_write(
     path: &str,
     data: &[u8],
@@ -3936,10 +3959,7 @@ fn handle_file_write(
     match root.namespace() {
         nsfile::GuestNs::Container(ns) => match ns.write(path, data, mode, uid, gid) {
             Ok(()) => AgentResponse::Ok { data: None },
-            Err(e) => AgentResponse::error(
-                format!("failed to write {} in the workload container: {}", path, e),
-                error_codes::FILE_IO_FAILED,
-            ),
+            Err(e) => container_write_error(path, &e),
         },
         // Seeding the VM's own namespace, which `install_file_atomic` maps into
         // the machine's overlay. Correct with no workload running, and a
@@ -4129,13 +4149,7 @@ impl WriteSession {
                     );
                     AgentResponse::Ok { data: None }
                 }
-                Err(e) => AgentResponse::error(
-                    format!(
-                        "failed to write {} in the workload container: {}",
-                        self.guest_path, e
-                    ),
-                    error_codes::FILE_IO_FAILED,
-                ),
+                Err(e) => container_write_error(&self.guest_path, &e),
             };
         }
         let target = match self.target.clone() {
@@ -12522,6 +12536,53 @@ mod tests {
             &workspace,
         );
         assert!(matches!(res, Err(AgentResponse::Error { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_cannot_lead_an_upload_to_a_file_the_node_manages() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let merged = tmp.path().join("merged");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(merged.join("etc")).unwrap();
+        std::fs::create_dir_all(merged.join("dev/shm")).unwrap();
+        std::fs::create_dir_all(merged.join("opt")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        symlink("etc", merged.join("link")).unwrap();
+        symlink(".", merged.join("top")).unwrap();
+        symlink("dev/shm", merged.join("shm")).unwrap();
+        symlink("../etc/resolv.conf", merged.join("opt/file")).unwrap();
+
+        let write = |path: &str| {
+            resolve_guest_io_path_with_roots(path, FilePathAccess::Write, Some(&merged), &workspace)
+        };
+        for path in [
+            "/link/resolv.conf",
+            "/top/etc/resolv.conf",
+            "/top/link/resolv.conf",
+            "/link/smolvm-host-trust/ca-bundle.pem",
+            "/top/dev/null",
+            "/top/proc/sysrq-trigger",
+        ] {
+            let Err(AgentResponse::Error { message, .. }) = write(path) else {
+                panic!("{path} was accepted");
+            };
+            assert!(message.contains(nsfile::LINK_TO_NODE_FILES), "{message}");
+        }
+        assert!(!merged.join("proc").exists(), "a refusal makes no folder");
+        // Named outright, elsewhere behind a link, or a link the write replaces.
+        for path in [
+            "/etc/resolv.conf",
+            "/link/hosts",
+            "/link/resolv.conf.d/x",
+            "/link/new/file",
+            "/shm/x",
+            "/opt/file",
+        ] {
+            assert!(write(path).is_ok(), "{path} was refused");
+        }
     }
 
     #[test]

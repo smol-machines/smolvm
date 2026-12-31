@@ -91,6 +91,45 @@ const CONNECT_RETRY_PAUSES: [Duration; 2] =
 const CONNECT_RETRY_PAUSES: [Duration; 2] =
     [Duration::from_millis(150), Duration::from_millis(300)];
 
+/// The pauses before a request the registry was too busy for is sent again,
+/// unless it names a longer one, up to [`BUSY_PAUSE_LIMIT`].
+#[cfg(not(test))]
+const BUSY_RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+#[cfg(test)]
+const BUSY_RETRY_PAUSES: [Duration; 2] = [Duration::from_millis(5), Duration::from_millis(5)];
+/// A registry that asks for longer has a limit that a wait here will not clear.
+const BUSY_PAUSE_LIMIT: Duration = Duration::from_secs(5);
+
+/// [`send_until_connected`], and again when the registry answers that it has too
+/// many requests (429), which it did not act on. One such answer failed the
+/// start of a machine whose image the host fetches.
+async fn send_connecting(req: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    let mut again = req.try_clone();
+    let mut current = req;
+    for pause in BUSY_RETRY_PAUSES {
+        let response = send_until_connected(current).await?;
+        let Some(next) = again
+            .take()
+            .filter(|_| response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        else {
+            return Ok(response);
+        };
+        let asked = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+            .map(Duration::from_secs)
+            .unwrap_or_default();
+        if asked > BUSY_PAUSE_LIMIT {
+            return Ok(response);
+        }
+        tokio::time::sleep(pause.max(asked)).await;
+        again = next.try_clone();
+        current = next;
+    }
+    send_until_connected(current).await
+}
+
 /// Send `req`, and send it again when it never reached the server: its name did
 /// not resolve, or no connection was made (`reqwest::Error::is_connect`).
 ///
@@ -101,7 +140,7 @@ const CONNECT_RETRY_PAUSES: [Duration; 2] =
 /// request to the registry (2026-12-16). A request whose body cannot be sent
 /// twice is sent once, and any other failure is returned as it came: a request
 /// that timed out or was cut off may have been acted on.
-async fn send_connecting(req: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+async fn send_until_connected(req: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
     let mut again = req.try_clone();
     let mut current = req;
     for pause in CONNECT_RETRY_PAUSES {
@@ -2911,8 +2950,29 @@ mod http_tests {
         assert!(started.elapsed() >= waited, "tried again after each pause");
     }
 
-    /// An answer is an answer: a request the server received is never sent
-    /// twice, whatever it said.
+    #[tokio::test]
+    async fn a_busy_registry_is_asked_again_unless_it_names_a_long_wait() {
+        for (retry_after, status, asked) in [("0", 200, 2), ("3600", 429, 1)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", retry_after))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let response = send_connecting(reqwest::Client::new().get(server.uri()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(server.received_requests().await.unwrap().len(), asked);
+        }
+    }
+
+    /// An answer is an answer: a request the server may have acted on is not
+    /// sent twice.
     #[tokio::test]
     async fn a_request_that_was_answered_is_not_sent_again() {
         let server = MockServer::start().await;

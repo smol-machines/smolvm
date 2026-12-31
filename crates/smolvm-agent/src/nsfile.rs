@@ -795,6 +795,48 @@ fn helper_list(path: &str) -> Result<(), String> {
     out.flush().map_err(|e| format!("flush listing: {e}"))
 }
 
+/// How a write refused by [`refuse_link_to_node_files`] begins.
+pub(crate) const LINK_TO_NODE_FILES: &str = "a folder in the path links to";
+
+/// Refuse a write that a link leads to a file the node manages, or into the
+/// kernel's filesystems. A caller that may not name those files is told so
+/// from the path it sends, which a link inside the machine would get around.
+/// `target` is where the write goes and `root` what the guest calls `/`. A
+/// target that names such a file outright is the caller's own choice.
+pub(crate) fn refuse_link_to_node_files(target: &Path, root: &Path) -> Result<(), String> {
+    // A folder that does not exist yet is made below the closest one that does.
+    // The last name is not resolved: the write replaces a link there.
+    let Some((folder, real)) = target
+        .ancestors()
+        .skip(1)
+        .find_map(|folder| Some((folder, folder.canonicalize().ok()?)))
+    else {
+        return Ok(());
+    };
+    let real = real.join(target.strip_prefix(folder).unwrap_or(target));
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let (Ok(asked), Ok(real)) = (target.strip_prefix(root), real.strip_prefix(&real_root)) else {
+        return Ok(());
+    };
+    let managed = [
+        "etc/resolv.conf",
+        "etc/smolvm-host-trust",
+        "proc",
+        "sys",
+        "dev",
+    ]
+    .iter()
+    .any(|file| real.starts_with(file))
+        && !real.starts_with("dev/shm");
+    if managed && real != asked {
+        return Err(format!(
+            "{LINK_TO_NODE_FILES} /{}, which the node manages",
+            real.display()
+        ));
+    }
+    Ok(())
+}
+
 fn helper_write(
     path: &str,
     mode: Option<u32>,
@@ -802,6 +844,7 @@ fn helper_write(
     gid: Option<u32>,
 ) -> Result<(), String> {
     let target = Path::new(path);
+    refuse_link_to_node_files(&Path::new("/").join(target), Path::new("/"))?;
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
