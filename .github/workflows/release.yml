@@ -222,6 +222,12 @@ jobs:
           # with "libvirglrenderer.so.1: cannot open shared object file".
           sudo apt-get install -y build-essential libssl-dev pkg-config e2fsprogs patchelf
 
+      - name: Install NVIDIA guest kernel build dependencies
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          sudo apt-get install -y musl-tools flex bison libelf-dev bc cpio rsync kmod python3-pyelftools libclang-dev libbz2-dev
+          rustup target add x86_64-unknown-linux-musl
+
       - name: Install build dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install e2fsprogs

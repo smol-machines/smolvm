@@ -3,7 +3,12 @@
 This experiment runs a stock NVIDIA libcuda inside a disposable Linux x86-64
 microVM. Use only a trusted test
 image and a dedicated test GPU. The broker exposes real driver operations
-and has had no security review. Keep it out of production builds.
+and has had no security review. Do not run untrusted tenants.
+
+The standard Linux x86-64 package shares one guest kernel between CPU and
+GPU machines. To test an unpacked distribution on a single-GPU host with
+CUDA development headers, run `bash tests/cuda-device/check-bundled.sh /path/to/package`.
+The source-build instructions below are for device development.
 
 The guest kernel translates selected NVIDIA device requests into messages
 over a dedicated vsock connection to host port 7001. The VMM forwards
@@ -614,7 +619,7 @@ The guest kernel connects directly to the broker over vsock. Rebuild
 the CLI and guest kernel together when upgrading from the Unix socket
 relay. Keep the driver bundle private and
 remove it after testing. Untrusted workloads are
-unsupported. A device build refuses an explicit `machine run --cuda` without a
+unsupported. A source build without the packaged runtime refuses an explicit `machine run --cuda` without a
 host bundle. Builds without the feature cannot launch CUDA workloads.
 
 ### Detached local jobs

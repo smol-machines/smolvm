@@ -275,7 +275,11 @@ cargo_release() { # $1 = binary name, rest = cargo args
 
 # Build release binaries
 echo "Building release binaries..."
-LIBKRUN_BUNDLE="$WORK_LIB_DIR" cargo_release smolvm --bin smolvm
+engine_flags=()
+if [[ "$PLATFORM" == linux-x86_64 ]]; then
+    engine_flags+=(--features cuda-device)
+fi
+LIBKRUN_BUNDLE="$WORK_LIB_DIR" cargo_release smolvm --bin smolvm "${engine_flags[@]}"
 
 # The containerd shim, so a release can run pods as microVMs under Kubernetes
 # without a source checkout. Linux only: containerd is the only consumer, and
@@ -358,6 +362,9 @@ fi
 echo "Creating distribution package..."
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR/lib"
+if [[ "$PLATFORM" == linux-x86_64 ]]; then
+    "$SCRIPT_DIR/build-nvidia-runtime.sh" "$DIST_DIR/lib/nvidia"
+fi
 
 # Copy binary (renamed to smolvm-bin)
 cp ./target/release/smolvm "$DIST_DIR/smolvm-bin"
@@ -486,7 +493,9 @@ else
     }
 
     copy_so_with_symlinks libkrun required
-    copy_so_with_symlinks libkrunfw required
+    if [[ "$PLATFORM" != linux-x86_64 ]]; then
+        copy_so_with_symlinks libkrunfw required
+    fi
 
     # Strip the hard NEEDED on virglrenderer from the GPU-enabled libkrun so a
     # host without it can still dlopen libkrun (paired with the RTLD_LAZY load in
@@ -749,7 +758,14 @@ else
     echo "Error: neither sha256sum nor shasum found; cannot generate checksums" >&2
     exit 1
 fi
-(cd "$DIST_DIR" && "${SHA256_CMD[@]}" smolvm smolvm-bin lib/* > checksums.txt)
+(
+    cd "$DIST_DIR" || exit 1
+    files=(smolvm smolvm-bin)
+    for f in lib/* lib/nvidia/*; do
+        [[ -f "$f" ]] && files+=("$f")
+    done
+    "${SHA256_CMD[@]}" "${files[@]}" > checksums.txt
+)
 
 # Delete existing tarball. This is because when a new release is created, there could be 
 # tarball of the old release left in dist/, and ./install-local.sh may pick up the wrong tarball
@@ -759,6 +775,9 @@ rm -f "smolvm-*.tar.gz"
 # Everything shipped must load on the glibc floor the build asked for.
 if [[ "$(uname -s)" == "Linux" && -n "${LINUX_GLIBC:-}" ]]; then
     floor_files=("$DIST_DIR/smolvm-bin")
+    if [[ "$PLATFORM" == linux-x86_64 ]]; then
+        floor_files+=("$DIST_DIR/lib/nvidia/libkrun.so.2" "$DIST_DIR/lib/libkrunfw.so.5")
+    fi
     for f in "$DIST_DIR/containerd-shim-smolvm-v2" "$DIST_DIR/smol-bin" "$DIST_DIR"/lib/libkrun.so* \
         "$DIST_DIR"/lib/libvirglrenderer.so* "$DIST_DIR"/lib/libepoxy.so* "$DIST_DIR/lib/virgl_render_server"; do
         [[ -f "$f" && ! -L "$f" ]] && floor_files+=("$f")

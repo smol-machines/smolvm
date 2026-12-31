@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
-// Disposable guest kernel only. Each control fd owns a primary and at most one discovery session.
+// Enabled by the GPU VMM only. CPU guests never map device memory.
+#include <linux/moduleparam.h>
 #include <linux/fs.h>
 #include <linux/delay.h>
 #include <linux/pid_namespace.h>
@@ -3951,9 +3952,14 @@ static const struct file_operations ops = { .poll = nv_poll,
 					    .open = nv_open,
 					    .release = nv_release,
 					    .unlocked_ioctl = nv_ioctl };
+static bool enabled;
+module_param(enabled, bool, 0);
+
 static int __init vnv_init(void)
 {
 	int rc;
+	if (!enabled)
+		return 0;
 	for (int i = 0; i < MEMORY_LANES; i++)
 		mutex_init(&memory_lanes[i].lock);
 	counter = (u64 *)ioremap_cache(COUNTER_GPA, PAGE_SIZE);

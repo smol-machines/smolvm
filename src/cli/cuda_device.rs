@@ -30,6 +30,43 @@ impl Device {
     }
 }
 
+/// Host libraries come only from the installed distribution or an explicit
+/// operator override. Never execute a path supplied by a saved machine.
+fn installed_bundle(dir: &Path) -> Result<PathBuf> {
+    let script = dir.join("prepare-installed.sh");
+    if !script.is_file() {
+        return Err(invalid(
+            "this source build requires a virtual GPU bundle in SMOLVM_CUDA_DEVICE_DIR",
+        ));
+    }
+    let cache = smolvm_paths::data_local_dir()
+        .ok_or_else(|| invalid("cannot locate the GPU data directory"))?
+        .join("smolvm/nvidia");
+    let output = std::process::Command::new("/bin/bash")
+        .arg(script)
+        .arg(&cache)
+        .output()
+        .map_err(|e| invalid(&format!("prepare NVIDIA driver: {e}")))?;
+    if !output.status.success() {
+        return Err(invalid(&format!(
+            "prepare NVIDIA driver: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let key = std::str::from_utf8(&output.stdout)
+        .unwrap_or_default()
+        .trim();
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b'-')
+        || key == "."
+        || key == ".."
+    {
+        return Err(invalid("invalid NVIDIA driver cache key"));
+    }
+    Ok(cache.join(key))
+}
 fn configured_bundle() -> Result<PathBuf> {
     if std::env::var_os("SMOLVM_BOOT_BINARY").is_some()
         || std::env::var_os("SMOLNV_TEST_BRIDGE").is_some()
@@ -37,23 +74,19 @@ fn configured_bundle() -> Result<PathBuf> {
     {
         return Err(invalid("conflicting virtual GPU boot configuration"));
     }
-    let bundle = std::env::var_os("SMOLVM_CUDA_DEVICE_DIR")
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| {
-            invalid("device build requires a virtual GPU bundle in SMOLVM_CUDA_DEVICE_DIR")
-        })?;
-    let bundle = Path::new(&bundle)
-        .canonicalize()
-        .map_err(|e| invalid(&e.to_string()))?;
+    let dir = smolvm::agent::find_nvidia_lib_dir()
+        .ok_or_else(|| invalid("cannot locate the NVIDIA runtime in this smolvm installation"))?;
+    let bundle = match std::env::var_os("SMOLVM_CUDA_DEVICE_DIR") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => installed_bundle(&dir)?,
+    };
+    let bundle = bundle.canonicalize().map_err(|e| invalid(&e.to_string()))?;
     if !bundle.to_str().is_some_and(|s| !s.contains(':'))
         || !bundle.join("broker").is_file()
         || !bundle.join("guest/init").is_file()
     {
         return Err(invalid("invalid virtual GPU bundle"));
     }
-    let dir = smolvm::agent::find_lib_dir().ok_or_else(|| {
-        invalid("set SMOLVM_LIB_DIR to the directory containing the NVIDIA-enabled libkrun and libkrunfw")
-    })?;
     // SAFETY: use the same operator-selected host libraries as the VM launcher.
     let runtime = unsafe { smolvm::agent::KrunFunctions::load(&dir) }.map_err(|e| invalid(&e))?;
     runtime.ensure_nvidia_bridge().map_err(|e| invalid(&e))?;
@@ -70,6 +103,19 @@ fn budget_gib(mib: u64) -> Result<u32> {
     Ok((mib / 1024) as u32)
 }
 
+// A managed driver update may change the cache key. Explicit bundles
+// remain pinned. The caller always mounts the freshly resolved guest tree.
+fn compatible_mount(saved: &Path, current: &Path) -> bool {
+    if saved == current.join("guest") {
+        return true;
+    }
+    if std::env::var_os("SMOLVM_CUDA_DEVICE_DIR").is_some() {
+        return false;
+    }
+    saved.file_name().is_some_and(|s| s == "guest")
+        && saved.parent().and_then(Path::parent) == current.parent()
+}
+
 /// Host executable selection always comes from the local operator. A
 /// persisted mount can constrain that selection, never supply it.
 pub(super) fn restart(record: &smolvm::config::VmRecord) -> Result<(PathBuf, u32)> {
@@ -78,11 +124,10 @@ pub(super) fn restart(record: &smolvm::config::VmRecord) -> Result<(PathBuf, u32
         .mounts
         .iter()
         .filter(|(_, target, _)| target == "/opt/smolvm-nvidia");
-    if !mounts
-        .next()
-        .is_some_and(|(host, _, ro)| *ro && Path::new(host) == bundle.join("guest"))
-        || mounts.next().is_some()
-    {
+    let Some((host, _, true)) = mounts.next() else {
+        return Err(invalid("missing read-only NVIDIA driver mount"));
+    };
+    if mounts.next().is_some() || !compatible_mount(Path::new(host), &bundle) {
         return Err(invalid(
             "SMOLVM_CUDA_DEVICE_DIR must match the original driver bundle",
         ));
@@ -113,7 +158,6 @@ pub(super) fn prepare(
         }
         return Ok(None);
     }
-    let bundle = configured_bundle()?;
     if params.image.as_deref().is_none_or(|s| s.trim().is_empty())
         || (cmd.detach
             && !cmd
@@ -138,6 +182,7 @@ pub(super) fn prepare(
         return Err(invalid("virtual GPUs require a trusted image without init, branching or conflicting GPU options, and a new non-default --name for --detach"));
     }
     let gib = budget_gib(u64::from(cmd.cuda_vram_limit_mib.unwrap_or(6144)))?;
+    let bundle = configured_bundle()?;
     let guest = bundle.join("guest");
     params
         .volume

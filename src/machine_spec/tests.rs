@@ -1817,6 +1817,7 @@ fn cases() -> Vec<Case> {
         case!(cuda, |s, _| s.cuda = true, |r| r.cuda)
             .cli(&["--cuda"])
             .api(|_| json(serde_json::json!({"cuda": true})))
+            .api_outcome(Refused("cuda"))
             .embedded(|e, _| e.spec.resources.cuda = true)
             .checkpoint(Refused("cuda")),
         case!(docker_socket, |s, _| s.docker_socket = true, |r| r.docker_socket)

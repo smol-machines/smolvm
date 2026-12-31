@@ -62,11 +62,11 @@
              vm_config: VmConfig::default(),
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
-@@ -979,6 +979,11 @@
+@@ -979,9 +979,17 @@
          kernel_cmdline.insert_str(cmdline.as_str()).unwrap();
      } else if let Some(cmdline) = &vm_resources.kernel_cmdline.prolog {
          kernel_cmdline.insert_str(cmdline).unwrap();
-+        // Group CUDA host pins into longer runs on the dedicated test kernel.
++        // Group CUDA host pins into longer runs.
 +        // Keep small guests and custom payload command lines unchanged.
 +        if boot_memory_mib >= 4096 && vm_resources.nvidia_bridge.is_some() {
 +            kernel_cmdline.insert_kernel_args(smol_nvidia::PIN_PAGE_HINTS)?;
@@ -74,6 +74,12 @@
      } else {
          kernel_cmdline.insert_str(DEFAULT_KERNEL_CMDLINE).unwrap();
      }
++    if vm_resources.nvidia_bridge.is_some() {
++        kernel_cmdline.insert_kernel_arg("smolnv.enabled=1")?;
++    }
+
+     // Apple silicon signs pointers with an implementation-defined algorithm
+     // no other CPU can verify, so a guest that used it could never resume on
 @@ -1011,7 +1016,11 @@
 
      #[cfg(all(not(feature = "tee"), not(target_os = "windows")))]

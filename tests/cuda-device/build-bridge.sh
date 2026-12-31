@@ -15,4 +15,12 @@ printf '\n[dependencies.smol-nvidia]\npath = "%s"\n' "$crate" >>"$BRIDGE_DIR/src
 # Keep the VMM output inside the disposable tree even if the CLI target
 # directory was overridden by the caller.
 unset CARGO_TARGET_DIR
-make -C "$BRIDGE_DIR" BLK=1 NET=1 INPUT=1
+if [[ -n ${LINUX_GLIBC:-} ]]; then
+    cd "$BRIDGE_DIR"
+    PKG_CONFIG_ALLOW_CROSS=1 cargo zigbuild --release \
+        --target "x86_64-unknown-linux-gnu.$LINUX_GLIBC" --features blk,net,input
+    mkdir -p target/release
+    cp target/x86_64-unknown-linux-gnu/release/libkrun.so target/release/
+else
+    make -C "$BRIDGE_DIR" BLK=1 NET=1 INPUT=1
+fi

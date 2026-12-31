@@ -5115,7 +5115,14 @@ impl AgentManager {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let mut search: Vec<std::path::PathBuf> = Vec::new();
-            if let Some(dir) = crate::embedded::bundle::lib_dir() {
+            #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+            if has_broker {
+                let dir = super::find_nvidia_lib_dir()
+                    .ok_or_else(|| Error::config("--cuda", "NVIDIA runtime unavailable"))?;
+                cmd.env(crate::data::consts::ENV_SMOLVM_LIB_DIR, &dir);
+                search.push(dir);
+            }
+            if let Some(dir) = crate::embedded::bundle::lib_dir().filter(|_| search.is_empty()) {
                 // The boot helper resolves libkrun through SMOLVM_LIB_DIR too, and an
                 // embedder's bundle is not in our environment, so pass it to the
                 // child explicitly. Child-only: nothing else inherits it.

@@ -107,6 +107,15 @@ pub use client::{
     InteractiveOutput, PullOptions, RunConfig, WorkloadTarget,
 };
 pub use fsnotify_watch::FsNotifyWatcher;
+/// The GPU VMM shares firmware with the regular CPU and Vulkan VMM.
+/// Source builds may point directly at the GPU VMM directory.
+#[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+pub fn find_nvidia_lib_dir() -> Option<std::path::PathBuf> {
+    let dir = find_lib_dir()?;
+    let bundled = dir.join("nvidia");
+    Some(if bundled.is_dir() { bundled } else { dir })
+}
+
 pub use krun::{host_layers_supported, KrunFunctions};
 #[cfg(target_os = "linux")]
 pub(crate) use launcher::reclaim_shared_pack_pointer;

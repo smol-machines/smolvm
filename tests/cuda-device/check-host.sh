@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native=../../crates/smol-nvidia/native
-flags=(-O2 -Wall -Wextra -Werror -I"$native")
+flags=(-std=gnu11 -O2 -Wall -Wextra -Werror -I"$native")
 cc "${flags[@]}" -DSMOLNV_SUPERVISED "$native/broker.c" -o "$work/broker"
 for probe in check-tags check-binding; do
     cc "${flags[@]}" "$probe.c" -o "$work/$probe"

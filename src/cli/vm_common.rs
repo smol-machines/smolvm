@@ -2019,6 +2019,18 @@ fn start_vm_named_locked(
     }
 
     let mounts = record.host_mounts();
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    let mounts = {
+        let mut mounts = mounts;
+        if let Some((bundle, _)) = &device {
+            for mount in &mut mounts {
+                if mount.target == std::path::Path::new("/opt/smolvm-nvidia") && !mount.staged {
+                    mount.source = bundle.join("guest");
+                }
+            }
+        }
+        mounts
+    };
     let ports = record.port_mappings();
     let mut resources = record.vm_resources();
 
