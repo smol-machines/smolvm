@@ -19,11 +19,13 @@ dir=$(dirname "$driver")
 version=$NVIDIA_DRIVER_VERSION
 if [[ -d native ]]; then
     musl-gcc -O2 -Wall -Wextra -Werror -static native/device-init.c -o "$bundle/guest/init"
+    cc -O2 -Wall -Wextra -Werror native/gpu-state.c -ldl -o "$bundle/guest/gpu-state"
     cc -O2 -Wall -Wextra -Werror -DSMOLNV_SUPERVISED \
         -DSMOLNV_DRIVER_MAJOR="$NVIDIA_DRIVER_MAJOR" native/broker.c -o "$bundle/broker"
 else
     # The release includes both supported broker builds, never NVIDIA libraries.
     install -m 755 device-init "$bundle/guest/init"
+    install -m 755 gpu-state "$bundle/guest/"
     install -m 700 "broker-$NVIDIA_DRIVER_MAJOR" "$bundle/broker"
 fi
 printf '%s\n' "$version" > "$bundle/driver-version"
@@ -46,6 +48,6 @@ ln -s libnvidia-ml.so.1 "$bundle/guest/libnvidia-ml.so"
 cp -L "$(command -v nvidia-smi)" "$bundle/guest/"
 # The outer directory stays private to the host operator. Only this
 # read-only subtree is shared with the guest, including non-root workloads.
-chmod 755 "$bundle/guest" "$bundle/guest/init" "$bundle/guest/nvidia-smi"
+chmod 755 "$bundle/guest" "$bundle/guest/"{init,gpu-state,nvidia-smi}
 chmod 644 "$bundle/guest/"*.so.*
 trap - EXIT

@@ -67,11 +67,13 @@ if [[ $(nvidia-smi --query-gpu=driver_version --format=csv,noheader) == 620.* ]]
         -e LD_LIBRARY_PATH=/lib --mem 2048 --cpus 2 -I "$work/guest.tar" \
         -v "$work/sync:/sync" -- /bin/checkpoint --pause
     wait_for_file live
-    if machine pause --name "$name" >"$work/busy" 2>&1; then exit 1; fi
-    grep -F 'virtual GPU busy' "$work/busy"
+    # The command moves live GPU memory out and back by itself.
+    machine pause --name "$name"
+    machine resume --cuda --name "$name"
     touch "$work/sync/save"
     # Two fresh brokers can allocate identical generation IDs. The guest
-    # must establish its memory channel again after each restore.
+    # must establish its memory channel again after each restore. These
+    # pauses find a process that saved itself, and must leave it saved.
     for round in 1 2; do
         wait_for_file "idle$round"
         machine pause --name "$name"
