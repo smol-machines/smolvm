@@ -23,6 +23,28 @@ if git rev-parse "v$VERSION" >/dev/null 2>&1; then
   echo "error: tag v$VERSION already exists" >&2; exit 1
 fi
 
+# The tag's own run publishes, so a bundle that does not build must be found
+# before it. Accept a run of any commit with main's exact files: a branch that
+# was tested and then squashed onto main is the same tree under another commit.
+REPO="smol-machines/smolvm"
+MAIN="$(git rev-parse origin/main)"
+TREE="$(git rev-parse "$MAIN^{tree}")"
+PROVEN=""
+for sha in $(gh run list --repo "$REPO" --workflow release.yml --status success --limit 30 \
+    --json headSha,event --jq '.[] | select(.event == "workflow_dispatch" or .event == "schedule") | .headSha'); do
+  if [[ "$(gh api "repos/$REPO/git/commits/$sha" --jq .tree.sha)" == "$TREE" ]]; then
+    PROVEN="$sha"
+    break
+  fi
+done
+if [[ -z "$PROVEN" ]]; then
+  echo "error: no Release run has passed for main's files (${MAIN:0:8}), so not tagging." >&2
+  echo "Build and boot the bundles first (this publishes nothing), then cut:" >&2
+  echo "    gh workflow run release.yml --repo $REPO --ref main" >&2
+  exit 1
+fi
+echo ">>> bundles for ${MAIN:0:8} passed (run of ${PROVEN:0:8})"
+
 BRANCH="release-v$VERSION"
 WT="$(mktemp -d)/smolvm-rel-$VERSION"
 git worktree add -b "$BRANCH" "$WT" origin/main
