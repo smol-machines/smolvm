@@ -4185,6 +4185,25 @@ mod tests {
         interface
     }
 
+    /// The [`test_interface`] asking for its own address, which refreshes the
+    /// one entry both ends of a test flow send through.
+    fn gateway_arp_request() -> Vec<u8> {
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        let ip = [100, 96, 0, 1];
+        let ethernet_ipv4_request = [0, 1, 8, 0, 6, 4, 0, 1];
+        [
+            &mac[..],
+            &mac,
+            &[8, 6],
+            &ethernet_ipv4_request,
+            &mac,
+            &ip,
+            &[0; 6],
+            &ip,
+        ]
+        .concat()
+    }
+
     /// The `(source, destination)` of a TCP segment in an Ethernet frame.
     fn tcp_tuple(frame: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
         use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket};
@@ -4764,9 +4783,9 @@ mod tests {
         table: TcpRelayTable,
         relay_wake: Arc<WakePipe>,
         id: u64,
-        opened: Instant,
-        /// How far the poll loop's clock runs ahead of the real one.
-        skipped: Duration,
+        /// The poll loop's clock. Only the test moves it, a millisecond a
+        /// pass or in the steps it takes, so a slow machine shifts no timer.
+        clock: Duration,
     }
 
     impl RelayedFlow {
@@ -4814,13 +4833,12 @@ mod tests {
                 table,
                 relay_wake,
                 id,
-                opened: Instant::now(),
-                skipped: Duration::ZERO,
+                clock: Duration::ZERO,
             }
         }
 
         fn now_ms(&self) -> i64 {
-            (self.opened.elapsed() + self.skipped).as_millis() as i64
+            self.clock.as_millis() as i64
         }
 
         fn client(&mut self) -> &mut tcp::Socket<'static> {
@@ -4839,6 +4857,7 @@ mod tests {
         /// One pass of the poll loop. Returns the flow once the guest has
         /// finished opening it, for the test to start its relay or not.
         fn poll(&mut self) -> Option<NewTcpConnection> {
+            self.clock += Duration::from_millis(1);
             let now_ms = self.now_ms();
             let established = poll_round(
                 &mut self.table,
@@ -4888,12 +4907,20 @@ mod tests {
         }
 
         /// Pass `time` of the poll loop's clock with the guest there but
-        /// reading nothing: it only answers what the flow sends.
+        /// reading nothing: it only answers what the flow sends, and keeps its
+        /// address known. Entries last a minute, as long as the longest wait
+        /// between probes, and one that lapses in between loses the answer.
         fn sit(&mut self, time: Duration) {
-            let until = self.skipped + time;
-            while self.skipped < until {
-                self.skipped += Duration::from_secs(1);
-                self.settle(Duration::from_millis(3));
+            let until = self.clock + time;
+            while self.clock < until {
+                self.clock += Duration::from_secs(1);
+                if self.clock.as_secs().is_multiple_of(20) {
+                    self.link.queue.push_back(gateway_arp_request());
+                }
+                // A probe, its answer, and whatever that lets the flow send.
+                for _ in 0..4 {
+                    assert!(self.poll().is_none());
+                }
             }
         }
 
@@ -4915,9 +4942,9 @@ mod tests {
         /// Pass `time` of the poll loop's clock with the guest gone: nothing
         /// answers what the flow sends. Returns whether the flow is still held.
         fn held_without_guest(&mut self, time: Duration) -> bool {
-            let until = self.skipped + time;
-            while self.skipped < until {
-                self.skipped += Duration::from_secs(1);
+            let until = self.clock + time;
+            while self.clock < until {
+                self.clock += Duration::from_secs(1);
                 self.link.queue.clear();
                 let now = smoltcp::time::Instant::from_millis(self.now_ms());
                 self.table.service(&mut self.interface, &mut self.link, now);
@@ -4927,13 +4954,16 @@ mod tests {
     }
 
     /// A host server that sends `total` bytes on its one connection as fast
-    /// as they are taken, then closes.
+    /// as they are taken, then closes its side and waits for the other: closing
+    /// both at once would answer what the guest still sends with a reset.
     fn sending_server(total: usize) -> SocketAddr {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = stream.write_all(&vec![7u8; total]);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = io::copy(&mut stream, &mut io::sink());
         });
         address
     }
@@ -5142,10 +5172,13 @@ mod tests {
             assert!(flow.held_without_guest(Duration::from_secs(9)));
             assert!(!flow.held_without_guest(Duration::from_secs(4)));
 
-            // It last answered a probe a minute before the next one.
+            // It has just answered a probe, a minute before the next one.
             let mut flow = RelayedFlow::finish_relay_unread(total);
             flow.settle(Duration::from_millis(50));
-            flow.sit(Duration::from_secs(125));
+            while flow.tracked().next_poll.unwrap() < flow.now_ms() + 55_000 {
+                assert!(flow.clock < Duration::from_secs(300));
+                flow.sit(Duration::from_secs(1));
+            }
             assert!(flow.held_without_guest(Duration::from_secs(50)));
             assert!(!flow.held_without_guest(Duration::from_secs(25)));
         }
