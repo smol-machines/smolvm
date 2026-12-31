@@ -124,7 +124,8 @@ manager's CLI, pass `--secret-command GUEST_VAR=COMMAND` to `machine run`,
 Credential bindings are `[[network.credentials]]` tables, described in
 [credential substitution](credential-substitution.md). The other accepted keys
 are `net_backend`, `rosetta`, `cuda`, `auto_graph`, `docker_socket`,
-`auto_ports`, `auto_ports_exclude`, `block_io` and `disk_durability`;
+`waypipe`, `x11`, `auto_ports`, `auto_ports_exclude`, `block_io` and
+`disk_durability`;
 `machine create --help` describes the flag each one mirrors. The `[branch]` (or
 `[fork]`) table takes `enabled`, `pool_size` and `cuda_vram_limit_mib`, the
 Smolfile form of `machine start`'s `--branchable`, `--branch-pool-size` and
