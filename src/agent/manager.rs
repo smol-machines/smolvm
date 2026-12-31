@@ -4789,6 +4789,7 @@ impl AgentManager {
         #[cfg(target_os = "linux")]
         let mut launch_uid: Option<u32> = None;
         if let Some(d) = data_dir.as_deref() {
+            crate::portable_checkpoint::remove_resumed_base(d);
             if let Some(result) = crate::process::vm_drop_ids(
                 &registry,
                 d,

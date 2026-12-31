@@ -239,7 +239,11 @@ fn shares_blocks(base: &std::fs::File, dir: &Path) -> bool {
     unsafe { libc::ioctl(probe.as_raw_fd(), FICLONERANGE as _, &range) == 0 }
 }
 
-fn remove_resumed_base(vm_dir: &Path) {
+/// Forget the image `vm_dir`'s machine was resumed from. A machine about to
+/// launch must: the RAM laid over that image is gone, and the launch hands the
+/// machine's directory to the machine's uid, which would take the image (a
+/// checkpoint's, that every restore of it shares) away from the next restore.
+pub(crate) fn remove_resumed_base(vm_dir: &Path) {
     // By name: a link left at it is unlinked, never followed.
     let _ = std::fs::remove_dir_all(vm_dir.join(RESUMED_BASE_DIR));
 }
@@ -363,7 +367,11 @@ fn link_readonly_memory(
     }
     // Checked through the opened file, never a link at the name, and the link
     // made below must turn out to be this very file.
-    let checked = crate::nofollow::open_shared_read_file(source)?;
+    // An image a machine's uid owns (an earlier engine's launch handed it over)
+    // is one that machine may write: the caller installs a private copy.
+    let Some(checked) = crate::nofollow::open_shared_read_file(source)? else {
+        return Ok(false);
+    };
     let metadata = checked.metadata()?;
     if !metadata.is_file() || metadata.len() != asset.size {
         return Err(Error::agent(
@@ -10021,6 +10029,16 @@ mod readonly_input_owner_tests {
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
+        // Another machine's uid owns it: copied by the caller, never shared,
+        // and never a reason to refuse the restore.
+        if euid == 0 {
+            let taken = kept_image(&root.path().join("taken"), 8192, 0o600);
+            std::os::unix::fs::chown(&taken, Some(2_000_000), Some(2_000_000)).unwrap();
+            let (vm_dir, staged) = stage("taken-vm", &taken, 8192, false);
+            assert!(!staged.unwrap());
+            assert!(staged_input(&vm_dir).is_none());
+        }
+
         // Not the size the checkpoint says: refused outright.
         let image = kept_image(&root.path().join("kept-size"), 8192, 0o400);
         let (vm_dir, staged) = stage("size", &image, 4096, true);
@@ -10033,6 +10051,36 @@ mod readonly_input_owner_tests {
         let (vm_dir, staged) = stage("link", &link, 8192, true);
         assert!(!matches!(staged, Ok(true)));
         assert!(staged_input(&vm_dir).is_none());
+    }
+
+    /// The image a machine was resumed from is a checkpoint's own, under a
+    /// second name. A launch drops that name before the machine's directory
+    /// changes hands, so the image stays this service's for the next restore.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launch_leaves_the_shared_image_with_its_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let shared = kept_image(&root.path().join("shared"), 8192, 0o600);
+        let owner = std::fs::metadata(&shared).unwrap().uid();
+        let vm_dir = root.path().join("vm");
+        std::fs::create_dir_all(vm_dir.join(super::READONLY_INPUT_DIR)).unwrap();
+        std::fs::hard_link(
+            &shared,
+            vm_dir.join(super::READONLY_INPUT_DIR).join("memory.bin"),
+        )
+        .unwrap();
+        super::keep_resumed_base(&vm_dir);
+        super::remove_readonly_input(&vm_dir).unwrap();
+        assert_eq!(std::fs::metadata(&shared).unwrap().nlink(), 2);
+
+        super::remove_resumed_base(&vm_dir);
+        assert_eq!(std::fs::metadata(&shared).unwrap().nlink(), 1);
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            crate::process::chown_tree(&vm_dir, 2_000_000, 2_000_000).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&shared).unwrap().uid(), owner);
     }
 
     #[cfg(target_os = "linux")]
