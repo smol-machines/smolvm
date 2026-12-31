@@ -19,6 +19,21 @@ static void prepend_driver(const char *name, const char *fallback) {
   free(path);
 }
 
+// A directory mounted at ~/.nv is where the user keeps compiled kernels between
+// machines. CUDA uses it by default, so leave the default alone.
+static int keeps_own_cache(void) {
+  const char *home = getenv("HOME");
+  char *path;
+  struct stat parent, dir;
+  if (!home || !*home || asprintf(&path, "%s/.nv", home) < 0)
+    return 0;
+  int mounted = !stat(home, &parent) && !stat(path, &dir) &&
+                S_ISDIR(dir.st_mode) && dir.st_dev != parent.st_dev &&
+                !access(path, W_OK | X_OK);
+  free(path);
+  return mounted;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2 || prepare_devices() || prepare_layout()) {
     fputs("virtual NVIDIA device unavailable; check test kernel and VMM\n", stderr);
@@ -31,7 +46,8 @@ int main(int argc, char **argv) {
   if (!lstat(cache, &st) &&
       S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
       (st.st_mode & 07777) == 0700 && !access(cache, W_OK | X_OK)) {
-    setenv("CUDA_CACHE_PATH", cache, 0);
+    if (!keeps_own_cache())
+      setenv("CUDA_CACHE_PATH", cache, 0);
     // TorchInductor otherwise writes to /tmp, which resets on restart.
     // Keep Triton device-specific subdirectories and explicit overrides.
     setenv("TORCHINDUCTOR_CACHE_DIR", "/run/smolvm-cuda-cache/inductor", 0);

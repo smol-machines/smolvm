@@ -663,7 +663,9 @@ storage at `/run/smolvm-cuda-cache` for the workload UID. The launcher
 sets `CUDA_CACHE_PATH` when that directory is writable and private.
 It also sets `TORCHINDUCTOR_CACHE_DIR` to the `inductor` subdirectory.
 Explicit paths take precedence. The driver controls its own eviction, and
-the cache consumes guest disk space. A new machine starts empty.
+the cache consumes guest disk space. A new machine starts empty. To keep
+compiled kernels between machines, mount a directory at `~/.nv`, the driver's
+own location, and the launcher leaves `CUDA_CACHE_PATH` unset.
 
 For direct Triton kernels, a missing or read-only home directory can
 prevent the launcher from compiling. In that case the device sets

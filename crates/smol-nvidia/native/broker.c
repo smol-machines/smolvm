@@ -167,14 +167,22 @@ static int publish_buffer(int fd, void *ptr, unsigned index,
           lease, reply.gpa, device_window_size(index, r570));
   return lease;
 }
+// The VMM holds its end of the bridge until it exits, and its mappings go with
+// it. A VMM that is alive and does not answer times out instead.
+static bool vmm_exited(ssize_t n) {
+  return !n || (n < 0 && (errno == EPIPE || errno == ECONNRESET));
+}
 static void revoke_buffer(unsigned index) {
   if (index >= PIN_BRIDGE + BRIDGE_PINS || !installed[index])
     abort();
   uint8_t cmd[3] = {BRIDGE_DROP, index, index >> 8};
-  uint16_t reply;
-  if (send(bridge_fd, cmd, sizeof cmd, MSG_NOSIGNAL) != sizeof cmd ||
-      recv(bridge_fd, &reply, sizeof reply, MSG_WAITALL) != sizeof reply ||
-      reply != index)
+  uint16_t reply = ~index;
+  ssize_t n = send(bridge_fd, cmd, sizeof cmd, MSG_NOSIGNAL);
+  if (n == sizeof cmd)
+    n = recv(bridge_fd, &reply, sizeof reply, MSG_WAITALL);
+  // A CUDA process can outlive the workload, so its session can still hold
+  // windows here once the VM has gone.
+  if (!vmm_exited(n) && (n != sizeof reply || reply != index))
     abort();
   installed[index] = false;
   fprintf(stderr, "shared allocation window %u removed\n", index);
@@ -3457,11 +3465,14 @@ static bool drain_fast(struct submission *batch) {
 static void stop_fast(void) {
   if (fastfd < 0)
     return;
-  uint8_t cmd = NOTIFY_DISARM, reply;
-  if (send(bridge_fd, &cmd, 1, MSG_NOSIGNAL) != 1 ||
-      recv(bridge_fd, &reply, 1, 0) != 1 || reply != cmd)
+  uint8_t cmd = NOTIFY_DISARM, reply = 0;
+  ssize_t n = send(bridge_fd, &cmd, 1, MSG_NOSIGNAL);
+  if (n == 1)
+    n = recv(bridge_fd, &reply, 1, 0);
+  if (!vmm_exited(n) && (n != 1 || reply != cmd))
     abort();
-  // The VMM acknowledges only after KVM has stopped signaling this fd.
+  // The VMM acknowledges only after KVM has stopped signaling this fd. An
+  // exited VMM signals nothing.
   struct submission batch = {0};
   drain_fast(&batch);
   close(fastfd);
