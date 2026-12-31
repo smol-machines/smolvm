@@ -572,6 +572,19 @@ pub fn grow_memory(_db: &SmolvmDb, _name: &str, _target_mib: u32) -> Result<VmRe
     Err(unsupported_live_memory())
 }
 
+/// Refuse growing machine `name`'s storage disk past the largest disk file,
+/// as a start would refuse it after: disks cannot shrink, so a machine grown
+/// past it could never start again. A disk that is a volume answers for itself.
+fn check_storage_file_size(name: &str, gib: u64) -> Result<()> {
+    #[cfg(unix)]
+    if crate::mighty_volume::storage_disk_on_volume(&crate::agent::vm_data_dir(name)) {
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    let _ = name;
+    crate::storage::check_disk_file_size(gib)
+}
+
 fn validate_growth(current: u64, requested: u64) -> Result<u64> {
     if requested == 0 || requested < current {
         return Err(Error::config(
@@ -796,6 +809,7 @@ pub fn check_targets(
                 record.storage_gb.unwrap_or(DEFAULT_STORAGE_SIZE_GIB),
                 target,
             )?;
+            check_storage_file_size(name, target)?;
         }
         if let Some(target) = overlay_gb {
             validate_growth(
@@ -866,6 +880,9 @@ fn grow_disks_locked(
             "live resize",
             "cannot modify a disk with dependent branches",
         ));
+    }
+    if let Some(target) = storage_gb {
+        check_storage_file_size(name, target)?;
     }
     let mut requested = Vec::new();
     for (disk, id, current, target) in [
@@ -1219,6 +1236,18 @@ mod tests {
         ] {
             assert!(cpu_status(reply).is_err(), "{reply}");
         }
+    }
+
+    /// A disk file grown past the largest one could never start again, so a
+    /// live resize refuses it before changing anything.
+    #[test]
+    fn a_storage_file_is_not_grown_past_the_largest_disk_file() {
+        let max = crate::storage::MAX_DISK_FILE_GIB;
+        assert!(check_storage_file_size("no-such-machine", max).is_ok());
+        let refused = check_storage_file_size("no-such-machine", max + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("has to be a volume"), "{refused}");
     }
 
     #[test]
