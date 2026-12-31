@@ -21,8 +21,6 @@ use std::path::Path;
 pub struct VsockServiceInputs<'a> {
     /// Host SSH agent socket to forward into the guest.
     pub ssh_agent_socket: Option<&'a Path>,
-    /// Host CUDA-over-vsock server socket (experimental).
-    pub cuda_socket: Option<&'a Path>,
     /// Host-side Docker socket to expose. libkrun *listens* on this path and
     /// forwards each host connection to the guest, which proxies it to the
     /// in-guest dockerd socket. When set, the Docker bridge is enabled.
@@ -48,13 +46,13 @@ pub struct ActiveVsockService<'a> {
     /// collide with [`ports::AGENT_CONTROL`].
     pub port: u32,
     /// `false` → guest connects *out* to the host endpoint at `socket`
-    /// (SSH/DNS/CUDA); `true` → guest serves and the host connects in.
+    /// (SSH/DNS); `true` → guest serves and the host connects in.
     pub listen: bool,
     /// Host `AF_UNIX` socket the port bridges to.
     pub socket: &'a Path,
     /// Env vars injected into the guest agent to activate the guest side of the
     /// service (e.g. the SSH agent bridge). Empty when the guest side needs no
-    /// signal (it connects out on its own, like the DNS and CUDA clients).
+    /// signal (it connects out on its own, like the DNS client).
     pub guest_env: &'static [(&'static str, &'static str)],
 }
 
@@ -76,26 +74,6 @@ impl VsockService for SshAgentService {
             listen: false,
             socket,
             guest_env: &[("SMOLVM_SSH_AGENT", "1")],
-        })
-    }
-}
-
-/// CUDA-over-vsock (experimental): the guest CUDA client connects out to a host
-/// server that loads `nvcuda.dll` / `libcuda.so.1` and runs the calls on the
-/// host NVIDIA GPU.
-struct CudaService;
-impl VsockService for CudaService {
-    fn resolve<'a>(&self, inputs: &VsockServiceInputs<'a>) -> Option<ActiveVsockService<'a>> {
-        inputs.cuda_socket.map(|socket| ActiveVsockService {
-            name: "CUDA-over-vsock",
-            port: ports::CUDA,
-            listen: false,
-            socket,
-            // Arm guest-RAM zero-copy for `cudaMallocHost` buffers. The shim
-            // only uses it when it can read `/proc/self/pagemap` (guest is root)
-            // and the host published the mapping; otherwise it falls back to the
-            // byte-shipping path transparently.
-            guest_env: &[(guest_env::CUDA_ZEROCOPY, guest_env::VALUE_ON)],
         })
     }
 }
@@ -172,7 +150,6 @@ impl VsockService for WorkloadLogService {
 pub fn registry() -> &'static [&'static dyn VsockService] {
     &[
         &SshAgentService,
-        &CudaService,
         &DockerSocketService,
         &PortForwardService,
         &AutoPortsService,
@@ -189,7 +166,6 @@ mod tests {
         let socket = Path::new("/tmp/ssh-agent.sock");
         let inputs = VsockServiceInputs {
             ssh_agent_socket: Some(socket),
-            cuda_socket: None,
             docker_socket: None,
             port_forward_socket: None,
             auto_ports_socket: None,
@@ -213,7 +189,6 @@ mod tests {
         let socket = Path::new("/tmp/auto-ports.sock");
         let inputs = VsockServiceInputs {
             ssh_agent_socket: None,
-            cuda_socket: None,
             docker_socket: None,
             port_forward_socket: None,
             auto_ports_socket: Some(socket),

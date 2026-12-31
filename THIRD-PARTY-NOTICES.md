@@ -47,8 +47,8 @@ the same licenses.
 ## Machine image (`agent-rootfs/`)
 
 Release bundles also ship `agent-rootfs/`, the Alpine Linux image every machine
-boots. Besides the binaries built from sources in this repository (the agent,
-the CUDA guest runner and shims, the Rosetta wrapper), it carries the following.
+boots. Besides the binaries built from sources in this repository (the agent and
+the Rosetta wrapper), it carries the following.
 
 ### crun
 

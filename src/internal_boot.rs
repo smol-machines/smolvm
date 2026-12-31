@@ -299,6 +299,48 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     // which now point to /dev/null.
     crate::process::close_inherited_fds_from(3);
 
+    // Only a detached local device has a VMM-owned broker. Spawn after
+    // descriptor cleanup and before sandbox setup. Linux ties the broker
+    // to this thread even if the VMM is killed without running destructors.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    let _vm_gpu = if let Some(bundle) = std::env::var_os("SMOLNV_VM_BUNDLE").map(PathBuf::from) {
+        let gib = std::env::var("SMOLNV_VM_GIB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| crate::Error::config("--cuda", "missing device memory budget"))?;
+        std::env::remove_var("SMOLNV_VM_BUNDLE");
+        std::env::remove_var("SMOLNV_VM_GIB");
+        if unsafe { libc::geteuid() } == 0
+            || std::env::var_os("SMOLVM_VM_UID").is_some()
+            || config.cuda
+            || !bundle.is_absolute()
+            || !config.mounts.iter().any(|mount| {
+                mount.target == std::path::Path::new("/opt/smolvm-nvidia")
+                    && mount.source == bundle.join("guest")
+                    && mount.read_only
+                    && !mount.staged
+            })
+        {
+            return Err(crate::Error::config(
+                "--cuda",
+                "expected a local unprivileged VMM with a read-only device bundle",
+            ));
+        }
+        let runtime = config
+            .vsock_socket
+            .parent()
+            .ok_or_else(|| crate::Error::config("--cuda", "missing VM runtime directory"))?;
+        crate::agent::nvidia::wait(runtime)?;
+        let device = smol_nvidia::Broker::start_in(&bundle, gib, runtime)
+            .map_err(|e| crate::Error::agent("start virtual GPU", e.to_string()))?;
+        crate::agent::nvidia::record(runtime, device.pid())?;
+        std::env::set_var("SMOLNV_TEST_BRIDGE", device.bridge());
+        std::env::set_var("SMOLNV_TEST_DISCOVERY", device.discovery());
+        Some(device)
+    } else {
+        None
+    };
+
     // Never accept an inherited descriptor number from the launching environment.
     std::env::remove_var("SMOLVM_READONLY_RESTORE_FD");
     #[cfg(target_os = "linux")]
@@ -601,14 +643,12 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     let is_fork_clone = std::env::var_os("SMOLVM_SNAPSHOT_DIR")
         .is_some_and(|snapshot| !is_own_restore(std::path::Path::new(&snapshot), &config));
 
-    // Made before Landlock, which would refuse it, and after the uid drop, so
-    // that its files are this VMM's own.
-    let cuda_ring = config
-        .cuda
-        .then(|| config.vsock_socket.parent())
-        .flatten()
-        .and_then(|dir| crate::agent::CudaRing::prepare(dir, config.mounts.len()));
-
+    if config.cuda || std::env::var_os("SMOLVM_CUDA_SOCK").is_some() {
+        return Err(crate::Error::config(
+            "--cuda",
+            "legacy CUDA socket boots are unsupported",
+        ));
+    }
     // Confine the VMM's filesystem view via Landlock — BEFORE seccomp (whose
     // allowlist omits the landlock_* syscalls) and before libkrun loads. Granted:
     // read+exec on rootfs/libs/system dirs, read-write on this VM's own data dir
@@ -737,8 +777,6 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             }
         }
 
-        read_write.extend(cuda_ring.as_ref().map(|ring| ring.share().to_path_buf()));
-
         // No per-machine file is made in the shared rootfs: every guest mounts
         // it as its root, so a file named after a machine would tell any guest
         // which machines run. Readiness comes through the doorbell socket and
@@ -749,58 +787,6 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             eprintln!("[landlock] restriction failed, refusing to boot unconfined: {e}");
             crate::process::exit_child(1);
         }
-    }
-
-    // Prepare services that need to exec before the VMM is confined.  The
-    // seccomp filter itself is installed by the launcher after libkrun has
-    // configured all devices but immediately before krun_start_enter.  That
-    // ordering lets an explicitly asynchronous block device create and
-    // permanently restrict its io_uring first; TSYNC then confines every
-    // launcher thread while still denying creation of any new ring.
-    //
-    // The call site is gated for BOTH x86_64 and aarch64 (AWS Graviton / GCP
-    // Axion). The allowlist is arch-neutral (`libc::SYS_*` names resolve per
-    // arch) with the x86_64-only legacy syscalls cfg-gated in build_seccomp_program;
-    // `enforce` is validated to boot cleanly on aarch64 — bare VM, image-based
-    // container (crun), and networked image pull all run under enforce with zero
-    // SIGSYS on a Graviton-class host.
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    match std::env::var("SMOLVM_SECCOMP").as_deref() {
-        Ok("enforce") => {
-            // CUDA + enforce: the shared CUDA daemon is spawned (fork+exec) on
-            // first use, but exec is — rightly — not in the sandbox allowlist,
-            // so a CUDA boot was SIGSYS-killed the moment cuda_host started.
-            // Ensure the daemon BEFORE the filter goes on; the confined VMM
-            // then only ever connect()s to its socket. Fail loud if it can't
-            // start: an enforced CUDA boot without it would die anyway, later
-            // and less legibly.
-            #[cfg(unix)]
-            if config.cuda
-                && std::env::var_os("SMOLVM_CUDA_DAEMON").is_none()
-                && std::env::var_os("SMOLVM_CUDA_SOCK").is_none()
-            {
-                match crate::cuda_daemon::ensure_running() {
-                    Ok(sock) => {
-                        // Still single-threaded here, so set_var is race-free.
-                        std::env::set_var("SMOLVM_CUDA_DAEMON", &sock);
-                        tracing::info!(socket = %sock.display(),
-                            "CUDA daemon pre-started for the sandboxed boot");
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[seccomp] CUDA daemon pre-start failed ({e}); refusing to boot a \
-                             CUDA machine that would be SIGSYS-killed under enforce"
-                        );
-                        crate::process::exit_child(1);
-                    }
-                }
-            }
-        }
-        Ok("audit") => {}
-        _ => {}
     }
 
     // The boot subprocess owns the VM for its full lifetime, including
@@ -870,69 +856,6 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         overlay: Some(&overlay_disk),
     };
 
-    // CUDA-over-vsock opt-in, resolved once here at the boot-config boundary so
-    // the launcher receives a typed socket path (it never reads the environment).
-    // Two ways in, both inherited by this boot subprocess from the manager:
-    //   * SMOLVM_CUDA_SOCK=<path> — attach to an externally-managed host server
-    //     at that AF_UNIX path (smolvm does not spawn one).
-    //   * the machine's `cuda` flag (--cuda at create) — smolvm owns the
-    //     lifecycle: derive a per-VM socket in this machine's dir and start the
-    //     in-tree host server on it.
-    let cuda_socket: Option<std::path::PathBuf> = if let Some(p) = std::env::var("SMOLVM_CUDA_SOCK")
-        .ok()
-        .filter(|s| !s.is_empty())
-    {
-        Some(std::path::PathBuf::from(p))
-    } else if config.cuda {
-        // Before booting: if the CUDA guest shims baked into this rootfs were
-        // built from different wire source than this host binary, say so now with
-        // the exact fix — otherwise the skew only surfaces as an opaque cuInit
-        // failure deep inside the guest's first real CUDA call. The connect
-        // handshake still hard-rejects a mismatch; this is the early, legible heads-up.
-        fn warn_if_stale_cuda_shim(rootfs: &std::path::Path) {
-            let stamp = rootfs.join("usr/local/lib/smolvm-cuda/proto-hash");
-            let Ok(text) = std::fs::read_to_string(&stamp) else {
-                return; // pre-stamp rootfs (no marker) — handshake still guards it
-            };
-            let Ok(shim) = u64::from_str_radix(text.trim(), 16) else {
-                return; // unrecognized marker — don't second-guess it
-            };
-            if shim != crate::cuda_host::PROTO_HASH {
-                let msg = format!(
-                    "CUDA guest shim in the agent rootfs is STALE: rootfs wire hash {:016x} != \
-                     this host {:016x}. The guest's CUDA calls will fail at cuInit. Rebuild the \
-                     rootfs from the same source: scripts/build-agent-rootfs.sh --install",
-                    shim,
-                    crate::cuda_host::PROTO_HASH
-                );
-                tracing::warn!("{msg}");
-                eprintln!("[smolvm] WARNING: {msg}");
-            }
-        }
-        warn_if_stale_cuda_shim(&config.rootfs_path);
-
-        let path = config
-            .vsock_socket
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("/tmp"))
-            .join("cuda.sock");
-        match crate::cuda_host::start_with_clone_mode(
-            &path,
-            std::env::var_os("SMOLVM_SNAPSHOT_DIR").is_some(),
-        ) {
-            Ok(()) => {
-                tracing::info!(path = %path.display(), "CUDA host server started");
-                Some(path)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to start CUDA host server — CUDA disabled");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     // Docker socket bridge: expose the guest's dockerd socket to the host as a
     // Unix socket in the per-VM dir. libkrun listens on this path (listen=true),
     // so we only need to hand it the path and clear any stale socket first.
@@ -994,8 +917,6 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         resources: config.resources,
         ssh_agent_socket: config.ssh_agent_socket.as_deref(),
         dns_filter_socket: None,
-        cuda_socket: cuda_socket.as_deref(),
-        cuda_ring: cuda_ring.as_ref(),
         docker_socket: docker_socket.as_deref(),
         workload_log_socket: workload_log_socket.as_deref(),
         auto_ports: config.auto_ports.as_ref(),

@@ -897,6 +897,71 @@ impl OciSpec {
             .unwrap_or((self.process.user.uid, self.process.user.gid))
     }
 
+    // crun creates these in the container's private /dev before dropping to
+    // the workload UID. Never grant mknod or switch the application to root.
+    fn add_nvidia_nodes(&mut self, devices: &str) {
+        let mut chars = devices
+            .lines()
+            .skip_while(|s| *s != "Character devices:")
+            .skip(1)
+            .take_while(|s| *s != "Block devices:")
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                let major = words.next()?.parse::<u32>().ok()?;
+                Some((major, words.next()?))
+            });
+        if !chars.clone().any(|dev| dev == (195, "smol-nv-test")) {
+            return;
+        }
+        let Some((uvm, _)) = chars.find(|&(major, name)| major != 0 && name == "smol-uvm-test")
+        else {
+            return;
+        };
+        let (uid, gid) = self.workload_user();
+        for (path, major, minor) in [
+            ("/dev/nvidiactl", 195, 255),
+            ("/dev/nvidia0", 195, 0),
+            ("/dev/nvidia-uvm", uvm, 0),
+        ] {
+            self.linux.devices.push(OciDevice {
+                device_type: "c".into(),
+                path: path.into(),
+                major,
+                minor,
+                file_mode: Some(0o600),
+                uid: Some(uid),
+                gid: Some(gid),
+            });
+        }
+    }
+
+    // The agent resets /tmp at boot. Keep the driver's JIT cache beside the
+    // persistent upper layer, private to this machine and workload UID.
+    fn mount_nvidia_cache(&mut self, overlay: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt};
+        const TARGET: &str = "/run/smolvm-cuda-cache";
+        if self.mounts.iter().any(|m| {
+            let path = Path::new(&m.destination);
+            path.starts_with(TARGET)
+                || (path == Path::new("/run") && m.mount_type.as_deref() != Some("tmpfs"))
+        }) {
+            return Ok(());
+        }
+        let (uid, gid) = self.workload_user();
+        let cache = overlay.join(format!("cuda-cache-{uid}"));
+        match fs::DirBuilder::new().mode(0o700).create(&cache) {
+            Ok(()) => chown(&cache, Some(uid), Some(gid))?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = fs::symlink_metadata(&cache)?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
+            return Err(std::io::Error::other("invalid private CUDA cache"));
+        }
+        self.add_bind_mount(&cache.to_string_lossy(), TARGET, false);
+        Ok(())
+    }
+
     /// Write the OCI spec to a config.json file in the bundle directory.
     ///
     /// When the bundle sits in an overlay (an [`OVERLAY_UPPER_DIR`] beside it)
@@ -910,6 +975,23 @@ impl OciSpec {
                 && !overlay.join(TMP_KEEP_TMPFS_MARKER).exists()
         });
         let mut spec = std::borrow::Cow::Borrowed(self);
+        if self.mounts.iter().any(|m| {
+            m.destination == "/opt/smolvm-nvidia" && m.options.iter().any(|opt| opt == "ro")
+        }) {
+            let spec = spec.to_mut();
+            let before = spec.linux.devices.len();
+            spec.add_nvidia_nodes(&std::fs::read_to_string("/proc/devices")?);
+            if spec.linux.devices.len() > before {
+                if let Some(overlay) = bundle_dir
+                    .parent()
+                    .filter(|p| p.join(OVERLAY_UPPER_DIR).is_dir())
+                {
+                    if let Err(error) = spec.mount_nvidia_cache(overlay) {
+                        tracing::warn!(%error, "CUDA cache unavailable, using driver defaults");
+                    }
+                }
+            }
+        }
         if tmp_on_root
             && self
                 .annotations
@@ -1941,6 +2023,79 @@ mod tests {
         assert!(runner.user.has_supplementary_groups());
         let loner = resolve_process_identity(rootfs.path(), Some("loner")).unwrap();
         assert!(!loner.user.has_supplementary_groups());
+    }
+
+    #[test]
+    fn nvidia_cache_is_private_to_the_overlay_and_preserves_mounts() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mut identity = ProcessIdentity::root();
+        identity.user.uid = unsafe { libc::geteuid() };
+        identity.user.gid = unsafe { libc::getegid() };
+        let new_spec = || OciSpec::new(&["true".into()], &[], "/", false, &identity, false);
+        let machine = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let mut spec = new_spec();
+        spec.mount_nvidia_cache(machine.path()).unwrap();
+        let bind = spec.mounts.last().unwrap();
+        let cache = Path::new(&bind.source);
+        assert!(cache.starts_with(machine.path()));
+        assert_eq!(
+            fs::metadata(cache).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::write(cache.join("compiled"), b"first").unwrap();
+        let mut restarted = new_spec();
+        restarted.mount_nvidia_cache(machine.path()).unwrap();
+        assert_eq!(restarted.mounts.last().unwrap().source, bind.source);
+        let mut second = new_spec();
+        second.mount_nvidia_cache(other.path()).unwrap();
+        let independent = Path::new(&second.mounts.last().unwrap().source);
+        assert!(!independent.join("compiled").exists());
+        fs::remove_dir(independent).unwrap();
+        symlink(cache, independent).unwrap();
+        assert!(new_spec().mount_nvidia_cache(other.path()).is_err());
+        assert_eq!(fs::read(cache.join("compiled")).unwrap(), b"first");
+        for path in [
+            "/run",
+            "/run/smolvm-cuda-cache",
+            "/run/smolvm-cuda-cache/sub",
+        ] {
+            let mut custom = new_spec();
+            custom.add_bind_mount("/custom", path, true);
+            custom.mount_nvidia_cache(other.path()).unwrap();
+            assert_eq!(custom.mounts.last().unwrap().source, "/custom");
+        }
+    }
+
+    #[test]
+    fn nvidia_nodes_use_the_workload_uid_and_guest_driver_numbers() {
+        let mut spec = OciSpec::new(
+            &["true".into()],
+            &[],
+            "/",
+            false,
+            &ProcessIdentity::root(),
+            false,
+        );
+        let root = tempdir().unwrap();
+        spec.set_workload_user(&resolve_process_identity(root.path(), Some("405:100")).unwrap());
+        let count = spec.linux.devices.len();
+        for wrong in [
+            "195 nvidia",
+            "194 smol-nv-test",
+            "195 smol-nv-test-extra",
+            "195 smol-nv-test\nBlock devices:",
+        ] {
+            spec.add_nvidia_nodes(&format!("Character devices:\n{wrong}\n240 smol-uvm-test\n"));
+            assert_eq!(spec.linux.devices.len(), count);
+        }
+        spec.add_nvidia_nodes("Character devices:\n195 smol-nv-test\n241 smol-uvm-test\n");
+        let nodes = &spec.linux.devices[count..];
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes.iter().all(|node| node.uid == Some(405)
+            && node.gid == Some(100)
+            && node.file_mode == Some(0o600)));
+        assert_eq!((nodes[2].major, nodes[2].minor), (241, 0));
     }
 
     #[test]

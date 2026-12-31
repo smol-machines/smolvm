@@ -10,7 +10,7 @@ A tool to build and run portable, self-contained virtual machines locally. <200m
 | Linux x86_64 / aarch64 | matching Linux | KVM | `/dev/kvm` |
 | Windows x86_64 | x86_64 Linux | Windows Hypervisor Platform (WHP) | WHP feature enabled |
 
-Windows caveats (branches need `--freeze-source`, checkpoint capture rejects active virtiofs DAX mappings, no Vulkan `--gpu` though `--cuda` works, the pack templates): `docs/limitations.md`. Set `SMOLVM_LIB_DIR` (folder holding `krun.dll` + `libkrunfw.dll`) and `SMOLVM_AGENT_ROOTFS` when running from a non-standard layout.
+Windows caveats (branches need `--freeze-source`, checkpoint capture rejects active virtiofs DAX mappings, no Vulkan `--gpu` or NVIDIA `--cuda`, the pack templates): `docs/limitations.md`. Set `SMOLVM_LIB_DIR` (folder holding `krun.dll` + `libkrunfw.dll`) and `SMOLVM_AGENT_ROOTFS` when running from a non-standard layout.
 
 ## Documentation
 
@@ -390,12 +390,9 @@ headless Chromium example and when to set `VK_ICD_FILENAMES`: `docs/gpu.md`.
 
 ## CUDA (experimental)
 
-`--cuda` (or `cuda = true`) remotes guest CUDA calls to the host NVIDIA GPU over
-vsock, separate from `--gpu`. The host needs a working NVIDIA driver and no CUDA
-toolkit; the guest gets no `/dev/nvidia*`, only Driver and Runtime API shims at
-`/opt/smolvm-cuda` that need a glibc image. Without an NVIDIA driver the host
-answers with a CPU-emulation device, so check the device name, not the exit code.
-Coverage: `docs/gpu.md`; the tested procedure: `docs/gpu-cuda/`.
+The virtual NVIDIA device is Linux x86-64 only and requires a matching guest kernel,
+VMM and driver bundle. Use trusted workloads on a dedicated GPU. See `docs/gpu.md`
+and `tests/cuda-device/README.md`.
 
 ## Secrets
 

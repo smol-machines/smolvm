@@ -1059,6 +1059,30 @@ fn default_mem() -> u32 {
 }
 
 impl VmRecord {
+    /// CUDA configuration for status output only. The persisted `cuda` bit
+    /// selects the retired launcher and stays clear for the virtual device.
+    pub fn cuda_configured(&self) -> bool {
+        self.cuda || self.has_virtual_nvidia_device()
+    }
+
+    /// The private driver mount survives workload command updates. Never
+    /// use its host path as authority to start a host broker.
+    pub fn has_virtual_nvidia_device(&self) -> bool {
+        self.mounts
+            .iter()
+            .any(|(_, target, ro)| *ro && target == "/opt/smolvm-nvidia")
+    }
+
+    pub(crate) fn require_snapshot_capable_device(&self) -> Result<()> {
+        if self.has_virtual_nvidia_device() {
+            return Err(crate::Error::config(
+                "--cuda",
+                "a virtual NVIDIA device cannot be branched, paused or checkpointed",
+            ));
+        }
+        Ok(())
+    }
+
     /// The host directory holding this machine's `local:` image, mounted so the
     /// guest boots that image offline, or `None` when it has no local image or
     /// its packed image was prepared on its own storage disk. Such a disk holds
@@ -3208,6 +3232,25 @@ mod tests {
         let default_record = VmRecord::new("default".to_string(), 1, 512, vec![], vec![], false);
         assert_eq!(default_record.gpu, None);
         assert!(!default_record.vm_resources().gpu);
+    }
+
+    #[test]
+    fn cuda_snapshot_guard_survives_reopening_with_a_standard_build() {
+        let mut record = VmRecord::new("device".into(), 2, 1024, vec![], vec![], false);
+        record
+            .mounts
+            .push(("/driver".into(), "/opt/other".into(), true));
+        record.require_snapshot_capable_device().unwrap();
+        assert!(!record.cuda_configured());
+        record
+            .mounts
+            .push(("/driver".into(), "/opt/smolvm-nvidia".into(), true));
+        let saved = serde_json::to_vec(&record).unwrap();
+        let reopened: VmRecord = serde_json::from_slice(&saved).unwrap();
+        assert!(!reopened.cuda);
+        assert!(reopened.cuda_configured());
+        assert!(reopened.has_virtual_nvidia_device());
+        assert!(reopened.require_snapshot_capable_device().is_err());
     }
 
     #[test]

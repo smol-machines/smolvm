@@ -123,7 +123,7 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
         ports: record.port_mappings().iter().map(PortSpec::from).collect(),
         network: record.network,
         gpu: record.gpu.unwrap_or(false),
-        cuda: record.cuda,
+        cuda: record.cuda_configured(),
         network_backend: record.network_backend,
         allowed_cidrs: record.allowed_cidrs.clone(),
         egress_rules: record.egress_rules.clone(),
@@ -5836,7 +5836,6 @@ async fn prepare_and_boot_branches(
                         fork_env,
                         wait_ready,
                         hold: false,
-                        cuda_worker_ready_timeout: None,
                         boot_permit: None,
                     },
                 )
@@ -6124,7 +6123,6 @@ async fn fork_machine_transaction(
             fork_env,
             wait_ready,
             hold: req_hold,
-            cuda_worker_ready_timeout: None,
             boot_permit: None,
         },
     )
@@ -6253,7 +6251,6 @@ pub(crate) async fn fork_held_machines_inner(
                             fork_env: Vec::new(),
                             wait_ready: true,
                             hold: true,
-                            cuda_worker_ready_timeout: Some(ready_timeout),
                             boot_permit: Some(boot_permit),
                         },
                     )
@@ -6266,10 +6263,7 @@ pub(crate) async fn fork_held_machines_inner(
             (clone, result)
         }
     });
-    // Poll every boot future so an agent-ready clone can release its launch
-    // permit and wait for CUDA reconstruction without blocking the next VM.
-    // The semaphore, not this result stream, preserves the qualified launch
-    // width; completed results are still reported as soon as each is usable.
+    // Release the launch permit when the guest agent is ready.
     run_bounded_futures(boots, pending_boots, |result| {
         let succeeded = result.1.is_ok();
         if succeeded {
@@ -6319,7 +6313,6 @@ struct PreparedForkBoot {
     fork_env: Vec<(String, String)>,
     wait_ready: bool,
     hold: bool,
-    cuda_worker_ready_timeout: Option<std::time::Duration>,
     boot_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -6379,7 +6372,6 @@ async fn boot_prepared_fork_inner(
         fork_env,
         wait_ready,
         hold,
-        cuda_worker_ready_timeout,
         mut boot_permit,
     } = boot;
     // Backstop for every fork path: a clone inherits its golden's nesting.
@@ -6456,35 +6448,7 @@ async fn boot_prepared_fork_inner(
         )
         .map_err(|e| format!("fork env delivery failed: {}", e))?;
 
-        // Preserve the measured VM-launch bound, but do not make CUDA
-        // reconstruction occupy that scarce slot. At this point the guest
-        // agent and per-clone setup are complete, so another VM can safely
-        // boot while this clone finishes rebuilding its isolated GPU state.
         drop(boot_permit.take());
-        #[cfg(unix)]
-        if record.cuda
-            && cuda_worker_ready_timeout.is_some()
-            && crate::cuda_daemon::clone_worker_readiness_supported()
-            && std::env::var("SMOLVM_CUDA_WARM_DIAL").as_deref() != Ok("0")
-        {
-            let worker_ready = pid
-                .and_then(|pid| process_start_time(pid).map(|started| (pid, started)))
-                .ok_or_else(|| "clone process identity unavailable for CUDA readiness".to_string())
-                .and_then(|(pid, started)| {
-                    crate::cuda_daemon::wait_for_clone_worker_ready(
-                        pid,
-                        started,
-                        cuda_worker_ready_timeout.expect("checked above"),
-                    )
-                    .map_err(|error| error.to_string())
-                });
-            if let Err(error) = worker_ready {
-                teardown();
-                return Err(format!("CUDA clone worker readiness failed: {error}").into());
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = cuda_worker_ready_timeout;
         if wait_ready && !hold {
             crate::agent::fork::fail_closed_on_rejuvenation(
                 crate::agent::fork::release_forkpoint(&clone_b, &fork_env),
@@ -9447,10 +9411,12 @@ pub(crate) fn create_spec_from_request(
     // map on the API surface is refused; secrets are configured locally.
     crate::api::handlers::validate_request_secrets(secrets)?;
     crate::api::handlers::validate_request_env(env)?;
-    let mut env = crate::api::types::EnvVar::to_tuples(env);
-    if *auto_graph {
-        crate::util::enable_cuda_auto_graph_env(&mut env);
+    if *cuda || *auto_graph {
+        return Err(ApiError::BadRequest(
+            "CUDA requires a local virtual NVIDIA device. Use machine run --cuda".into(),
+        ));
     }
+    let env = crate::api::types::EnvVar::to_tuples(env);
     // A request workload replaces the source's entrypoint and command together.
     let (entrypoint, cmd) = if entrypoint.is_empty() && cmd.is_empty() {
         (None, None)
@@ -9502,7 +9468,7 @@ pub(crate) fn create_spec_from_request(
         gpu: *gpu,
         nested_virt: *nested_virt,
         no_workspace: *no_workspace,
-        cuda: *cuda || *auto_graph,
+        cuda: false,
         docker_socket: *docker_socket,
         labels: labels.clone(),
         ..Default::default()
@@ -10421,6 +10387,17 @@ mod tests {
     }
 
     #[test]
+    fn info_reports_virtual_cuda() {
+        let mut record = VmRecord::new("device".into(), 2, 2048, vec![], vec![], false);
+        assert!(!record_to_info("device", &record).cuda);
+        record
+            .mounts
+            .push(("/bundle/guest".into(), "/opt/smolvm-nvidia".into(), true));
+        assert!(record_to_info("device", &record).cuda);
+        assert!(!record.cuda);
+    }
+
+    #[test]
     fn test_record_to_info_with_running_state() {
         let mut record = VmRecord::new("running-vm".to_string(), 1, 512, vec![], vec![], false);
         record.state = RecordState::Running;
@@ -10551,30 +10528,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_graph_policy_overrides_conflicting_request_env() {
-        let req: CreateMachineRequest = serde_json::from_value(serde_json::json!({
-            "autoGraph": true,
-            "env": [
-                {"name": crate::util::CUDA_AUTO_GRAPH_ENV, "value": "0"},
-                {"name": crate::util::TORCHINDUCTOR_CUDAGRAPHS_ENV, "value": "0"}
-            ]
-        }))
-        .unwrap();
-        let spec = create_spec_from_request(&req, None).unwrap();
-        assert!(spec.cuda, "autoGraph implies CUDA");
-        assert_eq!(
-            spec.env,
-            vec![
-                (
-                    crate::util::CUDA_AUTO_GRAPH_ENV.to_string(),
-                    "1".to_string()
-                ),
-                (
-                    crate::util::TORCHINDUCTOR_CUDAGRAPHS_ENV.to_string(),
-                    "1".to_string(),
-                ),
-            ]
-        );
+    fn reject_remote_cuda_before_creating_a_machine() {
+        for field in ["cuda", "autoGraph"] {
+            let req: CreateMachineRequest =
+                serde_json::from_value(serde_json::json!({(field): true})).unwrap();
+            assert!(
+                matches!(create_spec_from_request(&req, None), Err(ApiError::BadRequest(reason)) if reason.contains("virtual NVIDIA device"))
+            );
+        }
     }
     #[test]
     fn create_request_deserialization_keeps_resource_omission_distinct() {

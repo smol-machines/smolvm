@@ -6,7 +6,7 @@
 # (Venus) ICD — which stock images don't (and on macOS hosts the driver
 # additionally needs the mesa-krunkit blob-alignment patch). This bundle is
 # what crates/smolvm-agent/src/vulkan.rs bind-mounts into --gpu containers so
-# Vulkan works with no user setup, mirroring the CUDA shim staging.
+# Vulkan works with no user setup.
 #
 # The driver itself, libvulkan_virtio.so, is committed under
 # lib/vulkan-guest-driver/<arch>/. scripts/build-vulkan-guest-driver.sh builds

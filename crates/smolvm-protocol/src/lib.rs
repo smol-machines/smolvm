@@ -341,6 +341,8 @@ pub mod ports {
     /// CUDA-over-vsock (experimental): guest CUDA client forwards Driver-API
     /// calls to a host CUDA server that runs them on the host NVIDIA GPU.
     pub const CUDA: u32 = 7000;
+    /// Stock NVIDIA guest driver to the test broker (smolnv.c).
+    pub const NVIDIA_DEVICE: u32 = 7001;
 
     /// Base vsock port for user-published Unix-socket bridges
     /// (`--expose-socket` / `--mount-socket`). Each published socket is assigned

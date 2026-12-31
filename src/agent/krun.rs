@@ -329,7 +329,74 @@ impl KrunFunctions {
     }
 }
 
+#[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+type RegisterNvidia = unsafe extern "C" fn(u32, *const libc::c_char, u8) -> i32;
+
 impl KrunFunctions {
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    fn nvidia_bridge(&self) -> Result<libloading::Symbol<'_, RegisterNvidia>, String> {
+        // SAFETY: the versioned adapter exports this exact signature.
+        let register = unsafe { self._handle.get::<RegisterNvidia>(b"krun_set_nvidia_bridge_v2") }
+            .map_err(|_| format!(
+                "libkrun in {} lacks the versioned NVIDIA bridge. Rebuild with tests/cuda-device/build-bridge.sh and set SMOLVM_LIB_DIR to the matching runtime",
+                self._lib_dir.display()
+            ))?;
+        // SAFETY: this no-argument getter is linked into the guest kernel
+        // bundle. Keep checking the actual boot library even after preflight.
+        let abi = self._fw_handle.as_ref().and_then(|fw| unsafe {
+            fw.get::<unsafe extern "C" fn() -> u8>(b"krunfw_nvidia_abi")
+                .ok()
+                .map(|get| get())
+        });
+        if abi != Some(smol_nvidia::protocol_version()) {
+            return Err(format!(
+                "libkrunfw in {} lacks a compatible NVIDIA guest kernel. Rebuild with tests/cuda-device/build-firmware.sh and set SMOLVM_LIB_DIR to the matching runtime",
+                self._lib_dir.display()
+            ));
+        }
+        Ok(register)
+    }
+
+    /// Check the GPU runtime before creating a VM or starting a broker.
+    /// The boot process repeats the ABI check when binding its own context.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    pub fn ensure_nvidia_bridge(&self) -> Result<(), String> {
+        let register = self.nvidia_bridge()?;
+        // SAFETY: v2 checks the ABI first. A null path then returns EINVAL
+        // without looking up or changing a context, even when ID 0 exists.
+        let rc = unsafe { register(0, std::ptr::null(), smol_nvidia::protocol_version()) };
+        if rc == -libc::EINVAL {
+            Ok(())
+        } else {
+            Err(format!(
+                "NVIDIA bridge protocol mismatch ({rc}). Rebuild libkrun and smolvm together"
+            ))
+        }
+    }
+
+    /// Bind a private host socket to this context before the VMM starts.
+    ///
+    /// # Safety
+    /// The context must belong to this library and still be configurable.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) unsafe fn register_nvidia_bridge(
+        &self,
+        ctx: u32,
+        path: &std::ffi::CStr,
+    ) -> Result<(), String> {
+        let register = self.nvidia_bridge()?;
+        let rc = unsafe { register(ctx, path.as_ptr(), smol_nvidia::protocol_version()) };
+        if rc == -libc::EPROTO {
+            return Err(
+                "NVIDIA bridge protocol mismatch. Rebuild libkrun and smolvm together".into(),
+            );
+        }
+        if rc < 0 {
+            return Err(format!("NVIDIA bridge registration failed ({rc})"));
+        }
+        Ok(())
+    }
+
     /// Require the runtime's host socket protocol. The runtime separately
     /// checks the actual guest kernel before executing it.
     pub fn ensure_host_network(&self) -> Result<(), String> {

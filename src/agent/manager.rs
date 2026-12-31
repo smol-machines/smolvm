@@ -209,30 +209,6 @@ fn open_overlay_disk_for_manager(
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn should_retry_kvm_enomem(cpus: u8, forkable: bool, fork_clone: bool) -> bool {
-    cpus == 1 || forkable || fork_clone
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn should_delay_first_kvm_run(cpus: u8, cuda_clone: bool) -> bool {
-    cpus == 1 || cuda_clone
-}
-
-#[cfg(unix)]
-fn needs_managed_cuda_daemon(
-    cuda: bool,
-    fork_context: bool,
-    shared_setting: Option<&str>,
-    external_daemon: bool,
-) -> bool {
-    cuda && !external_daemon
-        && match shared_setting {
-            Some(value) => value == "1",
-            None => fork_context,
-        }
-}
-
 /// Running VM configuration persisted to disk so new CLI invocations
 /// can restore the actual config of a detached VM.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2399,6 +2375,18 @@ pub fn ensure_vm_dir_at(dir: &std::path::Path, name: &str) -> std::io::Result<Pa
 /// Largest `name` file read back: a machine name, with room to spare.
 const MAX_NAME_FILE_BYTES: u64 = 64 * 1024;
 
+#[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+enum TestGpu {
+    Foreground {
+        host_only: PathBuf,
+        discovery: PathBuf,
+    },
+    Detached {
+        bundle: PathBuf,
+        gib: u32,
+    },
+}
+
 /// Agent VM manager.
 ///
 /// Manages the lifecycle of the agent VM which handles OCI image operations
@@ -2407,6 +2395,9 @@ const MAX_NAME_FILE_BYTES: u64 = 64 * 1024;
 /// Each VM gets its own agent with isolated paths under
 /// `~/.cache/smolvm/vms/{name}/` (socket, PID file, storage, overlay).
 pub struct AgentManager {
+    /// Host-only bridge and guest discovery sockets for this VMM. Never serialized or inherited by other VMs.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    cuda_test_bridge: Option<TestGpu>,
     /// VM name (None only for low-level `new()` callers; CLI always sets a name).
     name: Option<String>,
     /// Identity reviewed before preparing disks, retained across launch attempts.
@@ -2564,6 +2555,46 @@ fn console_tail(console: &str, max: usize) -> String {
 }
 
 impl AgentManager {
+    // Virtual devices set the broker, never the legacy CUDA flags.
+    fn has_nvidia_broker(&self) -> bool {
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.cuda_test_bridge.is_some()
+        }
+        #[cfg(not(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn kvm_boot_env(&self, cpus: u8, fork_memfd: bool) -> Vec<(&'static str, String)> {
+        let mut env = Vec::new();
+        // On affected hosts both vCPUs can fail before entering the guest.
+        // Delay only the first KVM_RUN by 5 ms. libkrun bounds the retries.
+        let delay = cpus == 1 || self.has_nvidia_broker();
+        if delay {
+            env.push(("KRUN_FIRST_RUN_DELAY", "1".into()));
+        }
+        if delay || fork_memfd {
+            env.push(("KRUN_ENOMEM_RETRY", "1".into()));
+        }
+        env
+    }
+
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn set_test_gpu(&mut self, broker: &smol_nvidia::Broker) {
+        self.cuda_test_bridge = Some(TestGpu::Foreground {
+            host_only: broker.bridge().to_owned(),
+            discovery: broker.discovery().to_owned(),
+        });
+    }
+
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn set_detached_gpu(&mut self, bundle: PathBuf, gib: u32) {
+        self.cuda_test_bridge = Some(TestGpu::Detached { bundle, gib });
+    }
+
     /// Create a new agent manager with explicit paths (low-level).
     ///
     /// # Arguments
@@ -2652,6 +2683,8 @@ impl AgentManager {
         let vm_lock = smolvm_runtime.join("vm.lock");
 
         Ok(Self {
+            #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+            cuda_test_bridge: None,
             name,
             launch_review: std::sync::Mutex::new(review),
             rootfs_path,
@@ -4471,81 +4504,12 @@ impl AgentManager {
             ));
         }
 
-        // A privileged node drops each VMM to a distinct uid. Start the shared
-        // CUDA daemon while this manager still has access to the node data dir;
-        // the isolated VMM then only needs permission to connect to its socket.
-        // Forkable CUDA cannot safely fall back in-process because restored
-        // clones must reconnect to the golden's daemon-owned device state.
-        // A CUDA machine's domain: its golden's for a fork clone, its own
-        // otherwise. The boot dials that domain's daemon and no other.
-        #[cfg(unix)]
-        let cuda_domain = if (features.cuda || resources.cuda)
-            && std::env::var_os("SMOLVM_CUDA_DAEMON").is_none()
-        {
-            match self.name() {
-                Some(name) => Some(
-                    crate::cuda_daemon::assign_machine_domain(
-                        &vm_data_dir(name),
-                        features.snapshot_dir.as_deref(),
-                    )
-                    .map_err(|error| Error::agent("assign CUDA domain", error.to_string()))?,
-                ),
-                None => None,
-            }
-        } else {
-            None
-        };
-        #[cfg(unix)]
-        {
-            let shared_setting = std::env::var("SMOLVM_CUDA_SHARED").ok();
-            let external_daemon = std::env::var_os("SMOLVM_CUDA_DAEMON").is_some();
-            let fork_context = features.forkable || features.snapshot_dir.is_some();
-            // A sandboxed (`enforce`) boot cannot exec, so its CUDA daemon is
-            // started here, while this process may still create it.
-            let sandboxed = std::env::var("SMOLVM_SECCOMP").as_deref() == Ok("enforce");
-            if needs_managed_cuda_daemon(
-                features.cuda || resources.cuda,
-                fork_context,
-                shared_setting.as_deref(),
-                external_daemon,
-            ) || ((features.cuda || resources.cuda) && sandboxed && !external_daemon)
-            {
-                let daemon_executable = match crate::embedded::bundle::boot_binary() {
-                    Some(path) => path,
-                    None => crate::process::self_exe_for_spawn()
-                        .map_err(|error| Error::agent("find smolvm binary", error.to_string()))?,
-                };
-                crate::cuda_daemon::ensure_running_with_executable(
-                    &daemon_executable,
-                    fork_context,
-                    crate::cuda_daemon::socket_path_for(cuda_domain.as_deref()),
-                )
-                .map_err(|error| Error::agent("start shared CUDA daemon", error.to_string()))?;
-            }
-        }
-
-        let cpu_policy = std::env::var("SMOLVM_CUDA_FORK_CPU_POLICY")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .is_none_or(|value| !matches!(value.as_str(), "0" | "off" | "false" | "no"));
-        if cpu_policy {
-            if let Some(pool_size) = features.cuda_fork_pool_size.filter(|&size| size > 0) {
-                let host_cpus = std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(1);
-                let configured = resources.cpus;
-                resources.cpus =
-                    crate::process::cuda_fork_pool_vcpus(configured, pool_size, host_cpus);
-                if resources.cpus < configured {
-                    tracing::info!(
-                        configured,
-                        effective = resources.cpus,
-                        pool_size,
-                        host_cpus,
-                        "auto-sized CUDA fork-pool vCPUs to avoid host oversubscription"
-                    );
-                }
-            }
+        // Legacy CUDA requests cannot launch the broker-backed device.
+        if features.cuda || resources.cuda {
+            return Err(Error::config(
+                "--cuda",
+                "use machine run --cuda with a virtual NVIDIA device and a local image",
+            ));
         }
         // A `--disk` record written before smolvm recorded disk formats carries
         // no format. Decide it once, safely (the disk's current bytes are read
@@ -4712,7 +4676,8 @@ impl AgentManager {
         // Account conservatively for shared backing plus private COW pages.
         #[cfg(target_os = "linux")]
         let fork_memfd = features.forkable || fork_clone;
-        let cuda_clone = fork_clone && (features.cuda || resources_for_config.cuda);
+        let has_broker = self.has_nvidia_broker();
+        let cuda_clone = fork_clone && has_broker;
         let fork_env: Vec<(&str, String)> = {
             let mut v = Vec::new();
             if features.forkable {
@@ -4736,85 +4701,8 @@ impl AgentManager {
             if let Some(ref snap) = features.snapshot_dir {
                 v.push(("SMOLVM_SNAPSHOT_DIR", snap.to_string_lossy().into_owned()));
             }
-            if features.cuda_share_weights {
-                // Read by the clone VMM's CUDA proxy: sets the share-weights bit
-                // in its clone preamble so the daemon's worker shares the
-                // golden's loaded weights instead of copying them.
-                v.push(("SMOLVM_CUDA_CLONE_SHARE", "1".to_string()));
-            }
-            if features.cuda_preload_modules {
-                v.push(("SMOLVM_CUDA_CLONE_PRELOAD_MODULES", "1".to_string()));
-            }
-            if let Some(pool_size) = features.cuda_fork_pool_size {
-                v.push((
-                    smolvm_protocol::guest_env::CUDA_FORK_POOL_SIZE,
-                    pool_size.to_string(),
-                ));
-            }
-            if let Some(limit_mib) = features.cuda_vram_limit_mib {
-                v.push(("SMOLVM_CUDA_VRAM_LIMIT_MB", limit_mib.to_string()));
-            }
-            // Some KVM kernels have a first-entry race. Keep the existing
-            // one-vCPU workaround and cover restored CUDA clones, where
-            // immediate entry can leave the VMM alive while the guest agent
-            // never responds. This sleeps once for 5 ms before the first
-            // KVM_RUN and has no steady-state cost.
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            if should_delay_first_kvm_run(resources_for_config.cpus, cuda_clone) {
-                v.push(("KRUN_FIRST_RUN_DELAY", "1".to_string()));
-            }
-            // Bounded retries remain separate: they add no delay unless
-            // KVM_RUN actually returns ENOMEM.
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            if should_retry_kvm_enomem(resources_for_config.cpus, features.forkable, fork_clone) {
-                v.push(("KRUN_ENOMEM_RETRY", "1".to_string()));
-            }
-            // A CUDA fork clone must stay ptrace-readable by the same-uid daemon
-            // /worker: the proc-mem live-RAM transport preads /proc/<pid>/mem for
-            // D2H/H2D, so the clone must NOT harden to dumpable=0. Same same-uid
-            // exposure the forkable golden already accepts (single-tenant).
-            if cuda_clone {
-                v.push(("SMOLVM_CUDA_CLONE_PTRACEABLE", "1".to_string()));
-            }
-            #[cfg(unix)]
-            if let Some(domain) = &cuda_domain {
-                v.push((crate::cuda_daemon::CUDA_DOMAIN_ENV, domain.clone()));
-            }
-            // Shared CUDA daemon: forward an explicit operator setting as-is.
-            // SHARED=1 => smolvm spawns/manages the daemon; DAEMON=X => external.
-            let mut shared_set = false;
-            if let Ok(shared) = std::env::var("SMOLVM_CUDA_SHARED") {
-                v.push(("SMOLVM_CUDA_SHARED", shared));
-                shared_set = true;
-            }
-            if let Ok(daemon) = std::env::var("SMOLVM_CUDA_DAEMON") {
-                v.push(("SMOLVM_CUDA_DAEMON", daemon));
-                shared_set = true;
-            }
-            // Auto-enable the shared daemon for a fork base or a fork clone even
-            // when the operator didn't ask: a clone can only reuse its golden's
-            // GPU context through the one shared daemon, so a per-VM host (its own
-            // process, its own context) would fork into a broken clone. No-op for
-            // non-CUDA machines — the daemon is only ever spawned from the CUDA
-            // host path, which runs only when the machine has `cuda`.
-            if !shared_set && (features.forkable || features.snapshot_dir.is_some()) {
-                v.push(("SMOLVM_CUDA_SHARED", "1".to_string()));
-            }
-            // Auto-enable Path 3 isolating forks for a fork base / clone, same
-            // pattern as SHARED above: a CUDA golden's clones need the daemon in
-            // address-preserving per-clone-worker mode or default-config torch
-            // (expandable_segments) forks into a broken clone. Explicit operator
-            // settings win. Both the privileged manager prestart above and the
-            // VM boot fallback propagate these defaults to a newly spawned
-            // daemon; a daemon already running in another mode keeps that mode
-            // until restarted.
-            for flag in ["SMOLVM_CUDA_FORK_WORKERS", "SMOLVM_CUDA_FORK_ISOLATE"] {
-                if std::env::var_os(flag).is_none()
-                    && (features.forkable || features.snapshot_dir.is_some())
-                {
-                    v.push((flag, "1".to_string()));
-                }
-            }
+            v.extend(self.kvm_boot_env(resources_for_config.cpus, fork_memfd));
             v
         };
         {
@@ -5162,6 +5050,38 @@ impl AgentManager {
         let boot_exe =
             vm_boot_executable().map_err(|e| Error::agent("find smolvm binary", e.to_string()))?;
         let mut cmd = std::process::Command::new(&boot_exe);
+        // A standard CLI or embedded worker can reopen state created by a
+        // device build. Never boot that workload without its broker.
+        if !has_broker
+            && config
+                .mounts
+                .iter()
+                .any(|m| m.target == std::path::Path::new("/opt/smolvm-nvidia") && m.read_only)
+        {
+            return Err(Error::config("--cuda", "start this virtual GPU with the device CLI and its original SMOLVM_CUDA_DEVICE_DIR"));
+        }
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        {
+            cmd.env_remove("SMOLNV_VM_BUNDLE")
+                .env_remove("SMOLNV_VM_GIB");
+            if has_broker && uid_drop_active {
+                return Err(Error::config("--cuda", "test bridge requires a local VMM"));
+            }
+            match &self.cuda_test_bridge {
+                Some(TestGpu::Foreground {
+                    host_only,
+                    discovery,
+                }) => {
+                    cmd.env("SMOLNV_TEST_BRIDGE", host_only)
+                        .env("SMOLNV_TEST_DISCOVERY", discovery);
+                }
+                Some(TestGpu::Detached { bundle, gib }) => {
+                    cmd.env("SMOLNV_VM_BUNDLE", bundle)
+                        .env("SMOLNV_VM_GIB", gib.to_string());
+                }
+                None => {}
+            }
+        }
         // A VMM with its own uid is kept away from this process's files so that
         // a guest→VMM escape finds no host secret, and this process's
         // environment holds those too: a registry `password_env`,
@@ -5196,7 +5116,14 @@ impl AgentManager {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let mut search: Vec<std::path::PathBuf> = Vec::new();
-            if let Some(dir) = crate::embedded::bundle::lib_dir() {
+            #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+            if has_broker {
+                let dir = super::find_nvidia_lib_dir()
+                    .ok_or_else(|| Error::config("--cuda", "NVIDIA runtime unavailable"))?;
+                cmd.env(crate::data::consts::ENV_SMOLVM_LIB_DIR, &dir);
+                search.push(dir);
+            }
+            if let Some(dir) = crate::embedded::bundle::lib_dir().filter(|_| search.is_empty()) {
                 // The boot helper resolves libkrun through SMOLVM_LIB_DIR too, and an
                 // embedder's bundle is not in our environment, so pass it to the
                 // child explicitly. Child-only: nothing else inherits it.
@@ -6036,6 +5963,10 @@ impl AgentManager {
             .as_ref()
             .expect("reviewed by validate_staged_record")
             .runtime_dir();
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        if record.has_virtual_nvidia_device() {
+            super::nvidia::wait(runtime)?;
+        }
         smolvm_pack::extract::force_detach_layers_volume(&runtime.join("pack"));
         operation.finish_stop()
     }
@@ -6109,6 +6040,12 @@ impl AgentManager {
                 "guest did not confirm shutdown; ending it without the handshake because it is being deleted"
             );
             self.stop_owned(&operation, ShutdownMode::WithoutGuest, Some(Duration::ZERO))?;
+        }
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        if record.has_virtual_nvidia_device() {
+            if let Some(guard) = operation._ownership.as_ref() {
+                super::nvidia::wait(guard.runtime_dir())?;
+            }
         }
         operation._ownership.take().ok_or_else(|| {
             Error::agent_conflict("delete machine", "deletion requires a reviewed machine")
@@ -7808,19 +7745,33 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    fn first_kvm_run_delay_covers_only_one_vcpu_guests_and_cuda_clones() {
-        assert!(should_delay_first_kvm_run(1, false));
-        assert!(should_delay_first_kvm_run(4, true));
-        assert!(!should_delay_first_kvm_run(4, false));
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn kvm_enomem_retries_cover_multi_vcpu_fork_vms() {
-        assert!(should_retry_kvm_enomem(1, false, false));
-        assert!(should_retry_kvm_enomem(3, true, false));
-        assert!(should_retry_kvm_enomem(3, false, true));
-        assert!(!should_retry_kvm_enomem(3, false, false));
+    fn kvm_boot_env_uses_actual_device_assignment() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StorageDisk::open_or_create_at(&temp.path().join("storage.raw"), 1).unwrap();
+        let overlay = OverlayDisk::open_or_create_at(&temp.path().join("overlay.raw"), 1).unwrap();
+        let manager = AgentManager::new(temp.path().join("rootfs"), storage, overlay).unwrap();
+        let both = vec![
+            ("KRUN_FIRST_RUN_DELAY", String::from("1")),
+            ("KRUN_ENOMEM_RETRY", String::from("1")),
+        ];
+        assert_eq!(manager.kvm_boot_env(1, false), both);
+        assert!(manager.kvm_boot_env(2, false).is_empty());
+        assert_eq!(
+            manager.kvm_boot_env(2, true),
+            vec![("KRUN_ENOMEM_RETRY", String::from("1"))]
+        );
+        #[cfg(feature = "cuda-device")]
+        {
+            let mut manager = manager;
+            manager.set_detached_gpu(temp.path().join("device"), 2);
+            assert_eq!(manager.kvm_boot_env(2, false), both);
+            manager.cuda_test_bridge = Some(TestGpu::Foreground {
+                host_only: temp.path().join("bridge"),
+                discovery: temp.path().join("discovery"),
+            });
+            assert_eq!(manager.kvm_boot_env(2, false), both);
+            assert_eq!(manager.kvm_boot_env(2, true), both);
+        }
     }
 
     /// Under the per-VM uid drop a boot process starts with the settings a
@@ -7892,16 +7843,6 @@ mod tests {
         launch.supplied_only = true;
         launch.child_env(None).unwrap();
         assert_eq!(names(Some(&launch)), settings);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn managed_cuda_daemon_is_mandatory_for_automatic_forking() {
-        assert!(needs_managed_cuda_daemon(true, true, None, false));
-        assert!(needs_managed_cuda_daemon(true, false, Some("1"), false));
-        assert!(!needs_managed_cuda_daemon(false, true, None, false));
-        assert!(!needs_managed_cuda_daemon(true, true, Some("0"), false));
-        assert!(!needs_managed_cuda_daemon(true, true, None, true));
     }
 
     // The distro-package case: the rootfs directory is not writable by the user

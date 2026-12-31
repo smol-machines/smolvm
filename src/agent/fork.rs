@@ -3695,6 +3695,7 @@ pub(crate) fn prepare_forks_reusing(
     let golden_rec = db
         .get_vm(golden)?
         .ok_or_else(|| Error::vm_not_found(golden))?;
+    golden_rec.require_snapshot_capable_device()?;
     #[cfg(target_os = "linux")]
     let mut golden_rec = golden_rec;
     for spec in specs {

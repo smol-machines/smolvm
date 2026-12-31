@@ -6,8 +6,6 @@ use std::path::Path;
 pub(crate) const ROOTFS_DAX_WINDOW: u64 = 1 << 29;
 /// Data mounts need room for large mapped libraries and model/data files.
 pub(crate) const DATA_DAX_WINDOW: u64 = 1 << 31;
-/// The CUDA file ring has a fixed, separately validated aperture.
-pub(crate) const CUDA_RING_DAX_WINDOW: u64 = 1 << 29;
 
 const ENV_ROOTFS_DAX: &str = "SMOLVM_ROOTFS_DAX";
 const ENV_MOUNT_DAX: &str = "SMOLVM_MOUNT_DAX";
@@ -190,15 +188,16 @@ fn read_record(path: &Path) -> Option<String> {
     String::from_utf8(crate::nofollow::read_file(path, 4096).ok()?).ok()
 }
 
-/// DAX window for one user mount. Normal mounts are explicit opt-in; on a
-/// supported architecture the CUDA ring is always DAX because it cannot
-/// function as a plain virtiofs mount.
-pub(crate) fn user_mount_dax_window(guest_path: &Path) -> u64 {
-    if !VIRTIOFS_DAX_SUPPORTED {
-        0
-    } else if guest_path == Path::new("/opt/smolvm-ring") {
-        CUDA_RING_DAX_WINDOW
-    } else if std::env::var(ENV_MOUNT_DAX).as_deref() == Ok("1") {
+/// User shares opt into DAX uniformly. The NVIDIA device uses KVM slots.
+pub(crate) fn user_mount_dax_window() -> u64 {
+    data_window(
+        VIRTIOFS_DAX_SUPPORTED,
+        std::env::var(ENV_MOUNT_DAX).as_deref() == Ok("1"),
+    )
+}
+
+fn data_window(supported: bool, enabled: bool) -> u64 {
+    if supported && enabled {
         DATA_DAX_WINDOW
     } else {
         0
@@ -284,16 +283,15 @@ mod tests {
 
     #[test]
     fn dax_windows_follow_architecture_support() {
+        assert_eq!(data_window(true, true), DATA_DAX_WINDOW);
+        assert_eq!(data_window(true, false), 0);
+        assert_eq!(data_window(false, true), 0);
         if cfg!(target_arch = "x86_64") {
             assert_eq!(legacy_packed_layers_dax_window(), DATA_DAX_WINDOW);
-            assert_eq!(
-                user_mount_dax_window(Path::new("/opt/smolvm-ring")),
-                CUDA_RING_DAX_WINDOW
-            );
         } else {
             assert_eq!(rootfs_dax_window(), 0);
             assert_eq!(legacy_packed_layers_dax_window(), 0);
-            assert_eq!(user_mount_dax_window(Path::new("/opt/smolvm-ring")), 0);
+            assert_eq!(user_mount_dax_window(), 0);
         }
     }
 }

@@ -19,7 +19,6 @@ name: Publish crates to crates.io
 #   → smolvm-pack, smolvm-smolfile   (need protocol)
 #   → smolvm-registry                (needs pack)
 #   → smolvm-checkpoint              (needs pack; ships the checkpoint format spec)
-# smolvm-cuda / smolvm-cuda-guest are intentionally NOT published.
 
 on:
   push:

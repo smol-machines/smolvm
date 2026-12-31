@@ -5,6 +5,8 @@ pub mod cleanup_ephemeral;
 pub mod completion;
 pub mod config;
 pub mod cp_tree;
+#[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+mod cuda_device;
 #[cfg(unix)]
 pub mod engine;
 #[cfg(unix)]

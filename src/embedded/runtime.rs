@@ -332,6 +332,7 @@ impl EmbeddedRuntime {
         self.with_name_lock(name, || {
             let _operation_lock = crate::agent::fork::lock_saved_execution(name)?;
             let mut record = control::get_record(&self.db, name)?;
+            record.require_snapshot_capable_device()?;
             if let Some(operation) = operation {
                 // A running machine with no saved execution has no pause in
                 // progress: the lock above excludes one. A claim still pending

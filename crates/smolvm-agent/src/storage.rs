@@ -5779,7 +5779,6 @@ pub fn run_command(
                 crate::ssh_agent::inject_into_container(&mut spec);
                 crate::publish_socket::inject_into_container(&mut spec);
                 crate::forkpoint::inject_into_container(&mut spec);
-                crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
                 crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
                 crate::credentials::inject_into_container(
                     &mut spec,
@@ -5931,7 +5930,6 @@ pub fn spawn_in_overlay(
     crate::ssh_agent::inject_into_container(&mut spec);
     crate::publish_socket::inject_into_container(&mut spec);
     crate::forkpoint::inject_into_container(&mut spec);
-    crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
     crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
     crate::credentials::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path), mounts);
     spec.add_vm_devices_if_available();
@@ -6108,7 +6106,7 @@ where
 /// Setup volume mounts for a rootfs (public wrapper).
 /// Request mounts merged with the BOOT env mounts (SMOLVM_MOUNT_*): boot-time
 /// binds land in a rootfs the workload's overlay later mounts OVER, so
-/// launcher-injected mounts (e.g. the CUDA ring mount) must ride every
+/// launcher-injected mounts (including the NVIDIA driver bundle) must ride every
 /// container's own mount list. Boot entries win on target collision because
 /// they retain the launch-time positional tag and staged/live mode; a caller
 /// rebuilding bindings from an older persisted shape may not have either.
