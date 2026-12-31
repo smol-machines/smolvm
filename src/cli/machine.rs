@@ -1041,6 +1041,16 @@ pub struct RunCmd {
     #[arg(long, value_name = "MIB", requires = "cuda", help_heading = "Hardware")]
     pub cuda_vram_limit_mib: Option<u32>,
 
+    /// Select one local NVIDIA GPU by full UUID.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    #[arg(
+        long,
+        value_name = "GPU-UUID",
+        requires = "cuda",
+        help_heading = "Hardware"
+    )]
+    pub cuda_gpu: Option<String>,
+
     #[arg(long, hide = true)]
     pub auto_graph: bool,
 
@@ -2892,6 +2902,7 @@ impl RunCmd {
                                 ))]
                                 if let Some(device) = &cuda_device {
                                     r.cuda_vram_limit_mib = Some(u64::from(device.gib) * 1024);
+                                    r.cuda_gpu_uuid = self.cuda_gpu.clone();
                                 }
                                 o
                             }),
@@ -8076,7 +8087,12 @@ impl PauseCmd {
 
 #[derive(Args, Debug)]
 pub struct ResumeCmd {
-    /// Reattach the original virtual NVIDIA device to a trusted paused machine.
+    /// Select a matching local GPU for a guest cooperating in CUDA UUID remapping.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    #[arg(long, value_name = "GPU-UUID", requires = "cuda")]
+    pub cuda_gpu: Option<String>,
+
+    /// Reattach the virtual NVIDIA device to a trusted paused machine.
     #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
     #[arg(long)]
     pub cuda: bool,
@@ -8117,6 +8133,8 @@ impl ResumeCmd {
         smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
             &self.name,
             smolvm::embedded::ResumeOptions {
+                #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+                nvidia_gpu: self.cuda_gpu.clone(),
                 #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
                 nvidia: if self.cuda {
                     paused

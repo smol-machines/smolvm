@@ -2048,6 +2048,7 @@ impl ResolvedSpec {
             credentials.is_some() && self.credentials_supplied_by_api();
         // Every record field, named, so a new one has to be decided here.
         Ok(VmRecord {
+            cuda_gpu_uuid: None,
             database_identity: None,
             execution_identity: None,
             name: name.to_string(),

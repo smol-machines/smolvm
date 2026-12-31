@@ -37,6 +37,9 @@ pub struct ResumeOptions {
     /// mount alone never grants GPU access or selects a host executable.
     #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
     pub nvidia: Option<(std::path::PathBuf, u32)>,
+    /// Explicit destination for a guest that will remap its CUDA handles.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    pub nvidia_gpu: Option<String>,
     /// Let the resumed machine outlive this runtime handle.
     pub detached: bool,
     /// Resume only the pause identified by this retry key.
@@ -65,8 +68,24 @@ impl ResumeOptions {
                         "resume requires the original NVIDIA driver bundle and GPU memory budget",
                     ));
                 }
+                if let Some(target) = self.nvidia_gpu.as_deref() {
+                    let source = record.cuda_gpu_uuid.as_deref().ok_or_else(|| {
+                        Error::config(
+                            "--cuda-gpu",
+                            "start the VM with --cuda-gpu before reassigning it",
+                        )
+                    })?;
+                    if record.is_process_alive() && !source.eq_ignore_ascii_case(target) {
+                        return Err(Error::config(
+                            "--cuda-gpu",
+                            "GPU reassignment requires a fully paused VM",
+                        ));
+                    }
+                    smol_nvidia::Broker::resolve_gpu(bundle, Some(target), Some(source))
+                        .map_err(|e| Error::config("--cuda-gpu", e.to_string()))?;
+                }
             }
-            None if !record.has_virtual_nvidia_device() => {}
+            None if !record.has_virtual_nvidia_device() && self.nvidia_gpu.is_none() => {}
             _ => {
                 return Err(Error::config(
                     "--cuda",
@@ -583,6 +602,10 @@ impl EmbeddedRuntime {
                 }
             }
             if record.paused_checkpoint.is_none() {
+                #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+                if options.nvidia_gpu.is_some() {
+                    return Err(Error::config("--cuda-gpu", "GPU reassignment requires a paused VM"));
+                }
                 if record.state == RecordState::Running && record.is_process_alive() {
                     self.db.finish_saved_execution(name, |_| {})?;
                     return Ok(false);

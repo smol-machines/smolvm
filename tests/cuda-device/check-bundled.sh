@@ -36,12 +36,28 @@ machine run "${common[@]}" -- /bin/cpu
 [[ ! -e "$XDG_DATA_HOME/smolvm/nvidia" ]]
 cc -O2 -I"${CUDA_HOME:-/opt/cuda}/include" "$(dirname "$0")/process-memory.c" \
     -lcuda -l:libnvidia-ml.so.1 -o "$root/bin/process-memory"
-common+=(--cuda --cuda-vram-limit-mib 2048)
+source_gpu=${2:-$(nvidia-smi --query-gpu=uuid --format=csv,noheader)}
+target_gpu=${3:-$source_gpu}
+driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader)
+if (( $# >= 3 )) && [[ $driver != 620.* || ${source_gpu,,} == "${target_gpu,,}" ]]; then
+    echo "The two-card test requires distinct GPUs on R620" >&2
+    exit 1
+fi
+# Publish each complete 16-byte CUDA UUID atomically before the guest reads it.
+signal_uuid() {
+    local uuid=${1#GPU-}
+    [[ $1 == GPU-* && $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] ||
+        { echo "Supply a full source GPU UUID on multi-GPU hosts" >&2; return 1; }
+    uuid=${uuid//-/}
+    for ((j=0;j<32;j+=2)); do printf '%b' "\\x${uuid:j:2}"; done > "$2.tmp"
+    mv "$2.tmp" "$2"
+}
+common+=(--cuda --cuda-gpu "$source_gpu" --cuda-vram-limit-mib 2048)
 machine run "${common[@]}" -- /bin/process-memory --two-gib
-if [[ $(nvidia-smi --query-gpu=driver_version --format=csv,noheader) == 620.* ]]; then
+if [[ $driver == 620.* ]]; then
     cc -O2 -I"${CUDA_HOME:-/opt/cuda}/include" "$(dirname "$0")/checkpoint.c" \
         -lcuda -o "$root/bin/checkpoint"
-    timeout 45 "$root/bin/checkpoint"
+    CUDA_VISIBLE_DEVICES="$source_gpu" timeout 45 "$root/bin/checkpoint"
     timeout 60 "$dist/smolvm" machine run "${common[@]}" -- /bin/checkpoint
     # Resume needs an archive for the image layers and a fresh GPU grant.
     mkdir "$work/sync" "$work/archive"
@@ -59,7 +75,8 @@ if [[ $(nvidia-smi --query-gpu=driver_version --format=csv,noheader) == 620.* ]]
         return 1
     }
     started=1
-    machine run --cuda --cuda-vram-limit-mib 2048 -d --name "$name" --user 1000 \
+    signal_uuid "$source_gpu" "$work/sync/source"
+    machine run --cuda --cuda-gpu "$source_gpu" --cuda-vram-limit-mib 2048 -d --name "$name" --user 1000 \
         -e LD_LIBRARY_PATH=/lib --mem 2048 --cpus 2 -I "$work/guest.tar" \
         -v "$work/sync:/sync" -- /bin/checkpoint --pause
     wait_for_file live
@@ -73,8 +90,12 @@ if [[ $(nvidia-smi --query-gpu=driver_version --format=csv,noheader) == 620.* ]]
         machine pause --name "$name"
         if machine resume --name "$name" >"$work/grant" 2>&1; then exit 1; fi
         grep -F 'with --cuda' "$work/grant"
-        machine resume --cuda --name "$name"
-        touch "$work/sync/resume$round"
+        if machine resume --cuda --cuda-gpu GPU-invalid --name "$name" >"$work/missing" 2>&1; then exit 1; fi
+        grep -F 'assigned NVIDIA GPU not found' "$work/missing"
+        next=$target_gpu
+        if [[ $round == 2 ]]; then next=$source_gpu; fi
+        machine resume --cuda --cuda-gpu "$next" --name "$name"
+        signal_uuid "$next" "$work/sync/resume$round"
     done
     wait_for_file pass
     touch "$work/sync/done"

@@ -35,6 +35,16 @@ static int signal_and_wait(const char *signal, const char *gate) {
   return 1;
 }
 
+// The operator supplies the next physical UUID in the resume signal.
+// Check the source and the actual device independently through CUDA.
+static int read_uuid(const char *path, CUuuid *uuid) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return 1;
+  int ok = fread(uuid->bytes, 1, 16, f) == 16 && fgetc(f) == EOF;
+  fclose(f);
+  return !ok;
+}
+
 int main(int argc, char **argv) {
   int pause_vm = argc == 2 && !strcmp(argv[1], "--pause");
   const size_t bytes = 64U << 20;
@@ -44,6 +54,13 @@ int main(int argc, char **argv) {
   CUcontext ctx;
   CUdeviceptr ptr;
   CUDA(cuInit(0));
+  CUcheckpointGpuPair pair = {0};
+  CUuuid observed;
+  if (pause_vm) {
+    CUDA(cuDeviceGetUuid(&observed, 0));
+    if (read_uuid("/sync/source", &pair.oldUuid) ||
+        memcmp(&pair.oldUuid, &observed, sizeof observed)) return 1;
+  }
   CUDA(cuDevicePrimaryCtxRetain(&ctx, 0));
   CUDA(cuCtxSetCurrent(ctx));
   CUDA(cuMemAlloc(&ptr, bytes));
@@ -67,14 +84,21 @@ int main(int argc, char **argv) {
     CUDA(cuCheckpointProcessGetState(pid, &state));
     if (state != CU_PROCESS_STATE_CHECKPOINTED)
       return 1;
-    if (pause_vm && signal_and_wait(round == 1 ? "/sync/idle1" : "/sync/idle2",
-                                    round == 1 ? "/sync/resume1" : "/sync/resume2"))
+    const char *gate = round == 1 ? "/sync/resume1" : "/sync/resume2";
+    if (pause_vm && (signal_and_wait(round == 1 ? "/sync/idle1" : "/sync/idle2", gate)
+                     || read_uuid(gate, &pair.newUuid)))
       return 1;
     // R620 can omit the boost request after an idle checkpoint.
     if (round == 2)
       sleep(4);
-    CUDA(cuCheckpointProcessRestore(pid, NULL));
+    CUcheckpointRestoreArgs remap = {.gpuPairs = &pair, .gpuPairsCount = 1};
+    CUDA(cuCheckpointProcessRestore(pid, pause_vm ? &remap : NULL));
     CUDA(cuCheckpointProcessUnlock(pid, NULL));
+    if (pause_vm) {
+      CUDA(cuDeviceGetUuid(&observed, 0));
+      if (memcmp(&observed, &pair.newUuid, sizeof observed)) return 1;
+      pair.oldUuid = observed;
+    }
     CUDA(cuCheckpointProcessGetState(pid, &state));
     if (state != CU_PROCESS_STATE_RUNNING)
       return 1;

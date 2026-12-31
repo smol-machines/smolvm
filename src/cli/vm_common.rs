@@ -2126,7 +2126,7 @@ fn start_vm_named_locked(
     let manager = {
         let mut manager = manager;
         if let Some((bundle, gib)) = device {
-            manager.set_detached_gpu(bundle, gib);
+            manager.set_detached_gpu(bundle, gib, record.cuda_gpu_uuid.clone());
         }
         manager
     };

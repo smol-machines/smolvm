@@ -87,7 +87,31 @@ Reserve enough guest RAM for a copy of the GPU allocations.
    `cuCheckpointProcessUnlock` before continuing CUDA work.
 
 See `tests/cuda-device/checkpoint.c` for the handshake. GPU VM branching,
-portable export and migration remain unsupported.
+portable export and cross-host migration remain unsupported.
+
+### Selecting a GPU on resume
+
+For a cooperative workload on a multi-GPU host, start with an explicit
+full GPU UUID from `nvidia-smi -L`. Use an unpinned driver bundle.
+
+```sh
+smolvm machine run --cuda --cuda-gpu "$GPU_A" -d --name job -I "$IMAGE" -- /bin/job
+# Wait for the guest to checkpoint CUDA and signal readiness.
+smolvm machine pause --name job
+smolvm machine resume --cuda --cuda-gpu "$GPU_B" --name job
+```
+
+Omitting `--cuda-gpu` on resume keeps the previous assignment. Changing
+cards requires both UUIDs in the local inventory, R620 and matching PCI
+device IDs. A pinned bundle cannot switch cards. The scheduler must
+reserve enough free VRAM on the destination.
+
+The application must pass the old and new UUIDs in a `CUcheckpointGpuPair`
+to `cuCheckpointProcessRestore` after the VM resumes. Signal the destination
+through an application channel such as the shared directory in the test.
+A successful VM resume confirms the broker started. Check the guest's
+restore result separately before accepting work. A guest restore failure
+can occur after the VM has consumed its pause image.
 
 Protocol 29 adds a driver profile for H100 SXM on R570. The broker selects
 the ABI at build time from the resolved host driver and checks the GPU
