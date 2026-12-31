@@ -9,7 +9,9 @@ floor="$1"
 shift
 status=0
 for file in "$@"; do
-    newest="$(objdump -T "$file" | grep -o 'GLIBC_2\.[0-9]*' | sort -t. -k2 -n -u | tail -1)"
+    symbols="$(objdump -T "$file")"
+    # A library that uses no glibc symbol (libkrunfw) matches nothing.
+    newest="$({ grep -o 'GLIBC_2\.[0-9]*' || true; } <<<"$symbols" | sort -t. -k2 -n -u | tail -1)"
     newest="${newest#GLIBC_}"
     if [[ -z "$newest" ]]; then
         echo "$file: no versioned glibc symbols"
