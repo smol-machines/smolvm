@@ -123,22 +123,9 @@ jobs:
         env:
           LIBRARY_PATH: ${{ github.workspace }}/lib
 
-      # Root-package scope on purpose. smolvm-agent and the CUDA shims only ever
-      # ship for Linux; compiling them for macOS reports their Linux-gated items
-      # as dead code, which is noise rather than signal. The Linux job lints the
-      # whole workspace.
+      # The Linux job lints guest code that only ships on Linux.
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-        env:
-          LIBRARY_PATH: ${{ github.workspace }}/lib
-
-      # Regression guard for #737. The CUDA guest crates depend on smolvm-cuda
-      # with default-features = false, so building them alone resolves it with
-      # the host feature off — the configuration the guest actually ships. The
-      # release job only ever builds these for Linux, so a host-feature or
-      # non-Linux-unix regression here is otherwise invisible until release.
-      - name: Check CUDA guest crates (no host feature)
-        run: cargo check -p smolvm-cuda-shim -p smolvm-cudart-shim -p smolvm-cuda-guest
         env:
           LIBRARY_PATH: ${{ github.workspace }}/lib
 
@@ -215,11 +202,16 @@ jobs:
             libssl-dev \
             pkg-config
 
-      # --workspace: Linux is where the guest crates (smolvm-agent, the CUDA
-      # shims) actually build and ship, so their lints are meaningful here.
+      # Linux builds and lints the guest agent.
       # The macOS job stays at root-package scope — see the comment there.
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check the opt-in NVIDIA device without GPU hardware
+        if: matrix.arch == 'x86_64'
+        run: |
+          cargo check --locked --features cuda-device --bin smolvm
+          bash tests/cuda-device/check-host.sh
 
       # The whole workspace, always as `--workspace`: naming packages instead
       # selects other features and compiles everything again. Each test runs in a
@@ -380,26 +372,6 @@ jobs:
 
           echo "aarch64 agent:"
           file target/aarch64-unknown-linux-musl/release/smolvm-agent
-
-      # The guest CUDA shims pull smolvm-cuda with `default-features = false`
-      # (no `host`), and scripts/build-agent-rootfs.sh builds them standalone.
-      # A whole-workspace build unifies features, so a host-only reference from
-      # the client side compiles there and breaks only the standalone shim
-      # build — which the rootfs script swallows as "auto-staging disabled",
-      # leaving an unstamped rootfs with stale shims (this regressed once, see
-      # #737). Check the guest feature set explicitly so that skew fails here.
-      #
-      # `--lib` only: the shims link the library, while the crate's examples
-      # (gpu_loopback, shim_server) are host-side tools that legitimately need
-      # the feature.
-      - name: smolvm-cuda builds without the host feature (guest shim path)
-        run: cargo clippy -p smolvm-cuda --no-default-features --lib -- -D warnings
-
-      - name: Guest CUDA shims build standalone
-        run: cargo build --release -p smolvm-cudart-shim -p smolvm-cuda-shim -p smolvm-nvml-shim -p smolvm-cuda-guest
-
-      - name: Guest CUDA shim application ABI
-        run: scripts/check-cuda-shim-exports.sh
 
   # ==========================================================================
   # Downstream compatibility: the smol CLI builds this workspace via path deps

@@ -52,7 +52,7 @@ impl ForkPoolRecord {
 
 /// Resolve the host CUDA device selected by a workload environment.
 ///
-/// The CUDA shims expose one guest device and interpret an absent selector as
+/// Legacy CUDA pool records interpret an absent device selector as
 /// host ordinal zero. An explicitly malformed selector must not silently join
 /// the wrong admission domain.
 pub fn cuda_device_ordinal_from_env(env: &[(String, String)]) -> Result<u32, String> {

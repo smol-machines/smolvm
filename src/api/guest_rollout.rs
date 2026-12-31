@@ -14,8 +14,7 @@ use tower_http::trace::TraceLayer;
 use crate::api::error::ApiError;
 use crate::api::handlers;
 use crate::api::rollout::{
-    PublishDeviceRolloutPolicyRequest, RolloutBatchRequest, RolloutBatchResponse,
-    RolloutGenerateRequest, RolloutGenerateResponse, RolloutPolicyInfo,
+    RolloutBatchRequest, RolloutBatchResponse, RolloutGenerateRequest, RolloutGenerateResponse,
 };
 use crate::api::state::ApiState;
 use crate::pool::{ForkLeaseRecord, ForkLeaseState};
@@ -189,17 +188,6 @@ async fn authenticate_lease(
     Ok(next.run(request).await)
 }
 
-async fn publish_device_policy(
-    Extension(scope): Extension<RolloutLeaseScope>,
-    State(state): State<Arc<ApiState>>,
-    Path(name): Path<String>,
-    Json(request): Json<PublishDeviceRolloutPolicyRequest>,
-) -> Result<(StatusCode, Json<RolloutPolicyInfo>), ApiError> {
-    scope.require_executor(&name)?;
-    scope.require_policy(&request.policy)?;
-    handlers::rollouts::publish_device_policy(State(state), Path(name), Json(request)).await
-}
-
 async fn retire_policy(
     Extension(scope): Extension<RolloutLeaseScope>,
     State(state): State<Arc<ApiState>>,
@@ -241,7 +229,6 @@ pub fn create_router(state: Arc<ApiState>) -> Router {
         lookup_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_AUTH_LOOKUPS)),
     };
     let protected = Router::new()
-        .route("/{name}/device-policies", post(publish_device_policy))
         .route("/{name}/policies/{policy}/{version}", delete(retire_policy))
         .route("/{name}/generate", post(generate))
         .route("/{name}/batches", post(generate_batch))

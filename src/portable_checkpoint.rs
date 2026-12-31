@@ -2401,6 +2401,7 @@ fn validated_capture_source(
             ))
         }
     };
+    vm.require_snapshot_capable_device()?;
     validate_capture_profile_of(vm, host_mounts, stops)?;
 
     let control = crate::agent::fork::control_socket_path(name);

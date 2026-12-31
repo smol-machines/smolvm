@@ -513,11 +513,9 @@ else
     if [[ "$(uname -s)" == "Linux" ]] && command -v cargo &> /dev/null; then
         if rustup target list --installed 2>/dev/null | grep -q "$RUST_TARGET"; then
             echo "Building natively with musl target..."
-            # Build the agent and the CUDA-over-vsock guest runner together.
-            cargo build --profile "$PROFILE" -p smolvm-agent -p smolvm-cuda-guest \
+            cargo build --profile "$PROFILE" -p smolvm-agent \
                 --target "$RUST_TARGET" --manifest-path "$PROJECT_ROOT/Cargo.toml"
             AGENT_BINARY="$PROJECT_ROOT/target/$RUST_TARGET/$PROFILE/smolvm-agent"
-            CUDA_GUEST_BINARY="$PROJECT_ROOT/target/$RUST_TARGET/$PROFILE/smolvm-cuda-run"
         fi
     fi
 
@@ -526,9 +524,8 @@ else
         if command -v smolvm &> /dev/null; then
             echo "Building via smolvm (rust:alpine)..."
             smolvm machine run --net --mem 2048 -v "$PROJECT_ROOT:/work" --image rust:alpine \
-                -- sh -c ". /usr/local/cargo/env && apk add musl-dev && cd /work && cargo build --profile $PROFILE -p smolvm-agent -p smolvm-cuda-guest"
+                -- sh -c ". /usr/local/cargo/env && apk add musl-dev && cd /work && cargo build --profile $PROFILE -p smolvm-agent"
             AGENT_BINARY="$PROJECT_ROOT/target/$PROFILE/smolvm-agent"
-            CUDA_GUEST_BINARY="$PROJECT_ROOT/target/$PROFILE/smolvm-cuda-run"
         else
             echo "Error: Cannot build smolvm-agent"
             echo "  Either install the musl target: rustup target add $RUST_TARGET"
@@ -545,98 +542,6 @@ if [[ -n "${AGENT_BINARY:-}" ]] && [[ -f "${AGENT_BINARY}" ]]; then
 elif [[ "$NO_BUILD_AGENT" != "1" ]]; then
     echo "Error: smolvm-agent binary not found at ${AGENT_BINARY:-<unset>}"
     exit 1
-fi
-
-# Install the CUDA-over-vsock guest runner (best-effort: a missing binary just
-# means the image ships without it; CUDA is opt-in via `machine create --cuda`).
-if [[ -n "${CUDA_GUEST_BINARY:-}" ]] && [[ -f "${CUDA_GUEST_BINARY}" ]]; then
-    echo "Installing smolvm-cuda-run binary..."
-    install -m 0755 "$CUDA_GUEST_BINARY" "$OUTPUT_DIR/usr/local/bin/smolvm-cuda-run"
-fi
-
-# CUDA guest shims: glibc cdylibs the agent bind-mounts into workload
-# containers on `--cuda` (see crates/smolvm-agent/src/cuda.rs). They are loaded
-# by the container's glibc — not by the (musl) agent — so they build for the
-# native gnu target.
-#
-# Two ways to supply them, in priority order:
-#   1. Prebuilt paths via CUDART_SHIM_BINARY + CUDA_DRIVER_SHIM_BINARY (how the
-#      release workflow ships them: built once per arch, incl. cross-compiled
-#      aarch64, then installed here regardless of --no-build-agent).
-#   2. Native `cargo build` fallback (local dev on a matching-arch Linux host).
-# Best-effort: without them `--cuda` still works, the user just stages shims
-# manually.
-CUDART_SHIM_SRC="${CUDART_SHIM_BINARY:-}"
-CUDA_DRIVER_SHIM_SRC="${CUDA_DRIVER_SHIM_BINARY:-}"
-
-if { [[ -z "$CUDART_SHIM_SRC" ]] || [[ -z "$CUDA_DRIVER_SHIM_SRC" ]]; } \
-    && [[ "$NO_BUILD_AGENT" != "1" && "$(uname -s)" == "Linux" && "$(uname -m)" == "$ALPINE_ARCH" ]] \
-    && command -v cargo &> /dev/null; then
-    echo "Building CUDA guest shims (native gnu target)..."
-    if cargo build --release -p smolvm-cudart-shim -p smolvm-cuda-shim -p smolvm-nvml-shim \
-        --manifest-path "$PROJECT_ROOT/Cargo.toml"; then
-        CUDART_SHIM_SRC="${CUDART_SHIM_SRC:-$PROJECT_ROOT/target/release/libcudart.so}"
-        CUDA_DRIVER_SHIM_SRC="${CUDA_DRIVER_SHIM_SRC:-$PROJECT_ROOT/target/release/libcuda.so}"
-        NVML_SHIM_SRC="${NVML_SHIM_SRC:-$PROJECT_ROOT/target/release/libnvidia_ml.so}"
-    else
-        echo "CUDA guest shim build failed — rootfs ships without auto-staging"
-    fi
-fi
-
-if [[ -n "$CUDART_SHIM_SRC" && -f "$CUDART_SHIM_SRC" \
-      && -n "$CUDA_DRIVER_SHIM_SRC" && -f "$CUDA_DRIVER_SHIM_SRC" ]]; then
-    echo "Installing CUDA guest shims..."
-    mkdir -p "$OUTPUT_DIR/usr/local/lib/smolvm-cuda"
-    cp "$CUDART_SHIM_SRC" "$OUTPUT_DIR/usr/local/lib/smolvm-cuda/libcudart-shim.so"
-    cp "$CUDA_DRIVER_SHIM_SRC" "$OUTPUT_DIR/usr/local/lib/smolvm-cuda/libcuda.so.1"
-    # Unversioned linker ("dev") names next to the sonames. Code that *links*
-    # against CUDA at runtime — Triton's JIT compiles cuda_utils with
-    # `gcc … -lcuda`, taking its -L from LD_LIBRARY_PATH, which the shim dir
-    # rides — needs `libcuda.so`; ld does not accept `libcuda.so.1`. Without
-    # these, torch.compile/Triton dies inside the guest with an opaque gcc
-    # failure and users hand-symlink the shim to fix it.
-    ln -sf libcuda.so.1 "$OUTPUT_DIR/usr/local/lib/smolvm-cuda/libcuda.so"
-    ln -sf libcudart-shim.so "$OUTPUT_DIR/usr/local/lib/smolvm-cuda/libcudart.so"
-    # Dynamic CUDA applications carry versioned DT_NEEDED entries. PyTorch's
-    # wheel-local copies are covered by per-file bind mounts, but an ordinary
-    # nvcc binary expects the matching soname to exist directly on
-    # LD_LIBRARY_PATH. Route every runtime/library ABI the shim advertises to
-    # the same implementation so those binaries start without manual links.
-    for soname in \
-        libcudart.so.13 libcublas.so.13 libcublasLt.so.13 \
-        libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcudnn.so.9 \
-        libcudart.so.11.0 libcublas.so.11 libcublasLt.so.11 libcudnn.so.8; do
-        ln -sf libcudart-shim.so "$OUTPUT_DIR/usr/local/lib/smolvm-cuda/$soname"
-    done
-    # NVML drop-in: frameworks (vLLM) detect the GPU through NVML, not the CUDA
-    # driver — the shim dir rides LD_LIBRARY_PATH, so the plain-soname dlopen of
-    # libnvidia-ml.so.1 resolves here. Best-effort: absent on non-Linux builds.
-    if [[ -n "${NVML_SHIM_SRC:-}" && -f "$NVML_SHIM_SRC" ]]; then
-        cp "$NVML_SHIM_SRC" "$OUTPUT_DIR/usr/local/lib/smolvm-cuda/libnvidia-ml.so.1"
-    fi
-    echo "Installed CUDA guest shims"
-    # Stamp the shims' wire fingerprint into the rootfs so the host can flag a
-    # stale rootfs at boot (internal_boot's warn_if_stale_cuda_shim) instead of
-    # leaving the user with an opaque cuInit failure. Works for both the prebuilt
-    # (release) and native-build paths. Read it from the guest runner (built from
-    # the same smolvm-cuda source as the shims, so the same PROTO_HASH); fall back
-    # to a quick native build of that same binary when cargo is available.
-    PROTO_HASH=""
-    if [[ -n "${CUDA_GUEST_BINARY:-}" && -x "${CUDA_GUEST_BINARY:-}" ]]; then
-        PROTO_HASH="$("$CUDA_GUEST_BINARY" --proto-hash 2>/dev/null || true)"
-    fi
-    if [[ -z "$PROTO_HASH" ]] && command -v cargo &> /dev/null; then
-        PROTO_HASH="$(cargo run --release -q -p smolvm-cuda-guest \
-            --manifest-path "$PROJECT_ROOT/Cargo.toml" -- --proto-hash 2>/dev/null || true)"
-    fi
-    if [[ -n "$PROTO_HASH" ]]; then
-        printf '%s\n' "$PROTO_HASH" > "$OUTPUT_DIR/usr/local/lib/smolvm-cuda/proto-hash"
-        echo "Stamped CUDA shim proto-hash: $PROTO_HASH"
-    else
-        echo "Could not determine CUDA proto-hash — rootfs left unstamped (boot check skips)"
-    fi
-else
-    echo "Skipping CUDA guest shims (no prebuilt paths, cross-arch, or no cargo) — auto-staging disabled in this rootfs"
 fi
 
 # Vulkan (Venus) guest driver bundle: the patched Mesa virtio ICD plus its

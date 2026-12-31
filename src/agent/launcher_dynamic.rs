@@ -73,11 +73,6 @@ pub struct PackedLaunchConfig<'a> {
     /// Path to redirect VM console output (prevents libkrun from putting
     /// the inherited terminal into raw mode).
     pub console_log: PathBuf,
-    /// Host CUDA-over-vsock server socket. When set, the guest's CUDA client
-    /// (vsock port [`ports::CUDA`]) is bridged to this AF_UNIX path, where a
-    /// `cuda_host` server loaded the real driver. Mirrors the non-packed
-    /// launcher's `cuda_socket`.
-    pub cuda_socket: Option<&'a Path>,
     /// Host SSH-agent socket bridged into the guest via the SSH-agent vsock
     /// service. The guest agent activates its side through `SMOLVM_SSH_AGENT`.
     pub ssh_agent_socket: Option<&'a Path>,
@@ -735,7 +730,6 @@ pub fn launch_agent_vm_dynamic(
         super::ssh_agent_filter::guard(config.ssh_agent_socket, config.vsock_socket);
     let vsock_inputs = vsock_service::VsockServiceInputs {
         ssh_agent_socket: ssh_agent_socket.as_deref(),
-        cuda_socket: config.cuda_socket,
         docker_socket: None,
         port_forward_socket: None,
         auto_ports_socket: None,
@@ -865,13 +859,6 @@ pub fn launch_agent_vm_dynamic(
         }
     }
 
-    if let Ok(pool_size) = std::env::var(guest_env::CUDA_FORK_POOL_SIZE) {
-        env_strings.push(cstr(&format!(
-            "{}={pool_size}",
-            guest_env::CUDA_FORK_POOL_SIZE
-        )));
-    }
-
     if std::env::var(guest_env::FORKABLE).as_deref() == Ok(guest_env::VALUE_ON) {
         env_strings.push(cstr(&format!(
             "{}={}",
@@ -981,7 +968,7 @@ pub fn launch_agent_vm_dynamic(
             "mount path contains null byte"
         );
 
-        let dax_window = super::virtiofs::user_mount_dax_window(Path::new(&mount.guest_path));
+        let dax_window = super::virtiofs::user_mount_dax_window();
         // A watched share keeps missing names for a second (see the mount
         // loop in `launcher.rs`); needs krun_add_virtiofs4.
         let negative_entries = !mount.staged && super::fsnotify_watch::watching_enabled();

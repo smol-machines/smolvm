@@ -1,6 +1,6 @@
 [package]
 name = "smolvm-agent"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 edition = "2021"
 description = "Guest agent for smolvm VMs (handles OCI operations and command execution)"
 license = "Apache-2.0"
@@ -11,12 +11,12 @@ name = "smolvm-agent"
 path = "src/main.rs"
 
 [dependencies]
-smolvm-protocol = { path = "../smolvm-protocol", version = "1.6.1" }
+smolvm-protocol = { path = "../smolvm-protocol", version = "1.46.6-nvidia.1" }
 # Shared, pure-Rust OCI layer extraction (decompress + untar + whiteout→overlay
 # translation). The single implementation this guest and the host image cache
 # both call. Dependency-light + no C-linked crate so it links under musl.
-smolvm-s3fs = { path = "../smolvm-s3fs", version = "1.10.0" }
-smolvm-oci-layer = { path = "../smolvm-oci-layer", version = "1.7.2" }
+smolvm-s3fs = { path = "../smolvm-s3fs", version = "1.46.6-nvidia.1" }
+smolvm-oci-layer = { path = "../smolvm-oci-layer", version = "1.46.6-nvidia.1" }
 # Requests for account filesystems. The same client smolvm-s3fs uses.
 ureq = { version = "2", default-features = false, features = ["tls"] }
 serde = { workspace = true }

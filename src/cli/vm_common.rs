@@ -1960,6 +1960,24 @@ fn start_vm_named_locked(
         }
     }
 
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    let device = if record.has_virtual_nvidia_device() {
+        if from_snapshot
+            || fork.forkable
+            || fork.snapshot_dir.is_some()
+            || fork.pool_size.is_some()
+            || fork.vram_limit_mib.is_some()
+            || no_workload
+        {
+            return Err(Error::config(
+                "--cuda",
+                "a virtual GPU requires a normal start with the saved workload and memory budget",
+            ));
+        }
+        Some(super::cuda_device::restart(&record)?)
+    } else {
+        None
+    };
     if record.external_interceptor_required && external_interceptor.is_none() {
         return Err(Error::config(
             "egress interceptor",
@@ -2061,6 +2079,14 @@ fn start_vm_named_locked(
     // Start agent VM
     let manager = AgentManager::for_vm_record(&record)
         .map_err(|e| Error::agent("create agent manager", e.to_string()))?;
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    let manager = {
+        let mut manager = manager;
+        if let Some((bundle, gib)) = device {
+            manager.set_detached_gpu(bundle, gib);
+        }
+        manager
+    };
 
     let mount_info = if !mounts.is_empty() {
         format!(" with {} mount(s)", mounts.len())
@@ -3681,7 +3707,7 @@ pub fn machine_status_json(name: &str, record: &VmRecord) -> serde_json::Value {
         "detached": record.detached,
         "gpu": record.gpu.unwrap_or(false),
         "gpu_vram_mib": record.gpu_vram_mib,
-        "cuda": record.cuda,
+        "cuda": record.cuda_configured(),
         "branchable": branchable,
         "forkable": branchable,
         "parent_machine": record.golden,
@@ -3942,6 +3968,9 @@ pub fn list_vms(verbose: bool, json: bool, quiet: bool) -> smolvm::Result<()> {
                         Some(vram) => println!("  GPU: enabled ({} MiB VRAM)", vram),
                         None => println!("  GPU: enabled"),
                     }
+                }
+                if record.has_virtual_nvidia_device() {
+                    println!("  CUDA: virtual NVIDIA device");
                 }
                 if smolvm::agent::branchable_now(record, &actual_state) {
                     println!("  Branchable: enabled");
@@ -5531,6 +5560,17 @@ mod status_dns_tests {
                 {"host":8080, "guest":53, "protocol":"udp"},
             ])
         );
+    }
+
+    #[test]
+    fn status_json_reports_virtual_cuda() {
+        let mut record = VmRecord::new("device".into(), 2, 2048, vec![], vec![], false);
+        assert_eq!(machine_status_json("device", &record)["cuda"], false);
+        record
+            .mounts
+            .push(("/bundle/guest".into(), "/opt/smolvm-nvidia".into(), true));
+        assert_eq!(machine_status_json("device", &record)["cuda"], true);
+        assert!(!record.cuda);
     }
 
     // Credential bindings show by name, variable and hosts, so a client of the

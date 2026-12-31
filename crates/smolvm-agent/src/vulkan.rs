@@ -7,8 +7,7 @@
 //! (16 KiB pages; needs the mesa-krunkit patch). The agent rootfs bundles the
 //! patched driver, its shared-library closure, and the Vulkan loader
 //! (`scripts/fetch-vulkan-guest-driver.sh`); this module bind-mounts the
-//! bundle into the container and points the Vulkan loader at it, mirroring
-//! [`crate::cuda`]'s shim staging.
+//! bundle into the container and points the Vulkan loader at it.
 //!
 //! Every gate degrades to a silent no-op, so behavior without the bundle (or
 //! on non-GPU VMs) is exactly today's.

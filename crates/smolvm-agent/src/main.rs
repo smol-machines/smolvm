@@ -110,7 +110,6 @@ mod container_stats;
 #[cfg(target_os = "linux")]
 mod controlled_exec;
 mod credentials;
-mod cuda;
 mod directory_write;
 mod dirwatch;
 mod disk_trim;
@@ -2640,7 +2639,7 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
         // A fork clone resumes this already-initialized agent with fresh
         // virtiofs devices. Repair hidden/stale boot mounts before replying to
         // even a Ping, so fork readiness cannot race the inherited workload's
-        // first access to a dead golden mount (notably /opt/smolvm-ring).
+        // first access to a dead golden mount.
         if let Err(error) = storage::repair_boot_volume_mounts() {
             warn!(%error, "failed to restore boot volume mounts");
             send_response(
@@ -5209,7 +5208,6 @@ fn build_oci_spec(
     publish_socket::inject_into_container(&mut spec);
     rosetta::inject_into_container(&mut spec);
     forkpoint::inject_into_container(&mut spec);
-    cuda::inject_into_container(&mut spec, rootfs_path);
     vulkan::inject_into_container(&mut spec, rootfs_path);
     credentials::inject_into_container(&mut spec, rootfs_path, mounts);
     Ok(spec)
@@ -6954,7 +6952,6 @@ fn spawn_interactive_command(
     publish_socket::inject_into_container(&mut spec);
     rosetta::inject_into_container(&mut spec);
     forkpoint::inject_into_container(&mut spec);
-    cuda::inject_into_container(&mut spec, rootfs_path);
     vulkan::inject_into_container(&mut spec, rootfs_path);
     credentials::inject_into_container(&mut spec, rootfs_path, mounts);
 
@@ -8511,11 +8508,8 @@ fn handle_run(
     let workload_user = machine_workload_user(persistent_overlay_id, workload_user);
     let workload_user = workload_user.as_deref();
 
-    // Host-injected boot mounts (including the implicit CUDA ring) must be
-    // present in ordinary non-interactive containers too. Interactive and
-    // detached paths already merge them; omitting them here creates a fresh
-    // post-fork overlay with a plain /opt/smolvm-ring directory, so mapped
-    // host allocations fall back or can hit the clone's stale golden mount.
+    // Reapply boot mounts inside the overlay, including the GPU driver
+    // bundle, just as the interactive and detached paths do.
     let mounts = storage::merged_with_boot_mounts(mounts);
     let mounts = &mounts[..];
 

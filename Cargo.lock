@@ -3954,8 +3954,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
+name = "smol-nvidia"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "smolfile"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "serde",
  "smolvm-protocol",
@@ -3966,7 +3975,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4017,10 +4026,10 @@ dependencies = [
  "serde_yaml",
  "sha1 0.10.6",
  "sha2 0.10.9",
+ "smol-nvidia",
  "smolfile",
  "smolvm-checkpoint",
  "smolvm-credentials",
- "smolvm-cuda",
  "smolvm-network",
  "smolvm-oci-layer",
  "smolvm-pack",
@@ -4051,7 +4060,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm-agent"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "flate2",
  "lazy_static",
@@ -4075,7 +4084,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm-checkpoint"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "hex",
  "libc",
@@ -4093,7 +4102,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm-credentials"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4123,47 +4132,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "smolvm-cuda"
-version = "1.40.12"
-dependencies = [
- "getrandom 0.3.4",
- "libc",
- "libloading",
-]
-
-[[package]]
-name = "smolvm-cuda-codegen"
-version = "1.40.12"
-
-[[package]]
-name = "smolvm-cuda-guest"
-version = "1.40.12"
-dependencies = [
- "smolvm-cuda",
- "vsock",
-]
-
-[[package]]
-name = "smolvm-cuda-shim"
-version = "1.40.12"
-dependencies = [
- "libc",
- "smolvm-cuda",
- "vsock",
-]
-
-[[package]]
-name = "smolvm-cudart-shim"
-version = "1.40.12"
-dependencies = [
- "libc",
- "smolvm-cuda",
- "vsock",
-]
-
-[[package]]
 name = "smolvm-network"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "crossbeam-queue",
  "getrandom 0.3.4",
@@ -4180,15 +4150,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "smolvm-nvml-shim"
-version = "1.40.12"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "smolvm-oci-layer"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "flate2",
  "libc",
@@ -4201,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm-pack"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "crc32fast",
  "libc",
@@ -4221,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm-paths"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "dirs",
  "tempfile",
@@ -4229,7 +4192,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm-protocol"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4239,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm-registry"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "bytes",
  "filetime",
@@ -4265,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "smolvm-s3fs"
-version = "1.40.12"
+version = "1.46.6-nvidia.1"
 dependencies = [
  "hmac 0.12.1",
  "libc",

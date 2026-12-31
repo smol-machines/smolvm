@@ -1032,13 +1032,16 @@ pub struct RunCmd {
     #[arg(long, help_heading = "Security")]
     pub ssh_agent: bool,
 
-    /// Remote guest CUDA Driver-API calls to the host NVIDIA GPU over vsock
-    #[arg(long, help_heading = "Hardware")]
+    /// Grant a trusted image or Smolfile access to a virtual NVIDIA device on Linux x86-64.
+    #[arg(long, help_heading = "Hardware", hide = !cfg!(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64")))]
     pub cuda: bool,
 
-    /// Ask compatible CUDA frameworks to graph safe compiled regions.
-    /// Implies --cuda; arbitrary eager CUDA calls are not captured.
-    #[arg(long, help_heading = "Hardware")]
+    /// Device VRAM budget in MiB (1024 to 262144 in steps of 1024).
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    #[arg(long, value_name = "MIB", requires = "cuda", help_heading = "Hardware")]
+    pub cuda_vram_limit_mib: Option<u32>,
+
+    #[arg(long, hide = true)]
     pub auto_graph: bool,
 
     /// Expose the guest's Docker daemon socket to the host as a Unix socket
@@ -1996,6 +1999,20 @@ impl RunCmd {
         }
         let (params, cli_host_cidrs) = self.build_params(&vm_name)?;
 
+        let virtual_gpu = self.cuda;
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        let (params, cuda_device) = {
+            let mut params = params;
+            let device = super::cuda_device::prepare(&self, &mut params)?;
+            (params, device)
+        };
+
+        if params.cuda {
+            return Err(Error::config(
+                "--cuda",
+                "use a Linux x86-64 device build with machine run --cuda and a trusted image",
+            ));
+        }
         // A registry --image can name a smolmachine PACK artifact (e.g.
         // registry.smolmachines.com/library/alpine), whose single "layer" is a
         // full .smolmachine sidecar — not an OCI filesystem layer. The in-guest
@@ -2005,6 +2022,12 @@ impl RunCmd {
         // the normal in-guest pull.
         if let Some(img) = params.image.clone() {
             if let Some(sidecar) = smolvm::data::pack_ref::resolve_pack_ref_blocking(&img)? {
+                if virtual_gpu {
+                    return Err(Error::config(
+                        "--cuda",
+                        "virtual GPUs require an OCI image, not a packed machine",
+                    ));
+                }
                 if params
                     .credential_policy
                     .as_ref()
@@ -2101,7 +2124,8 @@ impl RunCmd {
         // A cached bake runs through the packed launcher, which cannot
         // substitute credentials or apply options `machine run --from` refuses,
         // so those runs take the direct path.
-        if !self.no_init_cache
+        if !virtual_gpu
+            && !self.no_init_cache
             && !self.detach
             && can_run_via_packed_launcher(
                 &params,
@@ -2290,11 +2314,15 @@ impl RunCmd {
         }
 
         let has_smolfile_command = !params.entrypoint.is_empty() || !params.cmd.is_empty();
+        // The virtual device can use a saved image's command. Check it
+        // after loading the image metadata, before falling back to a shell.
+        let defer_to_image = virtual_gpu;
         let (interactive, tty) = if !self.interactive
             && !self.tty
             && !self.detach
             && self.command.is_empty()
             && !has_smolfile_command
+            && !defer_to_image
         {
             return Err(smolvm::Error::config(
                 "machine run",
@@ -2367,7 +2395,7 @@ impl RunCmd {
             gpu: self.gpu || params.gpu,
             nested_virt: self.nested_virt,
             gpu_vram_mib: self.gpu_vram_mib.or(params.gpu_vram_mib),
-            cuda: self.cuda || params.cuda,
+            cuda: params.cuda,
             rosetta: self.rosetta || params.rosetta,
             no_workspace: self.no_workspace,
             storage_gib: params.storage_gb,
@@ -2512,6 +2540,15 @@ impl RunCmd {
         let manager =
             AgentManager::for_vm_with_sizes(&vm_name, params.storage_gb, params.overlay_gb)
                 .map_err(|e| Error::agent("create agent manager", e.to_string()))?;
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        let (manager, gpu_broker) = {
+            let mut manager = manager;
+            let broker = match &cuda_device {
+                Some(device) => device.attach(&mut manager, self.detach)?,
+                None => None,
+            };
+            (manager, broker)
+        };
 
         if self.detach {
             eprintln!("Starting persistent machine...");
@@ -2537,7 +2574,7 @@ impl RunCmd {
 
         let features = smolvm::agent::LaunchFeatures {
             ssh_agent_socket,
-            cuda: self.cuda || params.cuda,
+            cuda: params.cuda,
             expose_docker: self.docker_socket || params.docker_socket,
             auto_ports: params.auto_ports.clone(),
             dns_filter_hosts: params.dns_filter_hosts.clone(),
@@ -2742,6 +2779,12 @@ impl RunCmd {
             let mut cmd = info.entrypoint.clone();
             cmd.extend(info.cmd.clone());
             if cmd.is_empty() {
+                if defer_to_image && !interactive && !tty {
+                    return Err(Error::config(
+                        "machine run",
+                        "image has no entrypoint or command. Provide -- <command> or use -it",
+                    ));
+                }
                 if self.detach {
                     DEFAULT_IDLE_CMD.iter().map(|s| s.to_string()).collect()
                 } else {
@@ -2768,6 +2811,16 @@ impl RunCmd {
                 params.workdir.as_deref(),
                 params.user.as_deref(),
             );
+            // Wrap the resolved command so image ENTRYPOINT and CMD survive.
+            // The agent configures the device for the resolved workload user.
+            #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+            let command = if cuda_device.is_some() {
+                let mut argv = command;
+                argv.insert(0, "/opt/smolvm-nvidia/init".into());
+                argv
+            } else {
+                command
+            };
             // Credentials and endpoint come from the workload's own env, the
             // same place every AWS SDK reads them, so a remote volume needs no
             // configuration beyond the `-v` spec and the usual variables.
@@ -2832,6 +2885,14 @@ impl RunCmd {
                                 }
                                 r.entrypoint = Vec::new();
                                 r.cmd = command.clone();
+                                #[cfg(all(
+                                    feature = "cuda-device",
+                                    target_os = "linux",
+                                    target_arch = "x86_64"
+                                ))]
+                                if let Some(device) = &cuda_device {
+                                    r.cuda_vram_limit_mib = Some(u64::from(device.gib) * 1024);
+                                }
                                 o
                             }),
                         )
@@ -2927,6 +2988,16 @@ impl RunCmd {
                     }
                 }
 
+                #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+                if let Some(device) = gpu_broker {
+                    // Keep the broker alive until the VMM has stopped using its mappings.
+                    manager.stop()?;
+                    let result = device.finish();
+                    vm_common::deregister_ephemeral_vm(&vm_name);
+                    manager.cleanup_data_dir();
+                    result?;
+                    std::process::exit(exit_code);
+                }
                 // Ephemeral run — tear down VM and its data directory.
                 // Spawn a detached helper so the parent exits immediately after
                 // flushing output. Falls back to synchronous cleanup if spawn fails.
@@ -5695,6 +5766,22 @@ impl ExecCmd {
                 workdir.as_deref(),
                 user.as_deref(),
             );
+            // Exec enters through crun without inheriting PID 1's address
+            // layout. Apply the same device setup before each CUDA command.
+            let command = self.command.clone();
+            #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+            let command = if record.as_ref().is_some_and(|r| {
+                r.has_virtual_nvidia_device()
+                    && r.cmd
+                        .first()
+                        .is_some_and(|c| c == "/opt/smolvm-nvidia/init")
+            }) {
+                let mut argv = command;
+                argv.insert(0, "/opt/smolvm-nvidia/init".into());
+                argv
+            } else {
+                command
+            };
             // Image-based machine: exec inside the image's rootfs via crun.
             // Fork clones address the golden's inherited overlay; ordinary
             // machines use their own name.
@@ -5714,7 +5801,7 @@ impl ExecCmd {
             // user even when this exec runs as another (`--user`).
             let workload_user = record.as_ref().and_then(|r| r.user.clone());
             if self.detach {
-                let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+                let config = smolvm::agent::RunConfig::new(image, command)
                     .with_env(defaults.env)
                     .with_workdir(defaults.workdir)
                     .with_user(defaults.user)
@@ -5728,7 +5815,7 @@ impl ExecCmd {
                 return Ok(());
             }
             if self.interactive || self.tty {
-                let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+                let config = smolvm::agent::RunConfig::new(image, command)
                     .with_env(defaults.env.clone())
                     .with_workdir(defaults.workdir.clone())
                     .with_user(defaults.user.clone())
@@ -5743,7 +5830,7 @@ impl ExecCmd {
             }
 
             if self.stream {
-                let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+                let config = smolvm::agent::RunConfig::new(image, command)
                     .with_env(defaults.env.clone())
                     .with_workdir(defaults.workdir.clone())
                     .with_user(defaults.user.clone())
@@ -5759,7 +5846,7 @@ impl ExecCmd {
                 std::process::exit(printer.exit_code);
             }
 
-            let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+            let config = smolvm::agent::RunConfig::new(image, command)
                 .with_env(defaults.env)
                 .with_workdir(defaults.workdir)
                 .with_user(defaults.user)
@@ -6329,13 +6416,10 @@ pub struct CreateCmd {
     #[arg(long, value_name = "SECONDS", value_parser = parse_stop_timeout_arg)]
     pub stop_timeout: Option<u64>,
 
-    /// Remote guest CUDA Driver-API calls to the host NVIDIA GPU over vsock
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub cuda: bool,
 
-    /// Ask compatible CUDA frameworks to graph safe compiled regions.
-    /// Implies --cuda; arbitrary eager CUDA calls are not captured.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub auto_graph: bool,
 
     /// Expose the guest's Docker daemon socket to the host as a Unix socket
@@ -6498,6 +6582,12 @@ impl CreateCmd {
         mut self,
         _sizes: &std::collections::HashMap<String, u64>,
     ) -> smolvm::Result<smolvm::VmRecord> {
+        if self.cuda || self.auto_graph {
+            return Err(smolvm::Error::config(
+                "--cuda",
+                "use machine run --cuda --detach with a local image",
+            ));
+        }
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
@@ -6532,6 +6622,12 @@ impl CreateCmd {
             std::env::set_var("SMOLVM_MAX_IMAGE_BYTES", bytes.to_string());
         }
         let (image, spec, caller) = self.create_spec()?;
+        if spec.cuda {
+            return Err(smolvm::Error::config(
+                "--cuda",
+                "use machine run --cuda --detach with a local image",
+            ));
+        }
 
         // --from: a .smolmachine pack or a live checkpoint.
         if let Some(ref sidecar_path) = self.from {

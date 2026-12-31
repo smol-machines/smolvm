@@ -189,8 +189,7 @@ pub struct ResourceSpec {
     /// Enable GPU acceleration (Vulkan via virtio-gpu).
     #[serde(default)]
     pub gpu: Option<bool>,
-    /// Enable CUDA remoting (the guest sees the host NVIDIA GPU through the
-    /// bundled shims). Required on a golden that fork clones will train on.
+    /// Retired CUDA request flag. Virtual NVIDIA devices require a local launch.
     #[serde(default)]
     pub cuda: Option<bool>,
     /// Expose the host's virtualization extensions so the guest can run its own
@@ -1307,7 +1306,7 @@ pub struct CreateMachineRequest {
     /// Enable GPU acceleration (Vulkan via virtio-gpu).
     #[serde(default)]
     pub gpu: bool,
-    /// Enable CUDA remoting (host NVIDIA GPU via the bundled shims).
+    /// Legacy CUDA requests are rejected. The virtual device is local-only.
     #[serde(default)]
     pub cuda: bool,
     /// Expose the host's virtualization extensions so the guest can run its own
@@ -1322,8 +1321,7 @@ pub struct CreateMachineRequest {
     /// `--no-workspace`.
     #[serde(default)]
     pub no_workspace: bool,
-    /// Ask compatible CUDA frameworks to graph safe compiled regions.
-    /// Implies CUDA; arbitrary eager CUDA calls are not captured.
+    /// Legacy graph capture requests are rejected.
     #[serde(default)]
     pub auto_graph: bool,
     /// Workload entrypoint. With `cmd`, overrides the image's (or the
@@ -1704,7 +1702,7 @@ pub struct MachineInfo {
     pub network: bool,
     /// Whether Vulkan/graphics GPU acceleration is enabled for this machine.
     pub gpu: bool,
-    /// Whether transparent CUDA remoting is enabled for this machine.
+    /// Whether the machine was created with the retired CUDA backend.
     pub cuda: bool,
     /// Network backend the machine runs (`tsi` or `virtio-net`). Echoes back
     /// what `create` accepted; omitted when `create` left it unset (the
