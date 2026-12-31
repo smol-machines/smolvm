@@ -6319,11 +6319,26 @@ struct PreparedForkBoot {
 enum PreparedForkBootError {
     Launch(String),
     CloneIdentityRejuvenation(String),
+    /// The machine's own state refuses the branch (its disk is full).
+    Refused(String),
 }
 
 impl From<String> for PreparedForkBootError {
     fn from(message: String) -> Self {
         Self::Launch(message)
+    }
+}
+
+fn rejuvenation_boot_error(error: crate::Error) -> PreparedForkBootError {
+    match error {
+        crate::Error::Agent {
+            reason,
+            kind: crate::error::AgentErrorKind::Conflict,
+            ..
+        } => PreparedForkBootError::Refused(reason),
+        error => PreparedForkBootError::CloneIdentityRejuvenation(format!(
+            "clone identity rejuvenation failed: {error}"
+        )),
     }
 }
 
@@ -6333,6 +6348,7 @@ fn classify_prepared_fork_boot_error(error: PreparedForkBootError) -> ApiError {
         PreparedForkBootError::CloneIdentityRejuvenation(message) => {
             ApiError::CloneIdentityRejuvenationFailed(message)
         }
+        PreparedForkBootError::Refused(message) => ApiError::Conflict(message),
     }
 }
 
@@ -6435,11 +6451,7 @@ async fn boot_prepared_fork_inner(
             crate::agent::fork::rejuvenate_clone_with(&clone_b, &record, keep_machine_id),
             teardown,
         )
-        .map_err(|e| {
-            PreparedForkBootError::CloneIdentityRejuvenation(format!(
-                "clone identity rejuvenation failed: {e}"
-            ))
-        })?;
+        .map_err(rejuvenation_boot_error)?;
         // Per-fork parameters: same fail-closed contract — a clone that asked
         // for parameters but can't receive them must not be vended.
         crate::agent::fork::fail_closed_on_rejuvenation(
@@ -10153,6 +10165,12 @@ mod tests {
         assert!(matches!(
             classify_prepared_fork_boot_error(error),
             ApiError::CloneIdentityRejuvenationFailed(_)
+        ));
+        // A full disk is the machine owner's to fix: a 409, not our failure.
+        let full = crate::Error::agent_conflict("rejuvenate clone", "the machine's disk is full");
+        assert!(matches!(
+            classify_prepared_fork_boot_error(rejuvenation_boot_error(full)),
+            ApiError::Conflict(_)
         ));
     }
 
