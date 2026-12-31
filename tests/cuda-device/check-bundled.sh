@@ -38,6 +38,9 @@ cc -O2 -I"${CUDA_HOME:-/opt/cuda}/include" "$(dirname "$0")/process-memory.c" \
     -lcuda -l:libnvidia-ml.so.1 -o "$root/bin/process-memory"
 common+=(--cuda --cuda-vram-limit-mib 2048)
 machine run "${common[@]}" -- /bin/process-memory --two-gib
+# The driver's connections to an exited VM must not fail the machine.
+cc -O2 -I"${CUDA_HOME:-/opt/cuda}/include" "$(dirname "$0")/outlive.c" -lcuda -o "$root/bin/outlive"
+machine run "${common[@]}" -- /bin/outlive | grep -Fx 'left a GPU process running'
 if [[ $(nvidia-smi --query-gpu=driver_version --format=csv,noheader) == 620.* ]]; then
     cc -O2 -I"${CUDA_HOME:-/opt/cuda}/include" "$(dirname "$0")/checkpoint.c" \
         -lcuda -o "$root/bin/checkpoint"
