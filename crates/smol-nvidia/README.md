@@ -71,6 +71,11 @@ buffer can use the remaining pin budget. Every page counts toward the
 budget, including partial pages. Rebuild the guest kernel, broker and
 VMM together.
 
+Protocol 30 supports in-process CUDA checkpoint and restore on the tested
+R620 single-GPU profile. NVIDIA moves device allocations into guest RAM.
+The process must stay alive and have enough guest memory for the copy.
+Whole-machine pause, fork and migration remain unsupported with CUDA.
+
 Protocol 29 adds a driver profile for H100 SXM on R570. The broker selects
 the ABI at build time from the resolved host driver and checks the GPU
 model before accepting the R570 profile. Rebuild the broker, guest kernel
@@ -204,7 +209,7 @@ writes eight bytes and waits for the broker to return the same eight bytes.
 | Offset | Bytes (hex) | Meaning |
 | --- | --- | --- |
 | 0–3 | FF 53 4E 56 | Session marker and ASCII SNV |
-| 4 | 1D | Protocol version |
+| 4 | 1E | Protocol version |
 | 5 | 03 | Required features, bit 0 memory windows and bit 1 event streams |
 | 6–7 | 00 00 | Reserved |
 

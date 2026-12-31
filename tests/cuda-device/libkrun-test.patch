@@ -75,7 +75,7 @@
          kernel_cmdline.insert_str(DEFAULT_KERNEL_CMDLINE).unwrap();
      }
 +    if vm_resources.nvidia_bridge.is_some() {
-+        kernel_cmdline.insert_kernel_arg("smolnv.enabled=1")?;
++        kernel_cmdline.insert_kernel_args("smolnv.enabled=1 sysctl.vm.mmap_min_addr=65536")?;
 +    }
 
      // Apple silicon signs pointers with an implementation-defined algorithm

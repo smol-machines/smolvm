@@ -8,6 +8,11 @@ and has had no security review. Do not run untrusted tenants.
 The standard Linux x86-64 package shares one guest kernel between CPU and
 GPU machines. To test an unpacked distribution on a single-GPU host with
 CUDA development headers, run `bash tests/cuda-device/check-bundled.sh /path/to/package`.
+On R620 the test also checkpoints a CUDA process twice, first restoring
+immediately and then waiting four seconds before restore. It verifies 64 MiB
+per round and runs a kernel with the original handles inside the same process.
+This requires guest RAM for the checkpoint and does not save a VM image.
+
 The source-build instructions below are for device development.
 
 The guest kernel translates selected NVIDIA device requests into messages

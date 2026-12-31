@@ -54,6 +54,24 @@ int main(void) {
       device_window_size(SYSTEM_INDEX, 1) != 0x3800000 ||
       device_window_size(SYSTEM_INDEX, 0) != 0x2900000)
     return 1;
+  for (unsigned slot = CP_NOTIFY; slot < CP_END; ++slot) {
+    unsigned profile[32] = {0};
+    checkpoint_params(profile, 123, slot);
+    unsigned index = memory_window(slot);
+    if (profile[0] != 123 || profile[16] != window_size(index) ||
+        profile[7] != (slot == CP_SIGNAL ? 4U : 8U) ||
+        charged_slot(slot) != (slot == CP_FIFO || slot == CP_USERD) ||
+        window_flags(index) != (slot == CP_SIGNAL ? 0xc8000U : LOCAL_CPU_FLAGS))
+      return 1;
+    if (slot != CP_NOTIFY &&
+        (!checkpoint_range(checkpoint_base(slot), profile[16]) ||
+         checkpoint_range(checkpoint_base(slot), profile[16] + 4096) ||
+         checkpoint_range(checkpoint_base(slot) + 1, profile[16])))
+      return 1;
+  }
+  if (checkpoint_range(0, 4096) || checkpoint_range(0x10000, 4096) ||
+      checkpoint_range(0x100200000ULL, LOCAL_BYTES))
+    return 1;
   _Static_assert(PIN_RUN_BYTES == 13 &&
                  PIN_RUN_BYTES <= sizeof(((struct memory_box *)0)->request),
                  "compact pin frame");
@@ -116,7 +134,9 @@ int main(void) {
         slot_channel(slot) != i || slot_parent(slot) != group_for(i) ||
         slot_parent(slot + 1) != slot || slot_parent(slot + 2) != slot ||
         slot_context(slot) != i / CONTEXT_CHANNELS ||
-        slot_context(group_for(i)) != slot_context(slot) ||
+        (i % CONTEXT_CHANNELS == CHECKPOINT_CHANNEL
+             ? (group_for(i) != DEVICE_SLOT || notifier_buffer(i) != CP_NOTIFY)
+             : slot_context(group_for(i)) != slot_context(slot)) ||
         !notifier_slot(notifier_buffer(i)))
       return 1;
   }

@@ -337,7 +337,7 @@ struct device_objects {
   bool pin_read_only[PIN_COUNT];
   bool pooled[PIN_FIRST];
   bool imported[PIN_FIRST];
-  struct allocation *backing[PIN_FIRST];
+  struct allocation *backing[LOCAL_SLOTS];
   uint32_t exports[PIN_FIRST];
   uint32_t local[LOCAL_SLOTS];
   uint64_t bytes[LOCAL_SLOTS];
@@ -351,7 +351,7 @@ struct session {
   struct session *watch_owner;
   uint64_t generation, paired_generation, pending_generation, close_deadline;
   int watch_device;
-  bool pending, started;
+  bool pending, started, checkpoint_scheduled;
   unsigned char hello_bytes;
   unsigned long long semaphore[GPU_CONTEXTS];
   unsigned semaphore_lease[GPU_CONTEXTS];
@@ -491,8 +491,7 @@ static int prepare_window(struct window *windows, int ctl, int client,
   if (w->user_fd >= 0 || w->unmap.object || !object || !handles[SUBDEVICE_SLOT])
     return -1;
   int gpu =
-      open(index == SHARED_INDEX || window_kind(index) >= SYSTEM_INDEX ? "/dev/nvidiactl"
-                                                          : assigned.node,
+      open(control_window(index) ? "/dev/nvidiactl" : assigned.node,
            O_RDWR | O_CLOEXEC);
   if (gpu < 0)
     return -1;
@@ -956,6 +955,7 @@ static void drop_allocation(struct session *s, unsigned slot) {
   if (a)
     release_allocation(a);
   s->objects->backing[slot] = NULL;
+  if (slot >= PIN_FIRST) return;
   s->objects->exports[slot] = 0;
   s->objects->imported[slot] = false;
 }
@@ -963,9 +963,10 @@ static void drop_allocation(struct session *s, unsigned slot) {
 static void clear_local(struct session *s) {
   if (!s->objects)
     return;
+  s->checkpoint_scheduled = false;
   // Pin leases are indexed by local handles. Revoke before clearing them.
   release_pins(s);
-  for (int i = 0; i < PIN_FIRST; i++)
+  for (int i = 0; i < LOCAL_SLOTS; i++)
     if (s->objects->backing[i])
       drop_allocation(s, i);
   free(s->objects);
@@ -1218,7 +1219,7 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
         revoke_buffer(s->objects->pin_lease[slot - PIN_FIRST]);
       if (!req[3])
         s->objects->local[slot] = 0;
-      if (!req[3] && slot < PIN_FIRST)
+      if (!req[3] && charged_slot(slot))
         drop_allocation(s, slot);
       fprintf(stderr, "local release slot=%u status=%x\n", slot, req[3]);
       *result = req[3];
@@ -1231,7 +1232,7 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
       return -1;
     if (!bytes || bytes > MAX_DEVICE_BYTES)
       return -1;
-    if (slot < PIN_FIRST &&
+    if (charged_slot(slot) &&
         !device_capacity((bytes + LOCAL_BYTES - 1) & ~(LOCAL_BYTES - 1ULL))) {
       // Quota exhaustion is recoverable. Keep the session and all existing
       // allocations alive so the framework can release cached blocks.
@@ -1242,7 +1243,11 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
     if (s->objects->local[slot] || !s->handles[RESERVE_SLOT])
       return -1;
     uint32_t params[32] = {0};
-    if (tag == ALLOC_POOL && slot >= SYSTEM_SLOT) {
+    if (system_kind(slot) >= CP_NOTIFY) {
+      if (tag != ALLOC_LOCAL || hopper570 || slot >= CP_END)
+        return -1;
+      checkpoint_params(params, device, slot);
+    } else if (tag == ALLOC_POOL && slot >= SYSTEM_SLOT) {
       if (system_kind(slot) < CACHED_SLOT)
         return -1;
       system_params(params, s->root, AUX_SLOT + 1, hopper570);
@@ -1265,19 +1270,20 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
       uint32_t size, flags, status, pad;
     } req = {.client = s->root,
              .parent = device,
-             .cls = slot >= SYSTEM_SLOT ? 0x3e : 0x40,
+             .cls = charged_slot(slot) ? 0x40 : 0x3e,
              .args = (uintptr_t)params,
              .size = sizeof params};
     if (ioctl(fd, _IOWR('F', 0x2b, uint32_t[12]), &req) < 0)
       return -1;
     uint64_t actual = allocation_bytes(params + 16);
     if (!req.status) {
-      if (!actual || (slot < PIN_FIRST && !device_capacity(actual)))
+      if (!actual || (charged_slot(slot) && !device_capacity(actual)))
         return -1;
       s->objects->local[slot] = req.object;
       s->objects->bytes[slot] = actual;
-      if (slot < PIN_FIRST) {
-        s->objects->pooled[slot] = tag == ALLOC_POOL;
+      if (charged_slot(slot)) {
+        if (slot < PIN_FIRST)
+          s->objects->pooled[slot] = tag == ALLOC_POOL;
         retain_allocation(s, slot, NULL);
       }
     }
@@ -1330,6 +1336,10 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
           return -1;
         length = span.length;
       }
+      unsigned cp_base = checkpoint_base(slot);
+      if (cp_base ? (tag != RANGE_MAP || base != cp_base || length != checkpoint_bytes(slot))
+                  : base < (1ULL << 32))
+        return -1;
       bool pool = slot < PIN_FIRST && owner->objects->pooled[slot];
       unsigned next = position(&s->ranges, base + 1);
       if (!next || !length || base % 4096)
@@ -1359,7 +1369,12 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
       // rely on a later request to repeat the registration permission.
       bool read_only = tag == RANGE_MAP_READ_ONLY ||
                        (pinned_slot(slot) && owner->objects->pin_read_only[slot - PIN_FIRST]);
-      req.attributes[0].mapping = read_only ? UVM_MAPPING_READ_ONLY : 1;
+      if (cp_base) {
+        req.attributes[0].mapping = 2;
+        req.attributes[0].caching = slot == CP_SIGNAL ? 2 : 1;
+      } else {
+        req.attributes[0].mapping = read_only ? UVM_MAPPING_READ_ONLY : 1;
+      }
       if (system_kind(slot) == SYSTEM_SLOT && owner->windows[memory_window(slot)].installed)
         *(volatile uint8_t *)owner->windows[memory_window(slot)].user_ptr =
             owner->windows[memory_window(slot)].saved_byte;
@@ -1401,7 +1416,10 @@ static int memory_call(struct session *s, const uint8_t *request_bytes,
       if (dynamic >= GPU_CONTEXTS)
         return -1;
     }
-    if (base < (1ULL << 32) || base > (1ULL << 47) - length || base % 4096)
+    if ((base < (1ULL << 32) &&
+         (hopper570 || tag == DYNAMIC_RANGE ||
+          (tag == RANGE_CREATE && !checkpoint_range(base, length)))) ||
+        base > (1ULL << 47) - length || base % 4096)
       return -1;
     unsigned index = position(&s->ranges, base);
     bool existing = index < s->ranges.count && s->ranges.items[index].base == base;
@@ -1832,6 +1850,31 @@ done:
 // The broker serializes control requests and teardown. Discard the
 // candidate lists before either can change a root or UVM binding.
 static bool candidates_valid;
+static bool group_ready(struct session *s, int group) {
+  if (!s->windows || !s->handles[group])
+    return false;
+  for (int j = 0; j < opened; j++) {
+    struct session *uvm = &sessions[j];
+    if (!s->id || uvm->binding != s->id || uvm->uvm < 0)
+      continue;
+    int attached = 0, valid = 1;
+    for (int k = 0; k < CHANNEL_COUNT; k++) {
+      int slot = channel_slot(k);
+      if (group_for(k) != group || !s->handles[slot])
+        continue;
+      if (!s->handles[slot + (slot_kind(group) == GROUP_SLOT ? 1 : 2)] ||
+          uvm->registrations[k].root != s->root ||
+          uvm->registrations[k].channel != s->handles[slot] ||
+          !s->windows[memory_window(notifier_buffer(k))].installed)
+        valid = 0;
+      attached++;
+    }
+    if (attached && valid)
+      return true;
+  }
+  return false;
+}
+
 static int answer(struct session *s, int client, uint32_t *next_id) {
   candidates_valid = false;
   if (s->hello_bytes < sizeof smolnv_hello) {
@@ -2275,33 +2318,42 @@ static int answer(struct session *s, int client, uint32_t *next_id) {
   if ((tag == SCHEDULE_ON || tag == SCHEDULE_OFF) && *root) {
     uint8_t flags[3] = {tag == SCHEDULE_ON};
     uint16_t group;
-    if (recv(client, &group, 2, MSG_WAITALL) != 2 || group >= SLOT_COUNT ||
-        slot_kind(group) < GROUP_SLOT || slot_kind(group) > COPY_GROUP_C || !handles[group])
+    if (recv(client, &group, 2, MSG_WAITALL) != 2 || group >= SLOT_COUNT)
       return -1;
-    if (flags[0]) {
-      int ready = 0;
+    if (group == channel_slot(CHECKPOINT_CHANNEL)) {
+      if (hopper570 || !flags[0] || !handles[group] || !handles[group + 2] ||
+          !s->id || !s->windows || !s->windows[memory_window(CP_NOTIFY)].installed)
+        return -1;
       for (int j = 0; j < opened; j++) {
         struct session *uvm = &sessions[j];
-        if (!s->id || uvm->binding != s->id || uvm->uvm < 0)
+        if (uvm->binding != s->id || uvm->uvm < 0 ||
+            uvm->registrations[CHECKPOINT_CHANNEL].root != *root ||
+            uvm->registrations[CHECKPOINT_CHANNEL].channel != handles[group])
           continue;
-        int attached = 0, valid = 1;
-        for (int k = 0; k < CHANNEL_COUNT; k++) {
-          int slot = channel_slot(k);
-          if (group_for(k) != group || !handles[slot])
-            continue;
-          if (!handles[slot + (slot_kind(group) == GROUP_SLOT ? 1 : 2)] ||
-              uvm->registrations[k].root != *root ||
-              uvm->registrations[k].channel != handles[slot] ||
-              !s->windows[memory_window(notifier_buffer(k))].installed)
-            valid = 0;
-          attached++;
+        uint32_t status = object_control(fd, *root, handles[group], CHECKPOINT_SCHEDULE_CMD,
+                                         flags, sizeof flags) ? 0x56 : 0;
+        // The checkpoint driver submits with the channel ID directly. Fetch
+        // its actual notification token from RM, never from guest input.
+        uint32_t token;
+        if (!status && object_control(fd, *root, handles[group], WORK_TOKEN_CMD,
+                                      &token, sizeof token))
+          return -1;
+        if (!status) {
+          s->checkpoint_scheduled = true;
+          s->tokens[CHECKPOINT_CHANNEL] = token;
+          s->issued[CHECKPOINT_CHANNEL] = true;
+          s->scheduled[group] = true;
+          if (s->issued_end <= CHECKPOINT_CHANNEL)
+            s->issued_end = CHECKPOINT_CHANNEL + 1;
         }
-        if (attached && valid)
-          ready = 1;
+        return send(client, &status, 4, MSG_NOSIGNAL) == 4 ? 0 : -1;
       }
-      if (!ready)
-        return -1;
+      return -1;
     }
+    if (slot_kind(group) < GROUP_SLOT || slot_kind(group) > COPY_GROUP_C || !handles[group])
+      return -1;
+    if (flags[0] && !group_ready(s, group))
+      return -1;
     uint32_t status = object_control(fd, *root, handles[group], SCHEDULE_CMD,
                                      flags, hopper570 ? 2 : sizeof flags)
                           ? 0x56
@@ -2323,10 +2375,13 @@ static int answer(struct session *s, int client, uint32_t *next_id) {
   if ((tag >= MMAP_USER_WINDOW && tag <= UNMAP_USER_WINDOW) ||
       tag == UPDATE_USER_WINDOW) {
     uint16_t index;
-    if (!s->objects || recv(client, &index, 2, MSG_WAITALL) != 2 || index >= WINDOW_COUNT)
+    if (!s->windows || recv(client, &index, 2, MSG_WAITALL) != 2 || index >= WINDOW_COUNT)
+      return -1;
+    // The driver can release the root before the final mapping FD.
+    if (!s->objects && tag != CLOSE_USER_WINDOW)
       return -1;
     return window_request(s->windows, fd, client, *root, handles, tag, index,
-                          s->objects->local, hopper570);
+                          s->objects ? s->objects->local : NULL, hopper570);
   }
   uint32_t device = handles[DEVICE_SLOT], subdevice = handles[SUBDEVICE_SLOT];
   if (*root && ((handles[USER_SLOT] && tag == 0xb6) ||
@@ -2655,8 +2710,11 @@ static int answer(struct session *s, int client, uint32_t *next_id) {
         if (!handles[VA_SLOT])
           s->pending_generation = s->paired_generation = 0;
         for (int k = 0; k < CHANNEL_COUNT; k++) {
-          if (!handles[channel_slot(k)])
+          if (!handles[channel_slot(k)]) {
             s->issued[k] = false;
+            if (k == CHECKPOINT_CHANNEL)
+              s->scheduled[channel_slot(k)] = false;
+          }
           if (!handles[group_for(k)])
             s->scheduled[group_for(k)] = false;
         }
@@ -2692,7 +2750,12 @@ static int answer(struct session *s, int client, uint32_t *next_id) {
       params[4] = alloc_fd;
     }
     if (idx == EXCEPTION_SLOT) {
-      if (!handles[context_slot(ctx, COMPUTE_SLOT)] || !s->scheduled[context_slot(ctx, GROUP_SLOT)])
+      // R620 restore binds the exception object immediately before
+      // scheduling. Require the same registered channels as schedule.
+      int group = context_slot(ctx, GROUP_SLOT);
+      if (!handles[context_slot(ctx, COMPUTE_SLOT)] ||
+          (!s->scheduled[group] &&
+           (!s->checkpoint_scheduled || !group_ready(s, group))))
         return -1;
       params[1] = *root;
       params[2] = handles[context_slot(ctx, COMPUTE_SLOT)];
@@ -2752,7 +2815,34 @@ static int answer(struct session *s, int client, uint32_t *next_id) {
     }
     uint32_t parent = handles[slot_parent(slot)], size = class_bytes(idx, hopper570);
     struct channel_params channel = {0};
-    if (idx == CHANNEL_SLOT) {
+    if (ordinal % CONTEXT_CHANNELS == CHECKPOINT_CHANNEL &&
+        (ordinal != CHECKPOINT_CHANNEL || hopper570 || idx == COMPUTE_SLOT))
+      return -1;
+    if (idx == CHANNEL_SLOT && ordinal == CHECKPOINT_CHANNEL) {
+      if (!s->objects || !s->windows || !handles[VA_SLOT] ||
+          !s->windows[memory_window(CP_NOTIFY)].installed ||
+          !s->windows[memory_window(CP_USERD)].installed ||
+          !s->windows[memory_window(CP_FIFO)].installed)
+        return -1;
+      uint64_t base = 0;
+      for (int i = 0; i < opened; i++) {
+        struct session *binding = &sessions[i];
+        if (!s->id || binding->binding != s->id || binding->uvm < 0)
+          continue;
+        for (unsigned j = 0; j < binding->ranges.count; j++) {
+          struct interval *range = &binding->ranges.items[j];
+          if (!range->object || range->object != s->objects->local[CP_FIFO] ||
+              range->length != LOCAL_BYTES)
+            continue;
+          if (base) return -1;
+          base = range->base;
+        }
+      }
+      if (!base || !s->objects->local[CP_NOTIFY] || !s->objects->local[CP_USERD])
+        return -1;
+      checkpoint_channel(&channel, s->objects->local[CP_NOTIFY],
+                         s->objects->local[CP_USERD], handles[VA_SLOT], base);
+    } else if (idx == CHANNEL_SLOT) {
       if (!s->windows || !s->windows[memory_window(notifier_buffer(ordinal))].installed ||
           !s->windows[local_index(ctx) + 1].installed) {
         uint32_t rejected[2] = {0x56, 0};
@@ -3211,7 +3301,8 @@ static int notify_channel(uint32_t token, struct submission *batch) {
         k += CONTEXT_CHANNELS - 1;
         continue;
       }
-      if (!s->issued[k] || s->tokens[k] != token || !s->scheduled[group] ||
+      if (!s->issued[k] || s->tokens[k] != token ||
+          !s->scheduled[k == CHECKPOINT_CHANNEL ? slot : group] ||
           !s->handles[group] || !s->handles[slot] ||
           !s->handles[slot + (slot_kind(group) == GROUP_SLOT ? 1 : 2)] ||
           !s->windows[memory_window(notifier_buffer(k))].installed)

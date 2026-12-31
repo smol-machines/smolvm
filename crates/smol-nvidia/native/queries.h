@@ -1,7 +1,7 @@
 /* Private protocol over virtio-vsock. Byte fields avoid native struct padding.
  * Bump the version for any incompatible tag, payload or memory layout. */
 #define SMOLNV_PORT 7001
-#define SMOLNV_ABI 29
+#define SMOLNV_ABI 30
 #define GPU_CONTEXTS 24
 #define SELF_DEVICE 0x8cU
 #define SMOLNV_HELLO 0xff
@@ -48,6 +48,7 @@ static inline unsigned long long armed_channel(unsigned int token) {
 #define WORK_TOKEN_TAG 0xe6U
 #define CTX_BYTES_CMD 0x20801218U
 #define CTX_BYTES_TAG 0xe7U
+#define CHECKPOINT_SCHEDULE_CMD 0xa06f0103U
 #define SCHEDULE_CMD 0xa06c0101U
 #define EXCEPTION_MASK_CMD 0x83de0309U
 #define EXCEPTION_MASK_TAG 0xfeU
@@ -394,7 +395,29 @@ static inline int valid_pin_span(unsigned int slot, unsigned long long bytes,
 #define CACHED_SLOT (AUX_SLOT + 4)
 // Each CUDA context gets its own channel groups, FIFO and system buffers.
 // All contexts in a process share the RM client, VA space and device budget.
-#define CONTEXT_BUFFERS (AUX_SLOT + 8 - SYSTEM_SLOT)
+// R620 checkpointing uses a dedicated device-parented copy channel.
+// Keep its scratch buffers disjoint from ordinary CUDA and IPC allocations.
+#define CP_NOTIFY (AUX_SLOT + 8)
+#define CP_USERD (CP_NOTIFY + 1)
+#define CP_FIFO (CP_NOTIFY + 2)
+#define CP_COMMAND (CP_NOTIFY + 3)
+#define CP_SIGNAL (CP_NOTIFY + 4)
+#define CP_STAGING (CP_NOTIFY + 5)
+#define CP_METADATA (CP_NOTIFY + 7)
+#define CP_END (CP_NOTIFY + 9)
+#define CONTEXT_BUFFERS (CP_END - SYSTEM_SLOT)
+static inline int checkpoint_vram(unsigned slot) {
+  return slot == CP_USERD || slot == CP_FIFO;
+}
+static inline int charged_slot(unsigned slot) {
+  return slot < PIN_FIRST || checkpoint_vram(slot);
+}
+static inline unsigned checkpoint_bytes(unsigned slot) {
+  if (slot == CP_NOTIFY || slot == CP_SIGNAL) return 4096;
+  if (slot == CP_COMMAND) return 0x9000;
+  if (slot >= CP_METADATA) return 65536;
+  return LOCAL_BYTES;
+}
 #define LOCAL_SLOTS (SYSTEM_SLOT + GPU_CONTEXTS * CONTEXT_BUFFERS)
 static inline unsigned system_kind(unsigned slot) {
   return slot < SYSTEM_SLOT ? slot : SYSTEM_SLOT + (slot - SYSTEM_SLOT) % CONTEXT_BUFFERS;
@@ -404,7 +427,7 @@ static inline unsigned system_kind(unsigned slot) {
 #endif
 static inline int notifier_slot(unsigned int slot) {
   slot = system_kind(slot);
-  return slot >= NOTIFY_SLOT && slot < AUX_SLOT;
+  return (slot >= NOTIFY_SLOT && slot < AUX_SLOT) || slot == CP_NOTIFY;
 }
 #define EXCEPTION_MEMORY (AUX_SLOT + 3)
 #define EXCEPTION_BYTES 0x5eb010U
@@ -431,6 +454,33 @@ static inline void local_params(unsigned int *p, unsigned int owner) {
   p[6] = 0x18000000;
   p[16] = LOCAL_BYTES;
   p[18] = LOCAL_BYTES;
+}
+// The R620 checkpoint copy engine reserves these exact low GPU virtual
+// addresses. No arbitrary low mapping, pin or dynamic range is accepted.
+static inline unsigned checkpoint_base(unsigned slot) {
+  static const unsigned bases[] = {
+      0x200000, 0x400000, 0x11000, 0x1a000, 0x600000, 0x800000, 0x1b000, 0x2b000
+  };
+  return slot >= CP_USERD && slot < CP_END ? bases[slot - CP_USERD] : 0;
+}
+static inline int checkpoint_range(unsigned long long base, unsigned long long bytes) {
+  for (unsigned slot = CP_USERD; slot < CP_END; slot++)
+    if (base == checkpoint_base(slot) && bytes == checkpoint_bytes(slot))
+      return 1;
+  return 0;
+}
+static inline void checkpoint_params(unsigned *p, unsigned device, unsigned slot) {
+  if (checkpoint_vram(slot)) {
+    local_params(p, device);
+  } else {
+    p[0] = device;
+    p[1] = slot == CP_NOTIFY ? 13 : 0;
+    p[2] = 0xc001;
+    p[6] = slot == CP_COMMAND ? 0x5a000000 :
+           slot >= CP_METADATA ? 0x1a000000 : 0x3a000000;
+    p[16] = checkpoint_bytes(slot);
+  }
+  p[7] = slot == CP_SIGNAL ? 4 : 8;
 }
 #define REGISTER_VA_TAG 0x30U
 #define UNREGISTER_VA_TAG 0x3aU
@@ -513,6 +563,10 @@ static inline unsigned memory_window(unsigned slot) {
 static inline unsigned window_buffer(unsigned index) {
   return SYSTEM_SLOT + index - SYSTEM_INDEX - (index - LOCAL_INDEX) / CONTEXT_WINDOWS;
 }
+static inline int control_window(unsigned index) {
+  return index == SHARED_INDEX || (window_kind(index) >= SYSTEM_INDEX &&
+                                   !checkpoint_vram(window_buffer(index)));
+}
 #define USER_WINDOW_BYTES 65536U
 #define MMAP_USER_WINDOW 0xb7U
 #define UNMAP_USER_WINDOW 0xbaU
@@ -522,6 +576,8 @@ static inline unsigned window_buffer(unsigned index) {
 #define USER_TYPE_FLAGS 0x80002U
 static inline unsigned int window_size(int i) {
   i = window_kind(i);
+  if (i >= AUX_INDEX + 8)
+    return checkpoint_bytes(window_buffer(i));
   if (i == AUX_INDEX + 3)
     return EXCEPTION_PAGES;
   if (i >= AUX_INDEX)
@@ -547,7 +603,7 @@ static inline unsigned int map_request_bytes(int index, int r570) {
 }
 static inline unsigned int window_flags(int i) {
   i = window_kind(i);
-  if (i == AUX_INDEX)
+  if (i == AUX_INDEX || i == AUX_INDEX + 12)
     return 0xc8000U;
   if (i >= LOCAL_INDEX)
     return LOCAL_CPU_FLAGS;
@@ -584,7 +640,8 @@ enum rm_slot {
   COMPUTE_SLOT,
   COPY_SLOT,
   CLASS_COUNT,
-  CONTEXT_CHANNELS = 20,
+  CHECKPOINT_CHANNEL = 20,
+  CONTEXT_CHANNELS = 21,
   CHANNEL_COUNT = GPU_CONTEXTS * CONTEXT_CHANNELS,
   CHANNEL_STRIDE = CLASS_COUNT - CHANNEL_SLOT,
   CONTEXT_STRIDE = CHANNEL_SLOT - GROUP_SLOT + CONTEXT_CHANNELS * CHANNEL_STRIDE,
@@ -697,6 +754,8 @@ static inline int slot_channel(int slot) {
   return ctx * CONTEXT_CHANNELS + (slot - context_slot(ctx, CHANNEL_SLOT)) / CHANNEL_STRIDE;
 }
 static inline unsigned notifier_buffer(unsigned ordinal) {
+  if (ordinal % CONTEXT_CHANNELS == CHECKPOINT_CHANNEL)
+    return CP_NOTIFY;
   return NOTIFY_SLOT + ordinal / CONTEXT_CHANNELS * CONTEXT_BUFFERS +
          ordinal % CONTEXT_CHANNELS;
 }
@@ -713,6 +772,7 @@ static inline unsigned int event_index(int slot, int r570) {
 }
 static inline int group_for(unsigned ordinal) {
   unsigned n = ordinal % CONTEXT_CHANNELS;
+  if (n == CHECKPOINT_CHANNEL) return DEVICE_SLOT;
   return context_slot(ordinal / CONTEXT_CHANNELS,
                       n < 8 ? GROUP_SLOT : n < 12 ? COPY_GROUP_A : n < 16 ? COPY_GROUP_B : COPY_GROUP_C);
 }
@@ -721,6 +781,7 @@ static inline unsigned int group_engine(int slot, int r570) {
 }
 static inline unsigned int copy_engine(unsigned int ordinal, int r570) {
   ordinal %= CONTEXT_CHANNELS;
+  if (ordinal == CHECKPOINT_CHANNEL) return 4;
   return ordinal < 8 ? (unsigned)r570 : (r570 ? 2 : 4) + (ordinal - 8) / 4;
 }
 static inline int slot_parent(int slot) {
@@ -730,6 +791,15 @@ static inline int slot_parent(int slot) {
   if (p == CHANNEL_SLOT)
     return channel_slot(slot_channel(slot));
   return p < GROUP_SLOT ? p : context_slot(slot_context(slot), p);
+}
+static inline void checkpoint_channel(struct channel_params *p, unsigned notifier,
+                                      unsigned userd, unsigned va, unsigned long long fifo) {
+  p->error = notifier;
+  p->userd[0] = userd;
+  p->entries = 1024;
+  p->engine = 0xd;
+  p->va = va;
+  p->fifo = fifo;
 }
 static inline void channel_profile(struct channel_params *p,
                                    unsigned int notifier, unsigned int buffer,
