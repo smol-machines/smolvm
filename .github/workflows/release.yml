@@ -374,6 +374,16 @@ jobs:
           for lib in "$DIST_LIB"/lib*; do
             [[ -L "$lib" ]] && continue  # skip symlinks
             name=$(basename "$lib")
+            # This guest kernel is built above, with the NVIDIA driver the
+            # checked-in one lacks.
+            if [[ "${{ matrix.platform }}" == linux-x86_64 && "$name" == libkrunfw.so* ]]; then
+              if [[ "$(nm -D --defined-only "$lib" | grep -c ' krunfw_nvidia_abi$')" != 1 ]]; then
+                echo "ERROR: $name has no NVIDIA guest driver"
+                exit 1
+              fi
+              echo "OK: $name (built here)"
+              continue
+            fi
             src="${{ matrix.lib_dir }}/$name"
             if [[ -f "$src" ]]; then
               src_size=$(wc -c < "$src")
