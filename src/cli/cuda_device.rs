@@ -1,0 +1,148 @@
+//! Trusted local development only. The test VMM and broker share guest memory.
+use super::machine::RunCmd;
+use smol_nvidia::Broker;
+use smolvm::{Error, Result};
+use std::path::{Path, PathBuf};
+
+fn invalid(reason: &str) -> Error {
+    Error::config("--cuda", reason)
+}
+
+pub(super) struct Device {
+    bundle: PathBuf,
+    pub gib: u32,
+}
+
+impl Device {
+    pub fn attach(
+        &self,
+        manager: &mut smolvm::agent::AgentManager,
+        detached: bool,
+    ) -> Result<Option<Broker>> {
+        if detached {
+            manager.set_detached_gpu(self.bundle.clone(), self.gib);
+            return Ok(None);
+        }
+        let broker = Broker::start_with_device_limit(&self.bundle, self.gib)
+            .map_err(|e| invalid(&e.to_string()))?;
+        manager.set_test_gpu(&broker);
+        Ok(Some(broker))
+    }
+}
+
+fn configured_bundle() -> Result<PathBuf> {
+    if std::env::var_os("SMOLVM_BOOT_BINARY").is_some()
+        || std::env::var_os("SMOLNV_TEST_BRIDGE").is_some()
+        || std::env::var_os("SMOLNV_TEST_DISCOVERY").is_some()
+    {
+        return Err(invalid("conflicting virtual GPU boot configuration"));
+    }
+    let bundle = std::env::var_os("SMOLVM_CUDA_DEVICE_DIR")
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            invalid("device build requires a virtual GPU bundle in SMOLVM_CUDA_DEVICE_DIR")
+        })?;
+    let bundle = Path::new(&bundle)
+        .canonicalize()
+        .map_err(|e| invalid(&e.to_string()))?;
+    if !bundle.to_str().is_some_and(|s| !s.contains(':'))
+        || !bundle.join("broker").is_file()
+        || !bundle.join("guest/init").is_file()
+    {
+        return Err(invalid("invalid virtual GPU bundle"));
+    }
+    let dir = smolvm::agent::find_lib_dir().ok_or_else(|| {
+        invalid("set SMOLVM_LIB_DIR to the directory containing the NVIDIA-enabled libkrun and libkrunfw")
+    })?;
+    // SAFETY: use the same operator-selected host libraries as the VM launcher.
+    let runtime = unsafe { smolvm::agent::KrunFunctions::load(&dir) }.map_err(|e| invalid(&e))?;
+    runtime.ensure_nvidia_bridge().map_err(|e| invalid(&e))?;
+    Ok(bundle)
+}
+
+fn budget_gib(mib: u64) -> Result<u32> {
+    if !mib.is_multiple_of(1024) {
+        return Err(invalid("--cuda-vram-limit-mib must be a multiple of 1024"));
+    }
+    if !(1024..=u64::from(Broker::MAX_DEVICE_GIB) * 1024).contains(&mib) {
+        return Err(invalid("GPU allocation budget must be 1 to 256 GiB"));
+    }
+    Ok((mib / 1024) as u32)
+}
+
+/// Host executable selection always comes from the local operator. A
+/// persisted mount can constrain that selection, never supply it.
+pub(super) fn restart(record: &smolvm::config::VmRecord) -> Result<(PathBuf, u32)> {
+    let bundle = configured_bundle()?;
+    let mut mounts = record
+        .mounts
+        .iter()
+        .filter(|(_, target, _)| target == "/opt/smolvm-nvidia");
+    if !mounts
+        .next()
+        .is_some_and(|(host, _, ro)| *ro && Path::new(host) == bundle.join("guest"))
+        || mounts.next().is_some()
+    {
+        return Err(invalid(
+            "SMOLVM_CUDA_DEVICE_DIR must match the original driver bundle",
+        ));
+    }
+    if record.cuda
+        || record.image.is_none()
+        || !record.entrypoint.is_empty()
+        || record.cmd.first().map(String::as_str) != Some("/opt/smolvm-nvidia/init")
+        || record.cmd.len() < 2
+    {
+        return Err(invalid("incompatible saved virtual GPU workload"));
+    }
+    let mib = record
+        .cuda_vram_limit_mib
+        .ok_or_else(|| invalid("missing saved GPU memory budget"))?;
+    Ok((bundle, budget_gib(mib)?))
+}
+
+pub(super) fn prepare(
+    cmd: &RunCmd,
+    params: &mut super::vm_common::CreateVmParams,
+) -> Result<Option<Device>> {
+    if !cmd.cuda {
+        if params.cuda {
+            return Err(invalid(
+                "pass --cuda explicitly to grant this trusted workload GPU access",
+            ));
+        }
+        return Ok(None);
+    }
+    let bundle = configured_bundle()?;
+    if params.image.as_deref().is_none_or(|s| s.trim().is_empty())
+        || (cmd.detach
+            && !cmd
+                .name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty() && name != "default"))
+        || cmd.from.is_some()
+        || cmd.auto_graph
+        || params.gpu
+        || params.forkable
+        || params.cuda_fork_pool_size.is_some()
+        || params.cuda_vram_limit_mib.is_some()
+        || cmd.unprivileged
+        || !params.init.is_empty()
+        || (!cmd.detach && cmd.name.is_some())
+        || cmd
+            .mount_socket
+            .iter()
+            .chain(&params.volume)
+            .any(|s| s.contains(":/opt/smolvm-nvidia"))
+    {
+        return Err(invalid("virtual GPUs require a trusted image without init, branching or conflicting GPU options, and a new non-default --name for --detach"));
+    }
+    let gib = budget_gib(u64::from(cmd.cuda_vram_limit_mib.unwrap_or(6144)))?;
+    let guest = bundle.join("guest");
+    params
+        .volume
+        .push(format!("{}:/opt/smolvm-nvidia:ro", guest.display()));
+    params.cuda = false; // The device owns CUDA setup. Keep the legacy record flag clear.
+    super::vm_common::build_vm_record(params)?;
+    Ok(Some(Device { bundle, gib }))
+}

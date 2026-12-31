@@ -11,7 +11,7 @@ obvious assertion gives a false failure, the obvious reaper matches the wrong pr
 at all, and killing a wrapper around a run does not stop its machine. Anything that starts machines
 needs this more than it needs any single feature.
 
-The cleanup scripts of credentials, dev-env, docker-in-machine, gpu-cuda and install are this
+The cleanup scripts of credentials, dev-env, docker-in-machine and install are this
 packet's `scripts/cleanup.sh` with the `PACKET=` line changed; branch-and-checkpoint, local-api, pack
 and throwaway-machine build on it and add flags of their own.
 

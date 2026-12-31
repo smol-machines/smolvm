@@ -21,8 +21,6 @@
 pub mod admission;
 pub(crate) mod cache_base_budget;
 pub(crate) mod cache_base_fetch;
-#[cfg(target_os = "linux")]
-pub(crate) mod device_handoff;
 #[path = "errors.rs"]
 pub mod error;
 pub mod exec_sessions;
@@ -159,7 +157,6 @@ use state::ApiState;
         handlers::rollouts::get_executor,
         handlers::rollouts::delete_executor,
         handlers::rollouts::publish_policy,
-        handlers::rollouts::publish_device_policy,
         handlers::rollouts::retire_policy,
         handlers::rollouts::generate,
         handlers::rollouts::generate_batch,
@@ -214,7 +211,6 @@ use state::ApiState;
         types::ResizeForkPoolRequest,
         rollout::CreateRolloutExecutorRequest,
         rollout::PublishRolloutPolicyRequest,
-        rollout::PublishDeviceRolloutPolicyRequest,
         rollout::RolloutPrompt,
         rollout::RolloutSamplingParams,
         rollout::RolloutCohort,
@@ -617,10 +613,6 @@ pub fn create_router(state: Arc<ApiState>, cors_origins: Vec<String>) -> Router 
         .route("/{name}", get(handlers::rollouts::get_executor))
         .route("/{name}", delete(handlers::rollouts::delete_executor))
         .route("/{name}/policies", post(handlers::rollouts::publish_policy))
-        .route(
-            "/{name}/device-policies",
-            post(handlers::rollouts::publish_device_policy),
-        )
         .route(
             "/{name}/policies/{policy}/{version}",
             delete(handlers::rollouts::retire_policy),

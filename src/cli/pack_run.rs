@@ -424,15 +424,10 @@ pub struct PackRunCmd {
     #[arg(skip)]
     pub local_bake: bool,
 
-    /// Enable CUDA-over-vsock: run a host CUDA server and bridge the guest's
-    /// CUDA client to it. Also via `SMOLVM_CUDA=1`. A pack made with CUDA only
-    /// asks for it; the bridge opens when you pass this.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub cuda: bool,
 
-    /// Ask compatible CUDA frameworks to graph safe compiled regions.
-    /// Implies --cuda; arbitrary eager CUDA calls are not captured.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub auto_graph: bool,
 
     /// Egress policy already resolved by `machine run` when it serves a run
@@ -784,17 +779,12 @@ impl PackRunCmd {
         let storage_path = runtime_dir.path().join("storage.ext4");
         let vsock_path = runtime_dir.path().join("agent.sock");
 
-        // CUDA-over-vsock: enabled by `--cuda` (or `--auto-graph`) or
-        // `SMOLVM_CUDA=1`. When on, the parent runs a host CUDA server on
-        // `cuda_sock` and the launcher bridges the guest's vsock CUDA port to it
-        // (the guest's LD_PRELOADed shims connect out). The manifest's own flag
-        // is only a request: whoever wrote the pack does not decide that this
-        // host's CUDA service is reachable from its guest.
-        let cuda_enabled = self.cuda || self.auto_graph || env_flag("SMOLVM_CUDA");
-        if manifest.cuda && !cuda_enabled {
-            eprintln!("note: this pack asks for CUDA; pass --cuda to give it the host's GPU");
+        if self.cuda || self.auto_graph || env_flag("SMOLVM_CUDA") || manifest.cuda {
+            return Err(smolvm::Error::config(
+                "--cuda",
+                "packed CUDA workloads are unsupported",
+            ));
         }
-        let cuda_sock = runtime_dir.path().join("cuda.sock");
 
         // Compute auto-sized storage before creating the disk so both the
         // disk file and VmResources use the same value.
@@ -848,7 +838,7 @@ impl PackRunCmd {
             switch: None,
             gpu: gpu_enabled,
             nested_virt: false,
-            cuda: cuda_enabled,
+            cuda: false,
             storage_gib,
             overlay_gib: self.overlay,
             block_io: self.block_io.unwrap_or_default(),
@@ -917,7 +907,6 @@ impl PackRunCmd {
         #[cfg(target_os = "linux")]
         let child_pid = {
             let vsock_path_clone = vsock_path.clone();
-            let cuda_sock_clone = cuda_sock.clone();
             let dns_filter_hosts = effective_dns_filter_hosts;
             smolvm::process::fork_session_leader(move || {
                 // A foreground run's VM ends with the CLI, however the CLI ends:
@@ -945,11 +934,6 @@ impl PackRunCmd {
                     overlay_path: overlay_runtime_path.as_deref(),
                     debug: self.debug,
                     console_log: console_log_path,
-                    cuda_socket: if cuda_enabled {
-                        Some(cuda_sock_clone.as_path())
-                    } else {
-                        None
-                    },
                     ssh_agent_socket: ssh_agent_socket.as_deref(),
                     dns_filter_hosts,
                 };
@@ -980,8 +964,7 @@ impl PackRunCmd {
             // These bindings are consumed by the Unix fork closure above; on
             // Windows the BootConfig carries the same data, so silence the
             // unused-variable warnings rather than reshape the surrounding code.
-            // `cuda_enabled`/`cuda_sock` drive the unix-only shared-daemon path.
-            let _ = (&packed_mounts, &port_mappings, cuda_enabled, &cuda_sock);
+            let _ = (&packed_mounts, &port_mappings);
 
             // The overlay file is always created on disk before this point
             // (`setup_vm_overlay`); fall back to the well-known runtime path when
@@ -1069,26 +1052,6 @@ impl PackRunCmd {
 
         if self.debug {
             eprintln!("debug: forked VM process with PID {}", child_pid);
-        }
-
-        // Start the host CUDA server in the parent (which owns the run's
-        // lifetime). The guest's LD_PRELOADed shims connect out to vsock port
-        // `ports::CUDA`, which the launcher (in the child) bridges to this
-        // AF_UNIX socket. Started after the fork so the child never inherits any
-        // CUDA-driver state, and before `wait_for_agent` so the socket is
-        // serving well before the guest workload dials in.
-        #[cfg(unix)]
-        if cuda_enabled {
-            match smolvm::cuda_host::start(&cuda_sock) {
-                Ok(()) => {
-                    if self.debug {
-                        eprintln!("debug: CUDA host serving {}", cuda_sock.display());
-                    }
-                }
-                Err(e) => {
-                    eprintln!("warning: failed to start CUDA host server: {e} — CUDA disabled");
-                }
-            }
         }
 
         // Guard ensures the VM child is terminated and runtime dir is
@@ -1727,9 +1690,7 @@ struct PackedRunArgs {
     #[arg(long = "block-io", value_enum)]
     block_io: Option<BlockIoEngine>,
 
-    /// Enable CUDA-over-vsock (also implied by the packed machine's manifest or
-    /// `SMOLVM_CUDA=1`).
-    #[arg(long)]
+    #[arg(long, hide = true)]
     cuda: bool,
 }
 
@@ -2081,6 +2042,12 @@ fn run_from_cache(
     args: PackedRunArgs,
     debug: bool,
 ) -> smolvm::Result<()> {
+    if args.cuda || manifest.cuda || env_flag("SMOLVM_CUDA") {
+        return Err(Error::config(
+            "--cuda",
+            "packed CUDA workloads are unsupported",
+        ));
+    }
     let rootfs_path = cache_dir.join("agent-rootfs");
     let lib_dir = resolve_lib_dir(cache_dir, debug, true)?;
     let layers_lease = extract::acquire_layers_lease(cache_dir, debug)
@@ -2162,7 +2129,7 @@ fn run_from_cache(
         switch: None,
         gpu: manifest.gpu,
         nested_virt: false,
-        cuda: manifest.cuda,
+        cuda: false,
         storage_gib,
         overlay_gib: args.overlay,
         block_io: args.block_io.unwrap_or_default(),
@@ -2231,9 +2198,6 @@ fn run_from_cache(
                 overlay_path: overlay_runtime_path.as_deref(),
                 debug,
                 console_log: console_log_path,
-                // CUDA-over-vsock for the persistent/daemon packed paths is not
-                // wired yet; the `run` path starts the host server.
-                cuda_socket: None,
                 ssh_agent_socket: ssh_agent_socket.as_deref(),
                 dns_filter_hosts,
             };
@@ -2618,6 +2582,12 @@ fn daemon_start(
 ) -> smolvm::Result<()> {
     let checksum = PackCache::for_mode(mode);
     let manifest = read_manifest_for_mode(mode)?;
+    if manifest.cuda {
+        return Err(Error::config(
+            "--cuda",
+            "packed CUDA workloads are unsupported",
+        ));
+    }
     if let PackCache::Executable(key) = checksum {
         let prior = daemon_dir(PackCache::Sidecar(key))?.join("storage.ext4");
         if prior
@@ -2734,7 +2704,7 @@ fn daemon_start(
         switch: None,
         gpu: manifest.gpu,
         nested_virt: false,
-        cuda: manifest.cuda,
+        cuda: false,
         storage_gib,
         overlay_gib: args.overlay,
         block_io: args.block_io.unwrap_or_default(),
@@ -2872,9 +2842,6 @@ fn daemon_start(
                 overlay_path: overlay_daemon_path.as_deref(),
                 debug,
                 console_log: console_log_path,
-                // CUDA-over-vsock for the persistent/daemon packed paths is not
-                // wired yet; the `run` path starts the host server.
-                cuda_socket: None,
                 ssh_agent_socket: ssh_agent_socket.as_deref(),
                 dns_filter_hosts,
             };

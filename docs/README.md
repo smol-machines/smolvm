@@ -33,7 +33,7 @@ for a record its own run left (teardown's SKILL.md has it).
 | [dev-env](dev-env/README.md) | a machine you come back to, and what survives a stop and start | [SKILL.md](dev-env/SKILL.md) |
 | [coding-agent](coding-agent/README.md) | a coding agent with full permissions inside a machine, the project mounted | [SKILL.md](coding-agent/SKILL.md) |
 | [docker-in-machine](docker-in-machine/README.md) | a Docker daemon inside a machine, for tools that call Docker themselves | [SKILL.md](docker-in-machine/SKILL.md) |
-| [gpu-cuda](gpu-cuda/README.md) | the guest's CUDA Driver API calls, and Runtime API calls through a `libcudart` shim, remoted to the host's NVIDIA GPU | [SKILL.md](gpu-cuda/SKILL.md) |
+| [gpu-cuda](gpu-cuda/README.md) | experimental NVIDIA device for trusted Linux x86-64 guests | [SKILL.md](gpu-cuda/SKILL.md) |
 | [install](install/README.md) | installing smolvm and proving the host can boot a microVM | [SKILL.md](install/SKILL.md) |
 | [local-api](local-api/README.md) | driving the machine lifecycle over the local HTTP API | [SKILL.md](local-api/SKILL.md) |
 | [pack](pack/README.md) | packing an image or a machine into a portable artifact | [SKILL.md](pack/SKILL.md) |
@@ -56,7 +56,7 @@ for a record its own run left (teardown's SKILL.md has it).
 | [incremental-checkpoints.md](incremental-checkpoints.md) | checkpoint stores, history, export and pruning |
 | [mac-to-linux.md](mac-to-linux.md) | moving a running machine from an arm64 Mac to arm64 Linux |
 | [pack-layer-ownership.md](pack-layer-ownership.md) | why a pack built before 1.8.1 loses its files' owners |
-| [gpu.md](gpu.md) | Vulkan through virtio-gpu, and CUDA API remoting |
+| [gpu.md](gpu.md) | Vulkan through virtio-gpu, and the experimental NVIDIA device |
 | [nested-virtualization.md](nested-virtualization.md) | running KVM, and so smolvm or QEMU, inside a machine |
 | [named-networks.md](named-networks.md) | machines that reach each other by IP on a shared named network |
 | [serial-devices.md](serial-devices.md) | a host serial device (USB-serial adapter, dev board) as `/dev/ttySMOL0` in a machine |

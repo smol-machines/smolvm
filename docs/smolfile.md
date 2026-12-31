@@ -131,6 +131,13 @@ Smolfile form of `machine start`'s `--branchable`, `--branch-pool-size` and
 `--cuda-vram-limit-mib`. A `[service]` table (`port`, `protocol`) is accepted as
 deployment metadata and does not change the machine.
 
+For the [virtual NVIDIA device](gpu.md#virtual-nvidia-device), run
+`smolvm machine run --cuda -s Smolfile` on the preview build. A trusted
+project can keep `cuda = true` in its Smolfile. The operator must still
+pass `--cuda` to grant GPU access. Use an image with dependencies already
+installed. The device does not support `init`, branching, or `gpu = true`
+alongside CUDA. Set the GPU budget with `--cuda-vram-limit-mib` on the CLI.
+
 ## User names and numeric IDs
 
 The Smolfile `user`, the image's `USER`, and `machine exec --user` resolve

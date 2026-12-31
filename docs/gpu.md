@@ -64,58 +64,90 @@ hardcoded path is wrong on the other arch.
 
 See [`examples/headless-browser/`](../examples/headless-browser/) for a working Chromium setup using ANGLE + Venus for hardware-accelerated WebGL inside a headless VM.
 
-## CUDA API Remoting
+## Virtual NVIDIA device
 
-`--gpu` and `--cuda` provide different interfaces. `--gpu` exposes Vulkan through virtio-gpu / Venus; it does not provide CUDA. `--cuda` enables CUDA API remoting: driverless guest shims forward CUDA calls over vsock to a host process, which executes them through the host's NVIDIA driver.
+On Linux x86-64 with KVM, the experimental [smol-nvidia device](../crates/smol-nvidia) runs NVIDIA userspace
+libraries inside a VM. A guest kernel driver forwards device requests to a
+broker dedicated to that VM. CUDA applications see NVIDIA character devices
+and use the stock driver ABI. Vulkan still uses `--gpu`.
 
-CUDA remoting requires an NVIDIA GPU and a working NVIDIA driver on the host (`libcuda.so.1` and a loaded kernel module); no CUDA toolkit is required on the host or in the guest. Enable it with `--cuda` on `machine run` or `machine create`, or `cuda = true` in a Smolfile. It is not GPU passthrough: the guest receives neither the physical device nor an NVIDIA driver.
+**Source preview for trusted workloads on a dedicated GPU.** The host
+driver processes GPU commands. Do not offer this build to untrusted tenants.
+The default build omits CUDA. This replaces the former CUDA shims, so
+operators using the old path should keep their existing runtime until
+they have tested the new one.
 
-Guest programs reach the GPU through drop-in libraries the release's agent
-rootfs bundles. With `--cuda` the guest agent bind-mounts them read-only at
-`/opt/smolvm-cuda` in the workload container and appends that directory to
-`LD_LIBRARY_PATH`, so `libcuda.so.1` resolves to the driver shim built from
-[`crates/smolvm-cuda-shim`](../crates/smolvm-cuda-shim) and unmodified
-Driver-API programs work with no code changes. The shim is glibc, so use a
-glibc image.
+Tested combinations are H100 SXM (PCI 2330) with 570.148.08 and RTX
+5070 Ti with 620.85.02. The launcher rejects driver branches other than
+R570 and R620, and R570 requires H100 SXM. Other cards and patch versions
+on these branches have not been qualified. The H100 guest reports the
+host ECC mode. CUDA multicast remains unsupported.
 
-Covered surface: init/device queries (name, attributes, uuid, total/free mem),
-contexts (incl. the primary-context flow the CUDA runtime uses), module
-load/unload (PTX, cubin, fatbin), mem alloc/free/HtoD/DtoH/DtoD/memset,
-kernel launch (param sizes come from the host via `cuFuncGetParamInfo`,
-CUDA 12.4+ drivers), streams, events, `cuGetProcAddress`. All work executes
-synchronously host-side; `*Async` calls complete before returning (permitted
-by the CUDA contract).
+1. Build the [guest kernel](../tests/cuda-device/README.md#reproduce) and
+   [matching VMM](../tests/cuda-device/README.md#test-shared-memory-inside-smolvm)
+   in a private runtime directory. Keep the same source revision for the
+   CLI, guest, VMM and broker.
+2. Set `SMOLVM_LIB_DIR` to that directory and `SMOLVM_AGENT_ROOTFS` to
+   the rebuilt agent rootfs. On a single-GPU test host with the
+   [build prerequisites](../tests/cuda-device/README.md#local-cli-integration),
+   run from the repository root as an unprivileged user.
 
-**The Runtime API goes through a second shim.** NVIDIA's own `libcudart`
-bootstraps through a private driver interface (`cuGetExportTable`) that a
-`libcuda` shim cannot provide, so
-[`crates/smolvm-cudart-shim`](../crates/smolvm-cudart-shim) replaces `libcudart`
-instead: it lowers each Runtime-API call to the public Driver API and remotes
-that. The bundled copy sits in the same directory under the `libcudart`,
-`libcublas`, `libcublasLt` and `libcudnn` sonames of CUDA 11, 12 and 13, and
-is bind-mounted over those libraries where a pip wheel installed them under
-`site-packages/nvidia/`, since programs such as PyTorch find them by RPATH
-ahead of `LD_LIBRARY_PATH`. Set `SMOLVM_CUDA_SHIM_TRACE=1` to log which
-driver entry points a program resolves through the shim.
+```bash
+cargo build --locked --release --features cuda-device --bin smolvm
+export SMOLVM="${CARGO_TARGET_DIR:-$PWD/target}/release/smolvm"
+export LD_LIBRARY_PATH="$SMOLVM_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export SMOLVM_CUDA_DEVICE_DIR="$(mktemp -d)/device"
+bash crates/smol-nvidia/build-device.sh "$SMOLVM_CUDA_DEVICE_DIR"
+```
 
-Without an NVIDIA driver the host serves a CPU-emulation backend (test-only:
-it knows the `vecadd` test kernel), so the transport stays testable anywhere.
-The [gpu-cuda packet](gpu-cuda/README.md) has the procedure and what tells that
-backend apart from a real GPU.
+The builder looks up `libcuda.so.1` in the system linker cache. Set
+`NVIDIA_DRIVER` to its absolute path for a nonstandard installation.
+The bundle contains host driver libraries. Keep it private to this host.
 
-Fork-heavy Linux hosts should use a kernel containing upstream KVM fix
-[`916b7f4`](https://github.com/torvalds/linux/commit/916b7f42b3b3b539a71c204a9b49fdc4ca92cd82).
-Affected kernels can intermittently report `ENOMEM` on the first `KVM_RUN` even
-with ample host memory; smolvm reduces exposure and replaces a failed worker,
-but the kernel update is the definitive fix.
+On a single-GPU host, run `bash tests/cuda-device/check-registry.sh` with
+`nvcc`, CUDA and NVML headers, and access to Docker Hub. It pulls a pinned
+NVIDIA image, checks a non-root 2 GiB workload, then runs kernels and
+graphs in a detached machine before and after restart. The extended
+`check-cli.sh` stress test requires the RTX test environment and R620
+telemetry headers.
 
-On Linux the guest and the host also share a directory of ring and pinned
-buffers (`/opt/smolvm-ring` in the guest). It is a tmpfs of the machine's own
-that holds at most 512 MiB, whatever the guest writes there, and is freed when
-the VMM exits. Making it takes root or unprivileged user namespaces; where the
-host allows neither, the directory is read-only and CUDA calls go over the
-slower socket transport.
+Use a trusted OCI registry reference (prefer a digest), local rootfs or
+Docker save archive with `-I`. Registry images use normal image staging.
+The CUDA path skips conversion to a packed machine even with `--oci-cache`.
+The image USER or an explicit `--user` selects the workload identity.
+For non-root users, rebuild the guest agent and the local driver bundle.
+On multi-GPU hosts, pass the selected card’s full GPU UUID as the second
+argument to `build-device.sh`. Each VM sees its one assigned GPU as `cuda:0`.
+New runs and restarts check the VMM and guest kernel protocol before
+starting the broker. If an older preview reports an incompatible guest
+kernel, rebuild the firmware and point `SMOLVM_LIB_DIR` at the new runtime.
+Each start also checks the bundle's recorded driver version against the host.
+After a host driver update, stop affected VMs and rebuild the bundle at
+the same path before restarting them.
 
-The VM boundary still isolates the workload's CPU, memory, and filesystem. GPU access is mediated by host processes and the shared host GPU, so GPU isolation remains process-level rather than a hardware or VM boundary. Do not treat CUDA remoting as a hardened multi-tenant GPU isolation boundary.
+For ONNX Runtime, install the matching CUDA runtime, cuBLAS and cuDNN
+in the workload image. The guest loads the NVIDIA driver from the
+read-only bundle. CUDA streams and cuDNN handles stay in the same
+process. The old daemon library overrides have no effect. See the
+[cuDNN stream check](../tests/cuda-device/README.md#onnx-runtime-image-inference).
 
-See [GPU access by API remoting: how a driverless microVM runs CUDA](https://smolmachines.com/engineering/gpu-over-vsock) for the design, trade-offs, and comparison with passthrough.
+To run a trusted project, use `smolvm machine run --cuda -s Smolfile`.
+The [Smolfile](smolfile.md) can supply the image, arguments, user,
+environment and mounts. GPU access requires the explicit CLI flag.
+
+The VM defaults to a 6 GiB GPU allocation budget. Set `--cuda-vram-limit-mib`
+to a multiple of 1024 between 1024 and 262144. This caps allocations without
+reserving physical memory. Leave room for the driver and other workloads.
+
+```bash
+"$SMOLVM" machine run --cuda -d --name inference --cuda-vram-limit-mib 8192 \
+    -I /absolute/path/to/rootfs -- /bin/your-server
+"$SMOLVM" machine exec --name inference -- nvidia-smi -L
+"$SMOLVM" machine stop --name inference
+"$SMOLVM" machine start --name inference
+"$SMOLVM" machine delete -f --name inference
+```
+
+A cold start recreates the GPU context and runs the saved command again.
+Save application state to disk before stopping. Live GPU checkpoint,
+pause, branching, CUDA packs and device tensor handoff are unsupported.

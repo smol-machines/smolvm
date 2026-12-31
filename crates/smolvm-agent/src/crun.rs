@@ -34,7 +34,7 @@ fn ensure_path_in_env(env: &[(String, String)]) -> Vec<(String, String)> {
 /// Compose the environment used for an exec that joins a workload container.
 ///
 /// Kept public within the agent so the restored-container namespace path and
-/// ordinary `crun exec` receive the same PATH, CUDA, and Vulkan additions.
+/// ordinary `crun exec` receive the same PATH and Vulkan additions.
 /// `container_id` identifies the container being joined: the Vulkan step only
 /// pins a driver the container can actually see, so it has to know which one.
 pub(crate) fn augmented_exec_env(
@@ -42,7 +42,7 @@ pub(crate) fn augmented_exec_env(
     container_id: &str,
 ) -> Vec<(String, String)> {
     crate::vulkan::augment_exec_env(
-        crate::cuda::augment_exec_env(crate::forkpoint::augment_exec_env(ensure_path_in_env(env))),
+        crate::forkpoint::augment_exec_env(ensure_path_in_env(env)),
         container_id,
     )
 }

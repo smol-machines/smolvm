@@ -219,6 +219,5 @@ Get-Content "$env:LOCALAPPDATA\smolvm\vms\<hash>\agent-console.log" -Tail 40
   `%LOCALAPPDATA%\smolvm-image-archives` appeared at that start.
 - **Path length was not a problem** in the paths this run exercised: a volume mount from a
   237-character directory worked and nothing broke approaching 260 characters.
-- **The rest of the platform picture**, in the `dev-env`, `local-api` and `gpu-cuda` packets.
-  `--net` gives a real `eth0` with inbound port-forwarding, and `--cuda` reaches a real NVIDIA
-  GPU. Vulkan (`--gpu`) is accepted and silently does nothing.
+- `--net` gives a real `eth0` with inbound port-forwarding. Windows does not support
+  Vulkan (`--gpu`) or NVIDIA (`--cuda`). See [platform limits](../../limitations.md).

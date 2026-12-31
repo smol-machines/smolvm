@@ -163,13 +163,13 @@ Platform Support
 | Linux aarch64 | aarch64 Linux | KVM (`/dev/kvm`) |
 | Windows x86_64 | x86_64 Linux | Windows Hypervisor Platform (WHP) enabled |
 
-Windows supports portable checkpoints, pause/resume, and branches with `--freeze-source`. Vulkan `--gpu` is unavailable there, and `--cuda` works; see [known limitations](docs/limitations.md).
+Windows supports portable checkpoints, pause/resume, and branches with `--freeze-source`. Windows supports neither Vulkan `--gpu` nor NVIDIA `--cuda`; see [known limitations](docs/limitations.md).
 
 More
 ----
 
 * [Kubernetes](docs/kubernetes.md): run pods as microVMs through a `RuntimeClass`.
-* [GPU and CUDA](docs/gpu.md): Vulkan via virtio-gpu / Venus, and CUDA API remoting.
+* [GPU and CUDA](docs/gpu.md): Vulkan via virtio-gpu / Venus, and the experimental Linux NVIDIA device.
 * [Named networks](docs/named-networks.md): machines that reach each other by IP.
 * [Nested virtualization](docs/nested-virtualization.md): run KVM, smolvm or QEMU inside a machine.
 * [Browser display](docs/browser-display.md): a machine's desktop in the browser, with keyboard and mouse.

@@ -13,6 +13,8 @@ mod fsnotify_watch;
 pub mod host_gpu;
 pub mod input;
 mod interactive_start;
+#[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod nvidia;
 pub use smolvm_protocol::interactive_control;
 mod krun;
 mod launcher;
@@ -110,7 +112,7 @@ pub use krun::{host_layers_supported, KrunFunctions};
 pub(crate) use launcher::reclaim_shared_pack_pointer;
 pub(crate) use launcher::shared_layers_populated;
 pub use launcher::{
-    create_disk_overlays, find_lib_dir, launch_agent_vm, validate_external_interceptor, CudaRing,
+    create_disk_overlays, find_lib_dir, launch_agent_vm, validate_external_interceptor,
     DiskOverlaySpec, LaunchConfig, LaunchFeatures, VmDisks,
 };
 #[cfg(unix)]
