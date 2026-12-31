@@ -111,10 +111,9 @@ static unsigned available(unsigned first, unsigned count) {
       return i;
   return 0;
 }
-static int publish_buffer(int fd, void *ptr, unsigned index,
-                          struct window_result *result, bool r570) {
-  if (index < LOCAL_INDEX || index > SEMAPHORE_WINDOW)
-    return -1;
+// A freshly resumed guest can pin RAM before publishing a device window.
+// Initialize the bridge at root creation so both paths have a mailbox.
+static int connect_bridge(void) {
   if (bridge_fd < 0) {
     struct pollfd p = {.fd = bridge_listener, .events = POLLIN};
     if (poll(&p, 1, 500) != 1)
@@ -135,6 +134,12 @@ static int publish_buffer(int fd, void *ptr, unsigned index,
     if (setup_notification())
       return -1;
   }
+  return 0;
+}
+static int publish_buffer(int fd, void *ptr, unsigned index,
+                          struct window_result *result, bool r570) {
+  if (index < LOCAL_INDEX || index > SEMAPHORE_WINDOW || bridge_fd < 0)
+    return -1;
   uint16_t lease = available(LOCAL_INDEX, BRIDGE_SLOTS);
   uint8_t kind = index == SEMAPHORE_WINDOW ? SEMAPHORE_INDEX : window_kind(index);
   if (r570 && kind == SYSTEM_INDEX) kind = R570_SYSTEM;
@@ -2921,6 +2926,7 @@ static int answer(struct session *s, int client, uint32_t *next_id) {
     return send(client, &request.status, 4, MSG_NOSIGNAL) == 4 ? 0 : -1;
   }
   if (tag == 'R' && !*root) {
+    if (bridge_listener >= 0 && connect_bridge()) return -1;
     // Roots and pinned buffers share a synthetic ID space. Never recycle
     // one, even when the same connection frees and reopens its root.
     if (*next_id >= 0x80000000U)

@@ -11,7 +11,9 @@ CUDA development headers, run `bash tests/cuda-device/check-bundled.sh /path/to/
 On R620 the test also checkpoints a CUDA process twice, first restoring
 immediately and then waiting four seconds before restore. It verifies 64 MiB
 per round and runs a kernel with the original handles inside the same process.
-This requires guest RAM for the checkpoint and does not save a VM image.
+A separate run pauses the whole VM between checkpoint and restore, then
+resumes it on the same host. It checks that live handles block pause and
+that resume requires explicit GPU access. Reserve guest RAM for the copy.
 
 The source-build instructions below are for device development.
 
@@ -651,8 +653,9 @@ read-only mount. Running `machine exec` needs no bundle setting.
 After the VMM exits, stop and delete wait up to three seconds for the
 detached broker to exit. A timeout keeps the broker identity for retry.
 A new start also checks it before acquiring a GPU. This requires a
-matching launcher and CLI. GPU memory does not survive a stop. Pause,
-checkpoint and branch are unsupported.
+matching launcher and CLI. GPU memory does not survive a stop.
+For cooperative pause on R620, see the smol-nvidia README. Branch and
+portable checkpoints remain unsupported.
 
 Rebuild the agent and driver bundle together for automatic CUDA JIT
 caching. The guest mounts a private directory from the machine's overlay

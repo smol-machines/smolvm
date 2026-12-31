@@ -33,6 +33,10 @@ pub struct RestoreOptions {
 /// does not replace its interceptor.
 #[derive(Clone, Debug, Default)]
 pub struct ResumeOptions {
+    /// Operator-selected local GPU bundle and VRAM limit in GiB. A saved
+    /// mount alone never grants GPU access or selects a host executable.
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    pub nvidia: Option<(std::path::PathBuf, u32)>,
     /// Let the resumed machine outlive this runtime handle.
     pub detached: bool,
     /// Resume only the pause identified by this retry key.
@@ -45,6 +49,33 @@ pub struct ResumeOptions {
 
 impl ResumeOptions {
     pub(crate) fn validate_for_record(&self, record: &crate::config::VmRecord) -> Result<()> {
+        #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+        match &self.nvidia {
+            Some((bundle, gib)) if record.has_virtual_nvidia_device() => {
+                let mut mounts = record
+                    .mounts
+                    .iter()
+                    .filter(|(_, path, _)| path == "/opt/smolvm-nvidia");
+                if !matches!(mounts.next(), Some((host, _, true)) if std::path::Path::new(host) == bundle.join("guest"))
+                    || mounts.next().is_some()
+                    || record.cuda_vram_limit_mib != Some(u64::from(*gib) * 1024)
+                {
+                    return Err(Error::config(
+                        "--cuda",
+                        "resume requires the original NVIDIA driver bundle and GPU memory budget",
+                    ));
+                }
+            }
+            None if !record.has_virtual_nvidia_device() => {}
+            _ => {
+                return Err(Error::config(
+                    "--cuda",
+                    "resume a paused CUDA machine with --cuda on its original host",
+                ))
+            }
+        }
+        #[cfg(not(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64")))]
+        record.require_snapshot_capable_device()?;
         if record.external_interceptor_required && self.external_interceptor.is_none() {
             return Err(Error::config(
                 "egress interceptor",
@@ -332,6 +363,11 @@ impl EmbeddedRuntime {
         self.with_name_lock(name, || {
             let _operation_lock = crate::agent::fork::lock_saved_execution(name)?;
             let mut record = control::get_record(&self.db, name)?;
+            #[cfg(not(all(
+                feature = "cuda-device",
+                target_os = "linux",
+                target_arch = "x86_64"
+            )))]
             record.require_snapshot_capable_device()?;
             if let Some(operation) = operation {
                 // A running machine with no saved execution has no pause in
@@ -2482,6 +2518,30 @@ pub fn runtime() -> Result<Arc<EmbeddedRuntime>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn cuda_snapshot_guard_requires_explicit_matching_grant() {
+        let mut vm = crate::config::VmRecord::new("gpu".into(), 2, 2048, vec![], vec![], false);
+        let grant = |bundle: &str, gib| ResumeOptions {
+            nvidia: Some((bundle.into(), gib)),
+            ..Default::default()
+        };
+        let options = grant("/bundle", 2);
+        assert!(options.validate_for_record(&vm).is_err());
+        vm.cuda_vram_limit_mib = Some(2048);
+        vm.mounts
+            .push(("/bundle/guest".into(), "/opt/smolvm-nvidia".into(), true));
+        assert!(ResumeOptions::default().validate_for_record(&vm).is_err());
+        assert!(grant("/other", 2).validate_for_record(&vm).is_err());
+        assert!(grant("/bundle", 4).validate_for_record(&vm).is_err());
+        options.validate_for_record(&vm).unwrap();
+        vm.mounts[0].2 = false;
+        assert!(options.validate_for_record(&vm).is_err());
+        vm.mounts[0].2 = true;
+        vm.mounts.push(vm.mounts[0].clone());
+        assert!(options.validate_for_record(&vm).is_err());
+    }
 
     #[test]
     fn resume_rejects_invalid_interception_before_changing_saved_execution() {

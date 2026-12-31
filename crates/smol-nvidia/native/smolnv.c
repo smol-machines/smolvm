@@ -185,7 +185,7 @@ struct session {
 	/* CUPTI opens a second discovery client on CUDA's control fd.
 	 * The owning session serializes both clients under its lock. */
 	struct session *discovery, *probe;
-	bool attached_probe, gpu_opened;
+	bool attached_probe, gpu_opened, checkpoint_copy;
 };
 /* NVIDIA 620 creates a channel group and its unnamed system buffers
  * on the same thread. Route those setup calls under the control lock.
@@ -382,15 +382,47 @@ fail:
 	kvfree(s);
 	return rc;
 }
+/* No live NVIDIA file may span a VM save. Signal before connecting,
+ * and after the final release (including FDs kept alive by mappings).
+ * Serialize transitions so concurrent opens cannot overtake a close. */
+static void __iomem *doorbell;
+static struct memory_lane_state {
+	struct mutex lock;
+	u64 owner, generation;
+	bool disabled;
+} memory_lanes[MEMORY_LANES];
+static DEFINE_SPINLOCK(smolnv_files_lock);
+static unsigned long device_files;
+static void device_busy(bool opening)
+{
+	spin_lock(&smolnv_files_lock);
+	if (opening) {
+		if (!device_files++)
+			writel(1, doorbell + 0xa0);
+	} else if (!--device_files) {
+		/* A new broker restarts its generation counter. With no open
+		 * files there are no lane users. Force the next pair to bind
+		 * on its socket before sending any memory doorbells. */
+		for (int i = 0; i < MEMORY_LANES; i++) {
+			memory_lanes[i].generation = 0;
+			memory_lanes[i].owner = 0;
+		}
+		writel(0, doorbell + 0xa0);
+	}
+	spin_unlock(&smolnv_files_lock);
+}
 static int nv_open(struct inode *node, struct file *file)
 {
 	struct session *s;
 	int rc;
 	if (iminor(node) != 0 && (imajor(node) != 195 || iminor(node) != 255))
 		return -ENODEV;
+	device_busy(true);
 	rc = open_session(&s, imajor(node) == 195 && known_layout());
-	if (rc)
+	if (rc) {
+		device_busy(false);
 		return rc;
+	}
 	if (!s->pending_connect && iminor(node) == 255 && current->mm)
 		select_layout();
 	file->private_data = s;
@@ -473,16 +505,11 @@ static int nv_release(struct inode *node, struct file *file)
 		fput(s->primary);
 	}
 	close_session(s);
+	device_busy(false);
 	return 0;
 }
-static void __iomem *doorbell;
 static u64 *counter;
 static bool counter_ready;
-static struct memory_lane_state {
-	struct mutex lock;
-	u64 owner, generation;
-	bool disabled;
-} memory_lanes[MEMORY_LANES];
 
 /* One outstanding request per slot. Never queue behind another worker, and
  * never retry on the socket once the broker could have taken the request. */
@@ -1321,6 +1348,34 @@ static bool map_flags_match(int index, u32 flags)
 	       (index < LOCAL_INDEX && flags == (expected | 0x40000U));
 }
 
+/* R620 leaves notifier VMAs behind after releasing the entire RM root.
+ * A fresh VMM cannot inherit their PFNs. Only retire the exact single-page
+ * mappings of this client, after the broker acknowledged revocation. */
+static void retire_notifiers(struct file *ctl, struct session *s)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (mmap_write_lock_killable(mm))
+		return;
+	for (int i = NOTIFY_SLOT; i < AUX_SLOT; i++) {
+		unsigned index = memory_window(i);
+		unsigned long addr = smp_load_acquire(&s->mapped[index]);
+		struct vm_area_struct *vma;
+		struct session *window;
+
+		if (!addr)
+			continue;
+		vma = vma_lookup(mm, addr);
+		if (!vma || vma->vm_start != addr || vma->vm_end != addr + PAGE_SIZE ||
+		    !vma->vm_file || vma->vm_file->f_op != &ops)
+			continue;
+		window = vma->vm_file->private_data;
+		if (window->primary == ctl && window->window && window->window_index == index)
+			do_munmap(mm, addr, PAGE_SIZE, NULL);
+	}
+	mmap_write_unlock(mm);
+}
+
 static int command(struct file *ctl, struct session *s, u32 op,
 		   void __user *arg)
 {
@@ -2069,6 +2124,10 @@ out_gpu:
 			return -EOPNOTSUPP;
 		if (fetch(s, 'F', &done, 1) || done != 1)
 			return -EIO;
+		if (s->checkpoint_copy) {
+			retire_notifiers(ctl, s);
+			s->checkpoint_copy = false;
+		}
 		drop_objects(s);
 		WRITE_ONCE(s->allocated, 0);
 		release_slots(s->handles, ROOT_SLOT);
@@ -2273,6 +2332,8 @@ out_gpu:
 				return -EINVAL;
 			if (exchange(s, req, sizeof req, &header[7], 4))
 				return -EIO;
+			if (!header[7])
+				s->checkpoint_copy = true;
 			return copy_to_user(arg, header, n) ? -EFAULT : 0;
 		}
 		if (header[2] == PREEMPT_CMD || header[2] == SCHEDULE_CMD) {

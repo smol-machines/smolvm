@@ -394,8 +394,9 @@ pub(crate) fn resume_vm(
     options: &super::ResumeOptions,
 ) -> Result<StartedVm> {
     let record = get_record(db, name)?;
-    let started = launch_from_record(
+    let started = launch_with_resume(
         &record,
+        Some(options),
         LaunchFeatures {
             resume_paused: true,
             // On Linux x86_64, restore with branchable RAM so libkrun can map the
@@ -457,6 +458,14 @@ pub(crate) struct StartedVm {
 /// Boot `record` with the given launch features and return a handle. Shared by
 /// the plain, forkable-golden, and fork-clone start paths so they can't drift.
 fn launch_from_record(record: &VmRecord, features: LaunchFeatures) -> Result<StartedVm> {
+    launch_with_resume(record, None, features)
+}
+
+fn launch_with_resume(
+    record: &VmRecord,
+    _resume: Option<&super::ResumeOptions>,
+    features: LaunchFeatures,
+) -> Result<StartedVm> {
     // Reconstruct host-backed image devices on every launch.  These devices are
     // part of the libkrun snapshot topology: omitting one while restoring a
     // local-image clone makes krun reject the otherwise-valid checkpoint with
@@ -494,6 +503,14 @@ fn launch_from_record(record: &VmRecord, features: LaunchFeatures) -> Result<Sta
     }
     .map_err(|e| Error::agent("create agent manager", e.to_string()))?;
 
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    let manager = {
+        let mut manager = manager;
+        if let Some((bundle, gib)) = _resume.and_then(|opts| opts.nvidia.as_ref()) {
+            manager.set_detached_gpu(bundle.clone(), *gib);
+        }
+        manager
+    };
     let restoring_checkpoint =
         crate::portable_checkpoint::pending_dir(&crate::agent::vm_data_dir(&record.name)).is_some();
     if restoring_checkpoint {

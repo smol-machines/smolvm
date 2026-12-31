@@ -2401,7 +2401,25 @@ fn validated_capture_source(
             ))
         }
     };
-    vm.require_snapshot_capable_device()?;
+    if cfg!(all(
+        feature = "cuda-device",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )) && stops
+        && host_mounts
+        && vm.has_virtual_nvidia_device()
+    {
+        // Only local stops can reattach the original device. Probe the live
+        // VMM too, since older versions lack the paused-vCPU boundary check.
+        let socket = crate::agent::fork::control_socket_path(name);
+        let reply = crate::agent::fork::control_socket_cmd(&socket, "NVIDIA_PAUSE_READY")?;
+        if reply.trim() != "OK idle" {
+            return Err(Error::agent_conflict("pause machine",
+                "virtual GPU busy or unsupported. Checkpoint CUDA in the guest and close all GPU handles before pausing"));
+        }
+    } else {
+        vm.require_snapshot_capable_device()?;
+    }
     validate_capture_profile_of(vm, host_mounts, stops)?;
 
     let control = crate::agent::fork::control_socket_path(name);
@@ -6965,6 +6983,7 @@ pub(crate) enum PausedExport {
 impl PausedExport {
     /// Caller holds the saved-execution and fork-source locks until all inputs are pinned.
     pub(crate) fn prepare(record: &VmRecord) -> Result<Self> {
+        record.require_snapshot_capable_device()?;
         if record.state != RecordState::Paused || record.is_process_alive() {
             return Err(Error::agent_conflict(
                 "download paused checkpoint",

@@ -1,7 +1,7 @@
 /* Private protocol over virtio-vsock. Byte fields avoid native struct padding.
  * Bump the version for any incompatible tag, payload or memory layout. */
 #define SMOLNV_PORT 7001
-#define SMOLNV_ABI 30
+#define SMOLNV_ABI 31
 #define GPU_CONTEXTS 24
 #define SELF_DEVICE 0x8cU
 #define SMOLNV_HELLO 0xff

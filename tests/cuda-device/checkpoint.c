@@ -1,4 +1,4 @@
-// Exercise CUDA's in-process checkpoint API. This is not a VM snapshot.
+// Verify CUDA handles and data across two checkpoints, optionally pausing the VM.
 #include <cuda.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,7 +22,21 @@ static const char ptx[] =
     ".reg .b64 p; .reg .b32 x; ld.param.u64 p, [addr];\n"
     "ld.global.u32 x, [p]; add.u32 x, x, 1; st.global.u32 [p], x; ret; }\n";
 
-int main(void) {
+// The host controls the pause test through a private, temporary mount.
+static int signal_and_wait(const char *signal, const char *gate) {
+  FILE *file = fopen(signal, "w");
+  if (!file || fclose(file))
+    return 1;
+  for (int i = 0; i < 1200; i++) {
+    if (!access(gate, F_OK))
+      return 0;
+    usleep(100000);
+  }
+  return 1;
+}
+
+int main(int argc, char **argv) {
+  int pause_vm = argc == 2 && !strcmp(argv[1], "--pause");
   const size_t bytes = 64U << 20;
   uint32_t *words = malloc(bytes);
   if (!words)
@@ -44,12 +58,17 @@ int main(void) {
       words[i] = (uint32_t)i * 2654435761U + round;
     CUDA(cuMemcpyHtoD(ptr, words, bytes));
     CUDA(cuCtxSynchronize());
+    if (pause_vm && round == 1 && signal_and_wait("/sync/live", "/sync/save"))
+      return 1;
     CUcheckpointLockArgs lock = {.timeoutMs = 3000};
     CUDA(cuCheckpointProcessLock(pid, &lock));
     CUDA(cuCheckpointProcessCheckpoint(pid, NULL));
     CUprocessState state;
     CUDA(cuCheckpointProcessGetState(pid, &state));
     if (state != CU_PROCESS_STATE_CHECKPOINTED)
+      return 1;
+    if (pause_vm && signal_and_wait(round == 1 ? "/sync/idle1" : "/sync/idle2",
+                                    round == 1 ? "/sync/resume1" : "/sync/resume2"))
       return 1;
     // R620 can omit the boost request after an idle checkpoint.
     if (round == 2)
@@ -76,5 +95,5 @@ int main(void) {
   CUDA(cuMemFree(ptr));
   CUDA(cuDevicePrimaryCtxRelease(0));
   free(words);
-  return 0;
+  return pause_vm && signal_and_wait("/sync/pass", "/sync/done");
 }
