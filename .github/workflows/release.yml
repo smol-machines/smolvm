@@ -28,8 +28,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# The bundles are built on our own runners: smol machines, which start from a
-# copy of the job's last one, and our Mac mini. Only runs of main write what a
+# The Linux and macOS bundles are built on our own runners: smol machines, which
+# start from a copy of the job's last one, and our Mac mini. Only runs of main write what a
 # tag's run starts from. When they are down, the repository variables
 # RELEASE_LINUX_RUNNER, RELEASE_LINUX_ARM64_RUNNER and RELEASE_MACOS_RUNNER
 # name others (ubuntu-24.04, ubuntu-24.04-arm, macos-15).
@@ -482,14 +482,12 @@ jobs:
   build-dist-windows:
     name: Build dist (windows-x86_64)
     needs: [build-agent, build-rootfs]
-    runs-on: ${{ vars.RELEASE_LINUX_RUNNER || 'smol' }}
+    # Linked with Ubuntu 24.04's binutils, which smol machines have, smolvm.exe
+    # crashes as it starts.
+    runs-on: ubuntu-26.04
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
     steps:
-      # A warm runner holds the last run's, owned by root.
-      - name: Remove the last run's rootfs
-        run: sudo rm -rf target/agent-rootfs dist
-
       - uses: actions/checkout@v6
         with:
           lfs: true
