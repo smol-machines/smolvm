@@ -158,6 +158,16 @@ impl Drop for CreationOwner {
 }
 
 impl CreationOwner {
+    /// The volumes cloned for a machine that was never published (a restore's
+    /// clones, a pack's copies), and the record of them. Their records live
+    /// beside the data directory, so removing it alone left the clones in the
+    /// store and the record to attach them to the next machine of this name.
+    /// A volume the machine was only given stays.
+    fn discard_volumes(&self) {
+        #[cfg(unix)]
+        crate::mighty_volume::discard_branch(&self.data_dir);
+    }
+
     fn cleanup_files(&self) -> Result<()> {
         self.db.check_creation_owner(&self.name, &self.token)?;
         if !self.db.dependent_clones(&self.name)?.is_empty() {
@@ -166,7 +176,12 @@ impl CreationOwner {
         let dir = &self.data_dir;
         let metadata = match dir.symlink_metadata() {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A caller that rolled back by removing the directory still
+                // leaves its volumes, recorded beside it.
+                self.discard_volumes();
+                return Ok(());
+            }
             Err(error) => return Err(error.into()),
         };
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -181,6 +196,7 @@ impl CreationOwner {
                     && std::fs::read_dir(dir)?.next().is_none() => {}
             _ => return Err(conflict("creation directory has no matching name binding")),
         }
+        self.discard_volumes();
         smolvm_pack::extract::force_detach_layers_volume(&dir.join("pack"));
         // not `std::fs::remove_dir_all`: that VMM chose the depth
         match crate::util::remove_dir_all_flat(dir) {

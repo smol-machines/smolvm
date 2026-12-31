@@ -518,6 +518,8 @@ fn restart_features(
     features.cuda_fork_pool_size = record.cuda_fork_pool_size;
     features.cuda_vram_limit_mib = record.cuda_vram_limit_mib;
     features.forkable = record.forkable_on_start();
+    // A branch reads its source's disk layers, which only the source's uid can.
+    features.uid_share_dir = record.vm_uid_owner().map(crate::agent::vm_data_dir);
     if record.external_interceptor_required {
         features.external_interceptor = entry.external_interceptor;
     }
@@ -535,7 +537,7 @@ mod restart_timing_tests {
     use tokio::time::Instant;
 
     #[test]
-    fn a_restart_uses_the_bindings_in_the_record_not_the_cached_ones() {
+    fn a_restart_uses_the_bindings_and_the_uid_owner_in_the_record() {
         let name = format!("restart-bindings-{:032x}", rand::random::<u128>());
         let policy = |spec: &str| smolvm_protocol::CredentialPolicy {
             credentials: vec![crate::credentials::parse_credential_flag(spec).unwrap()],
@@ -567,6 +569,16 @@ mod restart_timing_tests {
             .credentials
             .is_none());
         assert!(entry.credentials.is_none());
+
+        // A branch is restarted as its source, whose disk layers it reads.
+        let mut shared = |record: &VmRecord| {
+            super::restart_features(&mut entry, record)
+                .unwrap()
+                .uid_share_dir
+        };
+        assert_eq!(shared(&record), None);
+        record.golden = Some("parent".into());
+        assert_eq!(shared(&record), Some(crate::agent::vm_data_dir("parent")));
     }
 
     #[test]

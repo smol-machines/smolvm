@@ -493,6 +493,21 @@ pub struct CheckpointHostMount {
     pub owner: Option<(u32, u32)>,
 }
 
+/// A bucket or account filesystem the captured guest has mounted. The mount and
+/// its client are in the guest's memory; this names it for the restored
+/// machine's settings. What opens a filesystem never travels with a checkpoint,
+/// so the restoring host supplies it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointRemoteVolume {
+    /// `s3://BUCKET[/PREFIX]`, or `smolfs://NAME` for an account filesystem.
+    pub source: String,
+    /// Guest mount point.
+    pub guest_path: String,
+    /// Whether the guest mounted it read-only.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 /// One host-to-guest TCP forward restored around a live VM.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointPort {
@@ -758,6 +773,11 @@ pub struct PortableCheckpointManifest {
     /// restore. Empty unless the capture opted in to host-bound mounts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_mounts: Vec<CheckpointHostMount>,
+    /// Buckets and account filesystems mounted in the captured guest. Only a
+    /// pause captures a machine with them: a second copy of the guest would
+    /// write as the same writer as the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_volumes: Vec<CheckpointRemoteVolume>,
     /// The `.smolmachine` whose image layers the captured machine mounted from
     /// the host. They are not in the artifact, so a restore must attach the same
     /// pack again to reproduce the captured device topology.
@@ -1347,6 +1367,7 @@ mod tests {
                 from_env: Some("PGPASSWORD".to_string()),
                 from_file: None,
                 from_keychain: None,
+                from_command: None,
             },
         );
         let restored = PackManifest::from_json(&m.to_json().unwrap()).unwrap();

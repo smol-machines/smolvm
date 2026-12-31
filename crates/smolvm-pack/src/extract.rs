@@ -3131,6 +3131,47 @@ pub fn shared_pack_dir(shared_root: &Path, checksum: u32) -> PathBuf {
     shared_root.join(format!("{:08x}", checksum))
 }
 
+/// Directory holding, for the same pack, the copy whose layers the host has
+/// unpacked for an agent newer than the pack's own.
+///
+/// Apart from [`shared_pack_dir`], because machines made earlier are on that one
+/// with layers they unpacked themselves. Their overlays hide what they deleted
+/// in the way that goes with that copy, so over layers the host unpacked it
+/// would all be there again, under any agent that does not know to look
+/// ([`SharedExtractOptions::agent_version`]). It is named like any other entry,
+/// so an engine that is put back to an earlier version still finds it.
+pub fn shared_unpacked_pack_dir(shared_root: &Path, checksum: u32) -> PathBuf {
+    shared_pack_dir(shared_root, !checksum)
+}
+
+/// The entry a new machine made from `sidecar_path` is put on, and the agent
+/// version to extract it for when that is not the pack's own.
+pub fn shared_pack_dir_for_agent(
+    sidecar_path: &Path,
+    shared_root: &Path,
+    footer: &PackFooter,
+    agent_version: Option<&'static str>,
+) -> (PathBuf, Option<&'static str>) {
+    let own = shared_pack_dir(shared_root, footer.checksum);
+    let Some(agent) = agent_version else {
+        return (own, None);
+    };
+    // A checkpoint's guest goes on running the agent it was saved with.
+    let newer_unpacks = crate::packer::read_manifest_from_sidecar(sidecar_path).is_ok_and(|m| {
+        m.checkpoint.is_none()
+            && !m.assets.layers.is_empty()
+            && fs::create_dir_all(shared_root).is_ok()
+            && !host_layers_via_override_stat(Some(&m.smolvm_version), shared_root)
+            && host_layers_via_override_stat(Some(agent), shared_root)
+    });
+    if newer_unpacks {
+        let dir = shared_unpacked_pack_dir(shared_root, footer.checksum);
+        (dir, Some(agent))
+    } else {
+        (own, None)
+    }
+}
+
 /// Retain the owned, immutable staging tree used to produce a local checkpoint.
 /// Only the capture path may call this: `prepared` must be the exact tree just
 /// packed into `sidecar`, with no live guest writers or untrusted path aliases.
@@ -3277,6 +3318,13 @@ pub struct SharedExtractOptions {
     /// (see [`is_extracted`]). Only for a long-lived process, which is there
     /// to finish the write-back.
     pub defer_memory_sync: bool,
+    /// The version of the agent that will boot the machines made from the pack,
+    /// when that is not the one it was packed with. It decides who unpacks the
+    /// image's layers: a pack built before [`MIN_HOST_LAYERS_VERSION`] is
+    /// otherwise left as tars, and every machine made from it unpacks the whole
+    /// image again on its first start. For machines being created: they are put
+    /// on an entry of their own ([`shared_unpacked_pack_dir`]).
+    pub agent_version: Option<&'static str>,
 }
 
 /// [`extract_sidecar_shared`] with [`SharedExtractOptions`].
@@ -3287,14 +3335,16 @@ pub fn extract_sidecar_shared_with_options(
     debug: bool,
     options: SharedExtractOptions,
 ) -> std::io::Result<PathBuf> {
-    let shared_dir = shared_pack_dir(shared_root, footer.checksum);
+    let (shared_dir, agent_version) =
+        shared_pack_dir_for_agent(sidecar_path, shared_root, footer, options.agent_version);
     // An entry no digest vouches for is extracted again below.
     let was_extracted =
         shared_artifact_sha256_path(&shared_dir).exists() && is_extracted(&shared_dir);
+    let holds_checkpoint = crate::packer::read_manifest_from_sidecar(sidecar_path)
+        .is_ok_and(|m| m.checkpoint.is_some());
     let checkpoint = cfg!(target_os = "linux")
         && std::env::var_os("SMOLVM_DISABLE_CHECKPOINT_WRITEBACK").is_none()
-        && crate::packer::read_manifest_from_sidecar(sidecar_path)
-            .is_ok_and(|m| m.checkpoint.is_some());
+        && holds_checkpoint;
     let defer = checkpoint && options.defer_memory_sync && host_boot_id().is_some();
     let mut deferred = false;
     let mut digest = options.digest;
@@ -3310,7 +3360,7 @@ pub fn extract_sidecar_shared_with_options(
         debug,
         false,
         ExtractContext {
-            agent_version: None,
+            agent_version,
             digest_out: (cfg!(unix) || digest.is_some()).then_some(&mut digest),
             defer_memory_sync: defer.then_some(&mut deferred),
             shared: true,
@@ -8535,6 +8585,73 @@ mod tests {
         fs::write(&untouched, b"still kept").unwrap();
         extract_sidecar_shared(&sidecar, &root, &footer, false).unwrap();
         assert_eq!(fs::read(&untouched).unwrap(), b"still kept");
+    }
+
+    /// The agent the host boots decides who unpacks an old pack's layers: the
+    /// next extraction unpacks them once, for every machine. A checkpoint's
+    /// guest still runs the agent it was saved with, so its layers stay tars.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_old_pack_is_unpacked_once_for_the_agent_that_boots_it() {
+        let temp = tempfile::tempdir().unwrap();
+        if !user_xattrs_supported(temp.path()) {
+            return;
+        }
+        set_host_layers_probe(|| true);
+        let asset = |name: &str| serde_json::json!({"path": format!("checkpoint/{name}"), "size": 0, "sha256": ""});
+        let checkpoint = serde_json::json!({
+            "version": 1, "runtime_abi": "test", "host_platform": "linux/amd64",
+            "cpu_contract": {"kind": "exact-v1", "fingerprint": "test"},
+            "cpus": 1, "memory_mib": 128, "device_profile": "test",
+            "state": asset("state"), "memory": asset("memory.bin"), "layout": asset("layout"),
+        });
+        for (name, checkpoint) in [("image", None), ("checkpoint", Some(checkpoint))] {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            let stub = dir.join("stub");
+            fs::write(&stub, b"#!/bin/sh\necho stub").unwrap();
+            let mut collector = crate::assets::AssetCollector::new(dir.join("staging")).unwrap();
+            collector
+                .add_layer("sha256:abc123def456", &make_tar("hello", b"world"))
+                .unwrap();
+            let mut manifest = crate::format::PackManifest::new(
+                "test:latest".into(),
+                "sha256:test".into(),
+                "linux/amd64".into(),
+                "linux/amd64".into(),
+            );
+            manifest.smolvm_version = "1.13.1".into();
+            let is_checkpoint = checkpoint.is_some();
+            manifest.checkpoint = checkpoint.map(|c| serde_json::from_value(c).unwrap());
+            let packed = dir.join("packed");
+            crate::packer::Packer::new(manifest)
+                .with_stub(&stub)
+                .with_assets(collector)
+                .pack(&packed)
+                .unwrap();
+            let sidecar = packed.with_extension("smolmachine");
+            let footer = crate::packer::read_footer_from_sidecar(&sidecar).unwrap();
+            let root = dir.join("shared");
+            let extract = |agent_version| {
+                let options = SharedExtractOptions {
+                    defer_memory_sync: true,
+                    agent_version,
+                    ..Default::default()
+                };
+                extract_sidecar_shared_with_options(&sidecar, &root, &footer, false, options)
+                    .unwrap()
+            };
+            let unpacked = |entry: &Path| entry.join(HOST_LAYERS_MARKER).exists();
+            let own = extract(None);
+            assert!(!unpacked(&own), "{name}: its own agent cannot use them");
+            let newer = extract(Some("1.46.0"));
+            assert_eq!(unpacked(&newer), !is_checkpoint, "{name}");
+            assert_eq!(newer == own, is_checkpoint, "{name}");
+            // Machines made before are on the first entry, which stays as it is.
+            assert!(!unpacked(&own) && has_layer_tars(&own), "{name}");
+            // For an agent as old as the pack's nothing is unpacked either.
+            assert_eq!(extract(Some("1.13.2")), own, "{name}");
+        }
     }
 
     #[test]

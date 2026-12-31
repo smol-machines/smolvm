@@ -356,7 +356,7 @@ mod imp {
     use sha2::{Digest, Sha256};
 
     use crate::config::VmRecord;
-    use crate::digest_cache::{self, Resolved};
+    use crate::digest_cache::{self, Asked, Resolved};
     use crate::registry::PullAuth;
     use crate::storage::DiskFormat;
     use crate::{Error, Result};
@@ -562,6 +562,8 @@ mod imp {
         if name.starts_with(SEED_MACHINE_PREFIX)
             || std::env::var("SMOLVM_IMAGE_SEEDS").is_ok_and(|v| v.trim() == "0")
             || storage_gb == Some(0)
+            // Such a disk is a volume with another filesystem than a seed's.
+            || storage_gb.is_some_and(|gib| gib > crate::storage::MAX_DISK_FILE_GIB)
         {
             return None;
         }
@@ -647,20 +649,26 @@ mod imp {
         image: &str,
         auth: &PullAuth,
         digest_ttl: Option<u64>,
-        resolve: impl Fn() -> Result<String>,
-    ) -> Result<String> {
+        resolve: impl Fn() -> Result<(String, bool)>,
+    ) -> Result<(String, Option<Asked>)> {
         if let Some(digest) = digest_cache::fresh(Resolved::Reference, image, auth, digest_ttl) {
-            return Ok(digest);
+            return Ok((digest, None));
         }
         let started = std::time::Instant::now();
-        let digest = resolve()?;
+        let (digest, public) = resolve()?;
         tracing::info!(
             image,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "asked the registry for the image's digest"
         );
         digest_cache::remember(Resolved::Reference, image, auth, digest_ttl, &digest);
-        Ok(digest)
+        let asked = Asked {
+            image: image.to_string(),
+            digest: digest.clone(),
+            public,
+            at: started,
+        };
+        Ok((digest, Some(asked)))
     }
 
     /// Give machine `name` a storage disk over the seed for `image`, building the
@@ -728,6 +736,7 @@ mod imp {
             root,
             key_dir,
             digest,
+            asked,
             cache,
             built,
         } = ensure_seed(
@@ -752,6 +761,9 @@ mod imp {
             note_disk(&key_dir, file, image, &digest, small_seed_gb(storage_gb));
         }
         attach_seed_disk(name, &seed, format, storage_gb)?;
+        if let Some(asked) = asked.filter(|_| matches!(auth, PullAuth::FromConfig)) {
+            digest_cache::asked_at_create(name, asked);
+        }
         // Recently used seeds are the last to be evicted.
         let _ =
             std::fs::File::open(&seed).and_then(|f| f.set_modified(std::time::SystemTime::now()));
@@ -776,6 +788,7 @@ mod imp {
             root,
             key_dir,
             digest: _,
+            asked: _,
             cache,
             built,
         } = ensure_seed(exe, image, auth, digest_ttl, None, None, false, None, || {})?;
@@ -804,6 +817,8 @@ mod imp {
         root: PathBuf,
         key_dir: PathBuf,
         digest: String,
+        /// What the registry was asked for it, when it was.
+        asked: Option<Asked>,
         cache: CacheLock,
         built: bool,
     }
@@ -1008,11 +1023,11 @@ mod imp {
             .enable_all()
             .build()
             .map_err(|e| Error::config("image seed", e.to_string()))?;
-        let resolve = || rt.block_on(crate::image_store::authorized_reference_digest(image, auth));
+        let resolve = || rt.block_on(crate::image_store::authorized_reference(image, auth));
         // A staged archive is named by its content hash, which is its digest.
         let archive_hash = crate::data::image_source::local_archive_hash(image);
-        let digest = match archive_hash {
-            Some(hash) => hash.to_string(),
+        let (digest, asked) = match archive_hash {
+            Some(hash) => (hash.to_string(), None),
             None => resolved_digest(image, auth, digest_ttl, resolve)?,
         };
         let key = seed_key(image, &digest, template.as_deref(), small_gb)?;
@@ -1050,7 +1065,7 @@ mod imp {
                 // The builder pulled the tag, not the digest. If the tag moved
                 // in the meantime, discard the seed rather than miskey it. An
                 // archive is its content, so it cannot have moved.
-                if archive_hash.is_none() && resolve()? != digest {
+                if archive_hash.is_none() && resolve()?.0 != digest {
                     let _ = std::fs::remove_dir_all(&key_dir);
                     // The cached digest is what moved. Drop it, or every
                     // retry inside the TTL window repeats this build and
@@ -1069,6 +1084,7 @@ mod imp {
             root,
             key_dir,
             digest,
+            asked,
             cache,
             built,
         })
@@ -1225,14 +1241,17 @@ mod imp {
     }
 
     /// Reauthorize a seed attached at API create with the credentials supplied
-    /// at start. A moved tag or denied request discards the untouched overlay;
-    /// the start path can then seed again or let the guest pull normally.
+    /// at start, unless that create asked the registry seconds ago and left
+    /// nothing to check ([`digest_cache::take_asked_at_create`]). A moved tag or
+    /// denied request discards the untouched overlay; the start path can then
+    /// seed again or let the guest pull normally.
     pub fn revalidate_seed(
         name: &str,
         image: &str,
         auth: &PullAuth,
         digest_ttl: Option<u64>,
     ) -> Result<bool> {
+        let asked = digest_cache::take_asked_at_create(name, image, auth);
         let dir = crate::agent::vm_data_dir(name);
         let base = dir.join(crate::storage::STORAGE_DISK_FILENAME);
         let Some((storage, backing)) = seed_behind(&base) else {
@@ -1255,11 +1274,15 @@ mod imp {
                 .map_err(|e| Error::config("image seed", e.to_string()))?;
             // A staged archive is named by its content hash; there is no
             // registry to ask.
-            let digest = match crate::data::image_source::local_archive_hash(image) {
-                Some(hash) => hash.to_string(),
-                None => resolved_digest(image, auth, digest_ttl, || {
-                    rt.block_on(crate::image_store::authorized_reference_digest(image, auth))
-                })?,
+            let digest = match (crate::data::image_source::local_archive_hash(image), asked) {
+                (Some(hash), _) => hash.to_string(),
+                (None, Some(digest)) => digest,
+                (None, None) => {
+                    resolved_digest(image, auth, digest_ttl, || {
+                        rt.block_on(crate::image_store::authorized_reference(image, auth))
+                    })?
+                    .0
+                }
             };
             let small_gb = small_seed_gb(
                 crate::db::SmolvmDb::open()?
@@ -2234,6 +2257,7 @@ mod tests {
         assert!(seedable_image(name, Some("alpine"), Some(default)).is_some());
         assert!(seedable_image(name, Some("alpine"), Some(default * 5)).is_some());
         assert!(seedable_image(name, Some("alpine"), Some(8)).is_some());
+        assert!(seedable_image(name, Some("alpine"), Some(16_001)).is_none());
         assert_eq!(small_seed_gb(None), None);
         assert_eq!(small_seed_gb(Some(default)), None);
         assert_eq!(small_seed_gb(Some(default * 5)), None);

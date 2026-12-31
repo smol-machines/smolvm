@@ -29,6 +29,8 @@ pub enum SecretSourceKind {
     /// The ref points at an item in the host's keychain (macOS Keychain or a
     /// Linux Secret Service).
     Keychain,
+    /// The ref names a host command whose output is the value.
+    Command,
 }
 
 impl SecretSourceKind {
@@ -38,6 +40,7 @@ impl SecretSourceKind {
             Self::Env => "env",
             Self::File => "file",
             Self::Keychain => "keychain",
+            Self::Command => "command",
         }
     }
 }
@@ -66,6 +69,11 @@ pub struct SecretRef {
     /// item with those `service` and `account` attributes on Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_keychain: Option<String>,
+
+    /// Run this host shell command and use what it prints. Only the person at
+    /// this host may set it: a Smolfile, an API request and a pack are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_command: Option<String>,
 }
 
 impl SecretRef {
@@ -80,10 +88,12 @@ impl SecretRef {
             self.from_env.is_some(),
             self.from_file.is_some(),
             self.from_keychain.is_some(),
+            self.from_command.is_some(),
         ) {
-            (true, false, false) => Some(SecretSourceKind::Env),
-            (false, true, false) => Some(SecretSourceKind::File),
-            (false, false, true) => Some(SecretSourceKind::Keychain),
+            (true, false, false, false) => Some(SecretSourceKind::Env),
+            (false, true, false, false) => Some(SecretSourceKind::File),
+            (false, false, true, false) => Some(SecretSourceKind::Keychain),
+            (false, false, false, true) => Some(SecretSourceKind::Command),
             _ => None,
         }
     }
@@ -100,6 +110,7 @@ mod tests {
                 from_env: Some("Y".into()),
                 from_file: None,
                 from_keychain: None,
+                from_command: None,
             }
             .source_kind(),
             Some(SecretSourceKind::Env)
@@ -109,6 +120,7 @@ mod tests {
                 from_env: None,
                 from_file: Some(PathBuf::from("/z")),
                 from_keychain: None,
+                from_command: None,
             }
             .source_kind(),
             Some(SecretSourceKind::File)
@@ -117,12 +129,14 @@ mod tests {
             from_env: None,
             from_file: None,
             from_keychain: None,
+            from_command: None,
         };
         assert_eq!(empty.source_kind(), None);
         let both = SecretRef {
             from_env: Some("Y".into()),
             from_file: Some(PathBuf::from("/z")),
             from_keychain: None,
+            from_command: None,
         };
         assert_eq!(both.source_kind(), None);
     }
@@ -141,6 +155,7 @@ mod tests {
             from_env: Some("API_KEY".into()),
             from_file: None,
             from_keychain: None,
+            from_command: None,
         };
         let json = serde_json::to_string(&r).unwrap();
         let back: SecretRef = serde_json::from_str(&json).unwrap();
@@ -153,6 +168,7 @@ mod tests {
             from_env: Some("X".into()),
             from_file: None,
             from_keychain: None,
+            from_command: None,
         };
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("from_env"));

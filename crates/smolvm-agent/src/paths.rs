@@ -30,7 +30,7 @@ pub const CRUN_CGROUP_MANAGER: &str = "disabled";
 // Keep internal staging outside `/mnt`: users commonly mount a host directory
 // at `/mnt`, and bind-mounting it there must not hide the virtio-fs source that
 // backs the bind itself.
-pub const VIRTIOFS_MOUNT_ROOT: &str = "/run/smolvm/virtiofs";
+pub const VIRTIOFS_MOUNT_ROOT: &str = smolvm_protocol::GUEST_SHARE_ROOT;
 
 /// Root directory for the clones of host directories that map the directory's
 /// owner to the workload user (see `mount_owner`). Internal staging like the

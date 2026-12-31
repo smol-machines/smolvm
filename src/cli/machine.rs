@@ -192,13 +192,14 @@ fn resolve_egress_flags(
     })
 }
 
-/// Parse `--secret-env KEY=HOST_VAR` and `--secret-file KEY=PATH` flag values
+/// Parse the `--secret-env`, `--secret-file`, `--secret-keychain` and
+/// `--secret-command` flag values
 /// into validated [`SecretRef`]s keyed by the guest-side env var name.
 ///
 /// CLI-supplied refs are `TrustedLocal` (the host user invoked the command), so
-/// both source kinds are allowed; `validate_ref` still enforces structure and
+/// every source kind is allowed; `validate_ref` still enforces structure and
 /// absolute `from_file` paths. A key that appears more than once — across or
-/// within the two flags — is a hard error, since silently keeping the last
+/// within the flags — is a hard error, since silently keeping the last
 /// occurrence would mask a typo.
 /// `--auto-ports` and `--auto-ports-exclude` laid over what a Smolfile asked
 /// for: either flag turns auto ports on, and the exclusions add up.
@@ -338,9 +339,10 @@ fn parse_cli_secret_refs(
     secret_env: &[String],
     secret_file: &[String],
     secret_keychain: &[String],
+    secret_command: &[String],
 ) -> smolvm::Result<std::collections::BTreeMap<String, smolvm::secrets::SecretRef>> {
     use smolvm::secrets::{
-        env_ref, file_ref, keychain_ref, validate_ref, ResolutionScope, SecretRef,
+        command_ref, env_ref, file_ref, keychain_ref, validate_ref, ResolutionScope, SecretRef,
     };
     use std::collections::BTreeMap;
 
@@ -377,6 +379,9 @@ fn parse_cli_secret_refs(
     }
     for spec in secret_keychain {
         add("--secret-keychain", spec, &|v| keychain_ref(v))?;
+    }
+    for spec in secret_command {
+        add("--secret-command", spec, &|v| command_ref(v))?;
     }
     Ok(out)
 }
@@ -688,7 +693,7 @@ pub struct RunCmd {
     #[arg(
         long,
         value_name = "PATH",
-        conflicts_with_all = ["image", "smolfile", "detach", "name", "gpu", "gpu_vram_mib", "oci_platform", "allow_cidr", "deny_cidr", "allow_udp", "allow_host", "allow_host_pattern", "outbound_localhost_only", "secret_env", "secret_file", "secret_keychain",
+        conflicts_with_all = ["image", "smolfile", "detach", "name", "gpu", "gpu_vram_mib", "oci_platform", "allow_cidr", "deny_cidr", "allow_udp", "allow_host", "allow_host_pattern", "outbound_localhost_only", "secret_env", "secret_file", "secret_keychain", "secret_command",
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
@@ -1115,6 +1120,16 @@ pub struct RunCmd {
         help_heading = "Security"
     )]
     pub secret_keychain: Vec<String>,
+
+    /// Inject what a host command prints (GUEST_VAR=COMMAND), such as a
+    /// password manager's CLI. It runs in the host's shell at each launch and
+    /// exec, for up to 60 seconds; the command is saved, never its output.
+    #[arg(
+        long = "secret-command",
+        value_name = "GUEST_VAR=COMMAND",
+        help_heading = "Security"
+    )]
+    pub secret_command: Vec<String>,
 
     /// Run command before the workload (can be used multiple times); the same
     /// as `init` in a Smolfile, which the CLI form extends when both are given.
@@ -1847,9 +1862,12 @@ impl RunCmd {
         );
         // CLI `--secret-env`/`--secret-file` refs merge over any Smolfile
         // `[secrets]` of the same name (CLI wins).
-        for (key, r) in
-            parse_cli_secret_refs(&self.secret_env, &self.secret_file, &self.secret_keychain)?
-        {
+        for (key, r) in parse_cli_secret_refs(
+            &self.secret_env,
+            &self.secret_file,
+            &self.secret_keychain,
+            &self.secret_command,
+        )? {
             params.secret_refs.insert(key, r);
         }
         vm_common::warn_hosts_blocked_by_private_floor(
@@ -3775,6 +3793,7 @@ mod tests {
             &["GUEST_TOKEN=HOST_TOKEN".to_string()],
             &["GUEST_KEY=/abs/key".to_string()],
             &["GUEST_API=anthropic/me".to_string()],
+            &["GUEST_PW=op read op://v/i/k?a=b".to_string()],
         )
         .unwrap();
         assert_eq!(refs["GUEST_TOKEN"].from_env.as_deref(), Some("HOST_TOKEN"));
@@ -3789,34 +3808,48 @@ mod tests {
             refs["GUEST_API"].from_keychain.as_deref(),
             Some("anthropic/me")
         );
+        assert_eq!(
+            refs["GUEST_PW"].from_command.as_deref(),
+            Some("op read op://v/i/k?a=b")
+        );
     }
 
     #[test]
     fn parse_cli_secret_refs_rejects_bad_specs() {
         // Missing '='.
-        assert!(parse_cli_secret_refs(&["NO_EQUALS".to_string()], &[], &[]).is_err());
+        assert!(parse_cli_secret_refs(&["NO_EQUALS".to_string()], &[], &[], &[]).is_err());
         // Empty key.
-        assert!(parse_cli_secret_refs(&["=HOST".to_string()], &[], &[]).is_err());
+        assert!(parse_cli_secret_refs(&["=HOST".to_string()], &[], &[], &[]).is_err());
         // Relative from_file path (validate_ref under TrustedLocal).
-        assert!(parse_cli_secret_refs(&[], &["K=relative/path".to_string()], &[]).is_err());
+        assert!(parse_cli_secret_refs(&[], &["K=relative/path".to_string()], &[], &[]).is_err());
         // Duplicate key across the two flags.
         assert!(parse_cli_secret_refs(
             &["DUP=HOST".to_string()],
             &["DUP=/abs/path".to_string()],
+            &[],
             &[]
         )
         .is_err());
         // A keychain item needs a service, and an account when it has a '/'.
         for bad in ["K=", "K=/me", "K=svc/"] {
             assert!(
-                parse_cli_secret_refs(&[], &[], &[bad.to_string()]).is_err(),
+                parse_cli_secret_refs(&[], &[], &[bad.to_string()], &[]).is_err(),
                 "{bad}"
             );
         }
-        assert!(
-            parse_cli_secret_refs(&["DUP=HOST".to_string()], &[], &["DUP=svc".to_string()])
-                .is_err()
-        );
+        assert!(parse_cli_secret_refs(
+            &["DUP=HOST".to_string()],
+            &[],
+            &["DUP=svc".to_string()],
+            &[]
+        )
+        .is_err());
+        for bad in ["K=", "K=./get-key.sh"] {
+            assert!(
+                parse_cli_secret_refs(&[], &[], &[], &[bad.to_string()]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[derive(Parser, Debug)]
@@ -5548,6 +5581,16 @@ pub struct ExecCmd {
     )]
     pub secret_keychain: Vec<String>,
 
+    /// Inject what a host command prints (GUEST_VAR=COMMAND), such as a
+    /// password manager's CLI. It runs in the host's shell at each launch and
+    /// exec, for up to 60 seconds; the command is saved, never its output.
+    #[arg(
+        long = "secret-command",
+        value_name = "GUEST_VAR=COMMAND",
+        help_heading = "Security"
+    )]
+    pub secret_command: Vec<String>,
+
     /// Kill command after duration (e.g., "30s", "5m")
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
     pub timeout: Option<Duration>,
@@ -5620,8 +5663,12 @@ impl ExecCmd {
         // Ad-hoc `--secret-env`/`--secret-file` refs for this exec only. The CLI
         // user is TrustedLocal; resolved plaintext lives only in this local and
         // is layered under any explicit `--env` overrides below.
-        let exec_secret_refs =
-            parse_cli_secret_refs(&self.secret_env, &self.secret_file, &self.secret_keychain)?;
+        let exec_secret_refs = parse_cli_secret_refs(
+            &self.secret_env,
+            &self.secret_file,
+            &self.secret_keychain,
+            &self.secret_command,
+        )?;
         record_env.extend(smolvm::secrets::expose_into_env(
             smolvm::secrets::resolve_refs_to_env(
                 &exec_secret_refs,
@@ -5861,6 +5908,7 @@ impl ShellCmd {
             secret_env: vec![],
             secret_file: vec![],
             secret_keychain: vec![],
+            secret_command: vec![],
             timeout: None,
             interactive: true,
             tty: true,
@@ -6327,6 +6375,16 @@ pub struct CreateCmd {
     )]
     pub secret_keychain: Vec<String>,
 
+    /// Inject what a host command prints (GUEST_VAR=COMMAND), such as a
+    /// password manager's CLI. It runs in the host's shell at each launch and
+    /// exec, for up to 60 seconds; the command is saved, never its output.
+    #[arg(
+        long = "secret-command",
+        value_name = "GUEST_VAR=COMMAND",
+        help_heading = "Security"
+    )]
+    pub secret_command: Vec<String>,
+
     /// Load configuration from a Smolfile (TOML)
     #[arg(long = "smolfile", visible_short_alias = 's', value_name = "PATH")]
     pub smolfile: Option<PathBuf>,
@@ -6732,6 +6790,7 @@ impl CreateCmd {
             secret_env,
             secret_file,
             secret_keychain,
+            secret_command,
             smolfile,
             spec_stdin,
             // The source.
@@ -6862,7 +6921,9 @@ impl CreateCmd {
         cli.published_sockets = parse_published_sockets(expose_socket, mount_socket)?;
         cli.published_sockets.extend(parse_serial_flags(serial)?);
         // CLI `--secret-*` refs win over Smolfile `[secrets]` of the same name.
-        for (key, r) in parse_cli_secret_refs(secret_env, secret_file, secret_keychain)? {
+        for (key, r) in
+            parse_cli_secret_refs(secret_env, secret_file, secret_keychain, secret_command)?
+        {
             cli.secret_refs.insert(key, r);
         }
         cli.ssh_agent |= *ssh_agent;
@@ -7112,11 +7173,15 @@ impl CreateCmd {
             } else if smolvm_pack::extract::shared_extract_enabled() {
                 #[cfg(target_os = "linux")]
                 {
-                    let lease = smolvm::artifact_cache::materialize_shared_pack_lease(
+                    let lease = smolvm::artifact_cache::materialize_shared_pack_lease_with_options(
                         sidecar_path,
                         footer.as_ref().expect("file artifact has a footer"),
                         &cache_dir,
                         false,
+                        smolvm_pack::extract::SharedExtractOptions {
+                            agent_version: Some(env!("CARGO_PKG_VERSION")),
+                            ..Default::default()
+                        },
                     )
                     .map_err(|e| smolvm::Error::agent("extract sidecar (shared)", e.to_string()))?;
                     Ok((lease.shared_dir, Some(lease.artifact_sha256)))
@@ -7541,6 +7606,16 @@ pub struct ForkCmd {
     )]
     pub secret_keychain: Vec<String>,
 
+    /// Inject what a host command prints (GUEST_VAR=COMMAND), such as a
+    /// password manager's CLI. It runs in the host's shell at each launch and
+    /// exec, for up to 60 seconds; the command is saved, never its output.
+    #[arg(
+        long = "secret-command",
+        value_name = "GUEST_VAR=COMMAND",
+        help_heading = "Security"
+    )]
+    pub secret_command: Vec<String>,
+
     /// Rebind a host egress interceptor for each branched child.
     #[arg(long, value_name = "ADDR")]
     pub egress_interceptor: Option<std::net::SocketAddr>,
@@ -7591,8 +7666,12 @@ impl ForkCmd {
         let ports: Vec<(u16, u16)> = ports.into_iter().map(|port| port.to_tuple()).collect();
         // Parse per-fork secret refs (TrustedLocal — host env/absolute file);
         // they merge into the clone's secret_refs and resolve fresh per exec.
-        let fork_secrets =
-            parse_cli_secret_refs(&self.secret_env, &self.secret_file, &self.secret_keychain)?;
+        let fork_secrets = parse_cli_secret_refs(
+            &self.secret_env,
+            &self.secret_file,
+            &self.secret_keychain,
+            &self.secret_command,
+        )?;
         let labels: Vec<(String, String)> = smolvm::util::parse_labels(&self.labels)?
             .into_iter()
             .collect();

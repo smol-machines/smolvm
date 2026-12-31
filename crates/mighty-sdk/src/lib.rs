@@ -388,6 +388,24 @@ impl Client {
         self.ack(&format!("clone {from} {}", name(dest)?), 60)
     }
 
+    /// Clone `source` as `dest`, `size_gib` large when the source is smaller.
+    /// `Ok(false)` from a daemon before 1.7.12, which does not know the size
+    /// and has cloned nothing.
+    pub fn clone_volume_at_size(
+        &self,
+        source: &str,
+        dest: &str,
+        size_gib: u64,
+    ) -> io::Result<bool> {
+        let line = format!("clone {} {} {size_gib}G", name(source)?, name(dest)?);
+        let reply = self.request(&line, Duration::from_secs(60))?;
+        if reply.starts_with("error expected clone ") {
+            return Ok(false);
+        }
+        Self::acknowledged(reply)?;
+        Ok(true)
+    }
+
     /// Clone one snapshot into explicit names. Only an older daemon's
     /// command list returns `Ok(false)`, allowing individual requests.
     /// Never retry on an error, which can include an uncertain outcome.

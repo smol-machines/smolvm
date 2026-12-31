@@ -140,6 +140,7 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 mighty-sdk = { path = "crates/mighty-sdk", version = "0.1.0" }
 
 # Seccomp + Landlock for the VM boot subprocess (runtime isolation). Linux-only

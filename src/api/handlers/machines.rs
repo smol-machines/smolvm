@@ -1060,6 +1060,13 @@ pub struct CaptureCheckpointQuery {
     /// machine mounts each to the name to keep it under. A volume left out
     /// stays the machine's, and the checkpoint restores only while it exists.
     pub keep_volumes_as: Option<String>,
+    /// Leave the machine's RAM out of an incremental capture and hold it for
+    /// the node that will restore it, which fetches it straight from here with
+    /// what the reply's `heldMemory` gives. For a copy made at once: the RAM is
+    /// let go after a minute, and the checkpoint is of no use without it. A
+    /// node that serves no peers (`--peer-listen`), or predates this, captures
+    /// the whole checkpoint instead and gives no `heldMemory`.
+    pub hold_memory: Option<bool>,
 }
 
 /// Capture a live checkpoint of a running machine and stream it back as a
@@ -1128,6 +1135,9 @@ pub async fn capture_portable_checkpoint(
     });
     let incremental = capture_options.incremental.unwrap_or(false);
     let force_full = capture_options.force_full.unwrap_or(false);
+    // Only a reply in JSON can say where the RAM is.
+    let hold_memory =
+        capture_options.hold_memory.unwrap_or(false) && (upload_urls.is_some() || defer_upload);
     let name_storage_volume = capture_options.name_storage_volume.unwrap_or(false);
     let keep_storage_volume_as = capture_options.keep_storage_volume_as.clone();
     let keep_volumes_as = match capture_options.keep_volumes_as.as_deref() {
@@ -1143,9 +1153,13 @@ pub async fn capture_portable_checkpoint(
                 &capture_name,
                 &capture_path,
                 force_full,
-                name_storage_volume,
-                keep_storage_volume_as,
-                keep_volumes_as,
+                crate::portable_checkpoint::CaptureOptions {
+                    name_storage_volume,
+                    keep_storage_volume_as,
+                    keep_volumes_as,
+                    hold_memory,
+                    ..Default::default()
+                },
                 move || drop(guard),
             )
             .map(|capture| (capture.result.clone(), None, Some(capture)));
@@ -1565,6 +1579,17 @@ fn with_lineage(
             fields.insert("baseLineageId".into(), base.clone().into());
         }
         fields.insert("reusedBytes".into(), capture.result.reused_bytes.into());
+        if let Some(ticket) = &capture.result.held_memory {
+            fields.insert(
+                "heldMemory".into(),
+                serde_json::json!({
+                    "id": ticket.id,
+                    "key": ticket.key,
+                    "port": ticket.port,
+                    "bytes": ticket.bytes,
+                }),
+            );
+        }
     }
     reply
 }
@@ -1810,6 +1835,30 @@ pub struct RestoreCheckpointQuery {
     /// JSON `volumes` of a create request: the same for the volumes a
     /// checkpoint names elsewhere, by where the machine mounts them.
     pub volumes: Option<String>,
+    /// Where the machine's RAM is held, for a checkpoint captured with
+    /// `hold_memory`: `https://HOST:PORT/p2p/memory/ID` of the capturing node,
+    /// from its `heldMemory`. The key goes in the `x-smolvm-memory-key` header.
+    pub memory_url: Option<String>,
+}
+
+/// Where the capturing node holds a machine's RAM: its peer listener, by
+/// address. Fetched with this node's own peer identity, from a host that
+/// proves one of the same authority, and never through a redirect.
+fn checked_memory_url(raw: &str) -> Result<reqwest::Url, ApiError> {
+    let refused = || ApiError::BadRequest("invalid memory_url".to_string());
+    let url = reqwest::Url::parse(raw).map_err(|_| refused())?;
+    let id = url.path().strip_prefix("/p2p/memory/").unwrap_or_default();
+    let named = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    let addressed = url.port().is_some()
+        && url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        });
+    if url.scheme() != "https" || !named || !addressed || url.query().is_some() {
+        return Err(refused());
+    }
+    Ok(url)
 }
 
 /// Object-store hosts a checkpoint may be fetched from.
@@ -1822,8 +1871,22 @@ pub struct RestoreCheckpointQuery {
 /// to the one job it exists for.
 const CHECKPOINT_SOURCE_HOSTS: [&str; 2] = ["storage.googleapis.com", "storage.cloud.google.com"];
 
+/// Whether `host` is an Amazon S3 bucket, `<bucket>.s3.<region>.amazonaws.com`.
+/// Nothing looser: other names under `amazonaws.com` are customers' own servers.
+fn is_s3_bucket_host(host: &str) -> bool {
+    host.strip_suffix(".amazonaws.com")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .is_some_and(|(service, region)| {
+            !region.is_empty()
+                && service
+                    .strip_suffix(".s3")
+                    .is_some_and(|bucket| !bucket.is_empty())
+        })
+}
+
 /// Validate a checkpoint source URL, returning it only when it is an HTTPS URL
-/// pointing at [`CHECKPOINT_SOURCE_HOSTS`] (or a bucket subdomain of one).
+/// pointing at [`CHECKPOINT_SOURCE_HOSTS`] (or a bucket subdomain of one) or an
+/// S3 bucket.
 fn checked_checkpoint_source(raw: &str) -> Result<reqwest::Url, ApiError> {
     let url = reqwest::Url::parse(raw)
         .map_err(|error| ApiError::BadRequest(format!("invalid checkpoint source url: {error}")))?;
@@ -1837,7 +1900,8 @@ fn checked_checkpoint_source(raw: &str) -> Result<reqwest::Url, ApiError> {
         .ok_or_else(|| ApiError::BadRequest("checkpoint source url has no host".to_string()))?;
     let allowed = CHECKPOINT_SOURCE_HOSTS
         .iter()
-        .any(|h| host == *h || host.ends_with(&format!(".{h}")));
+        .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+        || is_s3_bucket_host(host);
     if !allowed {
         return Err(ApiError::BadRequest(format!(
             "checkpoint source host {host} is not an allowed object store"
@@ -2355,6 +2419,12 @@ mod checkpoint_source_tests {
             "https://10.0.0.2/",
             "file:///etc/shadow",
             "https://storage.googleapis.com.evil.test/o",
+            "https://b.s3.us-east-1.amazonaws.com.evil.test/o",
+            "https://ec2-1-2-3-4.compute-1.amazonaws.com/o",
+            "https://my-lb.us-east-1.elb.amazonaws.com/o",
+            "https://s3.us-east-1.amazonaws.com/b/o",
+            "https://xs3.us-east-1.amazonaws.com/o",
+            "https://b.s3..amazonaws.com/o",
             "https://evil.test/storage.googleapis.com",
             "gopher://storage.googleapis.com/",
         ] {
@@ -2379,6 +2449,7 @@ mod checkpoint_source_tests {
         for raw in [
             "https://storage.googleapis.com/smolmachines-snapshots/o.smolcheckpoint?x-goog-signature=ab",
             "https://smolmachines-snapshots.storage.googleapis.com/o.smolcheckpoint?x-goog-signature=ab",
+            "https://snapshots.s3.eu-west-1.amazonaws.com/o.smolcheckpoint?X-Amz-Signature=ab",
             "https://storage.cloud.google.com/smolmachines-snapshots/o.smolcheckpoint",
         ] {
             assert!(
@@ -2396,6 +2467,7 @@ fn restore_create_request(
     name: &str,
     options: &RestoreCheckpointQuery,
     registry_token: Option<String>,
+    filesystems: Option<String>,
 ) -> Result<CreateMachineRequest, ApiError> {
     fn field<T: serde::de::DeserializeOwned>(
         raw: &Option<String>,
@@ -2413,6 +2485,7 @@ fn restore_create_request(
     let egress_rules: Vec<smolvm_protocol::EgressRule> =
         field(&options.egress_rules, "egress rules")?.unwrap_or_default();
     let volumes: Option<serde_json::Value> = field(&options.volumes, "volumes")?;
+    let filesystems: Option<serde_json::Value> = field(&filesystems, "filesystems")?;
     serde_json::from_value(serde_json::json!({
         "name": name,
         "ports": ports,
@@ -2424,6 +2497,7 @@ fn restore_create_request(
         "volumeNamespace": options.volume_namespace,
         "storageVolume": options.storage_volume,
         "volumes": volumes.unwrap_or_else(|| serde_json::json!([])),
+        "filesystems": filesystems.unwrap_or_else(|| serde_json::json!([])),
     }))
     .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))
 }
@@ -2452,12 +2526,41 @@ pub async fn restore_portable_checkpoint(
     validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
     // Pull credential for the pack a checkpoint's layers come from, sent as a
     // header so it stays out of URLs and request logs.
-    let registry_token = request
-        .headers()
-        .get("x-smolvm-registry-token")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let mut create = restore_create_request(&name, &options, registry_token)?;
+    let header = |headers: &axum::http::HeaderMap, name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let registry_token = header(request.headers(), "x-smolvm-registry-token");
+    // `filesystems` of a create request, for a checkpoint of a machine that has
+    // them mounted. A header too: each carries the pass that opens it.
+    let filesystems = header(request.headers(), "x-smolvm-filesystems");
+    let mut create = restore_create_request(&name, &options, registry_token, filesystems)?;
+    // The machine's RAM starts on its way at once, beside the checkpoint's own
+    // fetch, into the directory its restore tree is made in.
+    let memory = match options.memory_url.as_deref() {
+        Some(raw) => {
+            let url = checked_memory_url(raw)?;
+            let key = request
+                .headers()
+                .get("x-smolvm-memory-key")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| ApiError::BadRequest("memory_url needs its key".to_string()))?
+                .to_string();
+            let incoming = tokio::task::spawn_blocking(move || {
+                let directory = crate::agent::shared_pack_cache_root();
+                std::fs::create_dir_all(&directory)?;
+                crate::memory_handoff::Incoming::fetch(url, key, &directory)
+            })
+            .await
+            .map_err(|error| ApiError::internal(format!("memory fetch task: {error}")))?
+            .map_err(ApiError::from)?;
+            Some(incoming)
+        }
+        None => None,
+    };
+    let memory_handed_over = memory.is_some();
     // A cached artifact is hard-linked straight into a staging directory:
     // nothing is created or fetched, and the cache's own inode is untouched by
     // whatever the restore does with its copy. Overlapping restores of the same
@@ -2693,7 +2796,7 @@ pub async fn restore_portable_checkpoint(
                 return crate::checkpoint_delta::import(&input)
                     .map(|imported| imported.map(|imported| imported.id));
             }
-            crate::checkpoint_delta::prepare_restore_with_digest(&input, digest)
+            crate::checkpoint_delta::prepare_restore_with_digest(&input, digest, memory)
                 .map(|tree| tree.map(|tree| tree.display().to_string()))
         })
         .await
@@ -2751,7 +2854,14 @@ pub async fn restore_portable_checkpoint(
     // The cache take verified this request's pinned artifact; hand that
     // verification over so creation does not read the payload a second time.
     // It only applies if the path creation uses still names that exact inode.
-    let result = create_machine_inner(State(state), Json(create), verified, cache_hit).await;
+    let result = create_machine_inner(
+        State(state),
+        Json(create),
+        verified,
+        cache_hit,
+        memory_handed_over,
+    )
+    .await;
     #[cfg(target_os = "linux")]
     drop(prepared);
     // The restore no longer leases the checkpoint's shared extraction.
@@ -3080,7 +3190,7 @@ pub async fn create_machine(
     Json(req): Json<CreateMachineRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
     crate::api::cache_base_budget::defend_reserve(&state).await;
-    create_machine_inner(State(state), Json(req), None, false).await
+    create_machine_inner(State(state), Json(req), None, false, false).await
 }
 
 /// Run a create to its end whether or not its client is still waiting.
@@ -3096,12 +3206,14 @@ async fn create_machine_inner(
     req: Json<CreateMachineRequest>,
     verified: Option<crate::portable_checkpoint::VerifiedSidecar>,
     cached_checkpoint: bool,
+    memory_handed_over: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
     tokio::spawn(create_machine_to_end(
         state,
         req,
         verified,
         cached_checkpoint,
+        memory_handed_over,
     ))
     .await
     .map_err(|e| ApiError::internal(format!("create task: {e}")))?
@@ -3111,12 +3223,15 @@ async fn create_machine_inner(
 /// artifact that this same request already performed on a pinned descriptor.
 /// The reuse is granted only when the path about to be used still resolves to
 /// that unchanged inode; otherwise the artifact is verified afresh here. This
-/// is a private request-scoped handoff, not a public option.
+/// is a private request-scoped handoff, not a public option. So is
+/// `memory_handed_over`: the checkpoint's own file holds no RAM, and this
+/// request put what the capturing host sent into its restore tree.
 async fn create_machine_to_end(
     State(state): State<Arc<ApiState>>,
     Json(mut req): Json<CreateMachineRequest>,
     verified: Option<crate::portable_checkpoint::VerifiedSidecar>,
     cached_checkpoint: bool,
+    memory_handed_over: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
     req.fold_cloud_shape().map_err(ApiError::BadRequest)?;
     for (key, value) in &req.labels {
@@ -3419,8 +3534,13 @@ async fn create_machine_to_end(
             }
             Ok::<_, ApiError>(digest)
         }).await.map_err(|e| ApiError::internal(format!("checkpoint verification task: {e}")))??;
-        let manifest = smolvm_pack::packer::read_manifest_from_sidecar(path)
+        let mut manifest = smolvm_pack::packer::read_manifest_from_sidecar(path)
             .map_err(|e| ApiError::internal(format!("read .smolmachine: {}", e)))?;
+        if memory_handed_over {
+            if let Some(checkpoint) = manifest.checkpoint.as_mut() {
+                checkpoint.memory_kept_beside = false;
+            }
+        }
         // Reject a cross-architecture artifact up front (400, not a mid-boot 500):
         // a packed VM/image carries native binaries that cannot run under a
         // different-arch guest kernel. Guest arch must match; host OS need not.
@@ -3675,6 +3795,7 @@ async fn create_machine_to_end(
                 let options = smolvm_pack::extract::SharedExtractOptions {
                     digest,
                     defer_memory_sync: true,
+                    ..Default::default()
                 };
                 let result = crate::portable_checkpoint::materialize_pack_layers_with_options(
                     &name, path, options,
@@ -4788,13 +4909,14 @@ async fn start_machine_transaction(
                 .flatten()
         };
         if let Some(image) = preseeded_image {
+            let mut on_seed = false;
             match crate::image_seed::revalidate_seed(
                 &name_clone,
                 &image,
                 &seed_auth,
                 crate::image_seed::digest_ttl(),
             ) {
-                Ok(true) => {}
+                Ok(true) => on_seed = true,
                 Ok(false) => {
                     seed_image = seedable_image(&image);
                 }
@@ -4808,8 +4930,10 @@ async fn start_machine_transaction(
             // A fresh machine still has the blank disk its create made. When
             // this start is what makes its image seedable (an archive the host
             // fetched now, or a private image whose credentials only the start
-            // carries), the disk holds nothing, so drop it and seed instead.
+            // carries), the disk holds nothing, so drop it and seed instead. A
+            // disk just found to be on the image's seed is not blank.
             if seed_image.is_none()
+                && !on_seed
                 && !stored
                 && crate::image_seed::discard_unbooted_storage(
                     &name_clone,
@@ -7787,8 +7911,12 @@ pub async fn resize_machine(
         if storage_gb > current_storage_gb {
             #[cfg(unix)]
             let on_volume =
-                crate::mighty_volume::grow_storage_disk(&vm_data_dir(&name), storage_gb)
-                    .map_err(|e| ApiError::internal(format!("failed to expand storage: {e}")))?;
+                crate::mighty_volume::grow_storage_disk(&vm_data_dir(&name), storage_gb).map_err(
+                    |error| match error {
+                        crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
+                        error => ApiError::internal(format!("failed to expand storage: {error}")),
+                    },
+                )?;
             #[cfg(not(unix))]
             let on_volume = false;
             if !on_volume {
@@ -9183,6 +9311,10 @@ async fn smolmachine_registry_client(
     };
 
     let mut client = smolvm_registry::RegistryClient::new(base_url);
+    // The check above looked the name up once; the pull looks it up again.
+    if !configured {
+        client = client.public_addresses_only();
+    }
     // Only a registry the operator configured may vouch that a repository
     // holds a blob, letting a copy cached here or on a peer serve the pull.
     if registry_is_configured(&settings.machines, &parsed.registry) {
@@ -9511,14 +9643,14 @@ mod tests {
             ..Default::default()
         };
         let named = options(r#"[{"name":"new","target":"/data"}]"#);
-        let create = restore_create_request("restored", &named, None).unwrap();
+        let create = restore_create_request("restored", &named, None, None).unwrap();
         let named: Vec<_> = create
             .volumes
             .iter()
             .map(|v| (&*v.name, &*v.target))
             .collect();
         assert_eq!(named, [("new", "/data")]);
-        assert!(restore_create_request("restored", &options("new"), None).is_err());
+        assert!(restore_create_request("restored", &options("new"), None, None).is_err());
     }
 
     /// A restore's egress fields reach the create request it runs, so the
@@ -9530,7 +9662,7 @@ mod tests {
             let url = reqwest::Url::parse_with_params("http://node/checkpoint", query).unwrap();
             let uri: axum::http::Uri = url.as_str().parse().unwrap();
             let Query(options) = Query::<RestoreCheckpointQuery>::try_from_uri(&uri).unwrap();
-            restore_create_request("restored", &options, None)
+            restore_create_request("restored", &options, None, None)
         };
         let captured = restore(&[]).unwrap();
         assert_eq!(captured.allowed_cidrs, None);
