@@ -394,6 +394,14 @@ pub(crate) fn resume_vm(
     options: &super::ResumeOptions,
 ) -> Result<StartedVm> {
     let record = get_record(db, name)?;
+    #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
+    let record = {
+        let mut record = record;
+        if let Some(uuid) = &options.nvidia_gpu {
+            record.cuda_gpu_uuid = Some(uuid.clone());
+        }
+        record
+    };
     let started = launch_with_resume(
         &record,
         Some(options),
@@ -507,7 +515,7 @@ fn launch_with_resume(
     let manager = {
         let mut manager = manager;
         if let Some((bundle, gib)) = _resume.and_then(|opts| opts.nvidia.as_ref()) {
-            manager.set_detached_gpu(bundle.clone(), *gib);
+            manager.set_detached_gpu(bundle.clone(), *gib, record.cuda_gpu_uuid.clone());
         }
         manager
     };
@@ -1109,6 +1117,7 @@ fn finish_resumed_execution(db: &SmolvmDb, reviewed: &VmRecord) -> Result<()> {
         }
         record.state = RecordState::Running;
         record.engine_build = Some(crate::ENGINE_BUILD.to_string());
+        record.cuda_gpu_uuid = reviewed.cuda_gpu_uuid.clone();
         record.paused_checkpoint = None;
         Ok(())
     })?;

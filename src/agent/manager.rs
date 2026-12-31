@@ -2384,6 +2384,7 @@ enum TestGpu {
     Detached {
         bundle: PathBuf,
         gib: u32,
+        uuid: Option<String>,
     },
 }
 
@@ -2591,8 +2592,8 @@ impl AgentManager {
     }
 
     #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn set_detached_gpu(&mut self, bundle: PathBuf, gib: u32) {
-        self.cuda_test_bridge = Some(TestGpu::Detached { bundle, gib });
+    pub(crate) fn set_detached_gpu(&mut self, bundle: PathBuf, gib: u32, uuid: Option<String>) {
+        self.cuda_test_bridge = Some(TestGpu::Detached { bundle, gib, uuid });
     }
 
     /// Create a new agent manager with explicit paths (low-level).
@@ -5063,7 +5064,8 @@ impl AgentManager {
         #[cfg(all(feature = "cuda-device", target_os = "linux", target_arch = "x86_64"))]
         {
             cmd.env_remove("SMOLNV_VM_BUNDLE")
-                .env_remove("SMOLNV_VM_GIB");
+                .env_remove("SMOLNV_VM_GIB")
+                .env_remove("SMOLNV_VM_UUID");
             if has_broker && uid_drop_active {
                 return Err(Error::config("--cuda", "test bridge requires a local VMM"));
             }
@@ -5075,7 +5077,10 @@ impl AgentManager {
                     cmd.env("SMOLNV_TEST_BRIDGE", host_only)
                         .env("SMOLNV_TEST_DISCOVERY", discovery);
                 }
-                Some(TestGpu::Detached { bundle, gib }) => {
+                Some(TestGpu::Detached { bundle, gib, uuid }) => {
+                    if let Some(uuid) = uuid {
+                        cmd.env("SMOLNV_VM_UUID", uuid);
+                    }
                     cmd.env("SMOLNV_VM_BUNDLE", bundle)
                         .env("SMOLNV_VM_GIB", gib.to_string());
                 }
@@ -7763,7 +7768,7 @@ mod tests {
         #[cfg(feature = "cuda-device")]
         {
             let mut manager = manager;
-            manager.set_detached_gpu(temp.path().join("device"), 2);
+            manager.set_detached_gpu(temp.path().join("device"), 2, None);
             assert_eq!(manager.kvm_boot_env(2, false), both);
             manager.cuda_test_bridge = Some(TestGpu::Foreground {
                 host_only: temp.path().join("bridge"),

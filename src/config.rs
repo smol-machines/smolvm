@@ -799,6 +799,10 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuda_vram_limit_mib: Option<u64>,
 
+    /// Explicit local GPU assignment for a cooperative CUDA VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_gpu_uuid: Option<String>,
+
     /// Preload this fork lineage's staged CUDA modules while clone workers boot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cuda_preload_modules: bool,
@@ -1226,6 +1230,7 @@ impl VmRecord {
             stop_timeout_secs: None,
             cuda_fork_pool_size: None,
             cuda_vram_limit_mib: None,
+            cuda_gpu_uuid: None,
             cuda_preload_modules: false,
             docker_socket: false,
             auto_ports: None,
@@ -1351,6 +1356,7 @@ impl VmRecord {
             stop_timeout_secs: None,
             cuda_fork_pool_size: None,
             cuda_vram_limit_mib: None,
+            cuda_gpu_uuid: None,
             cuda_preload_modules: false,
             docker_socket: false,
             auto_ports: None,

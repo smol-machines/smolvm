@@ -331,7 +331,9 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             .parent()
             .ok_or_else(|| crate::Error::config("--cuda", "missing VM runtime directory"))?;
         crate::agent::nvidia::wait(runtime)?;
-        let device = smol_nvidia::Broker::start_in(&bundle, gib, runtime)
+        let uuid = std::env::var("SMOLNV_VM_UUID").ok();
+        std::env::remove_var("SMOLNV_VM_UUID");
+        let device = smol_nvidia::Broker::start_on(&bundle, gib, runtime, uuid.as_deref())
             .map_err(|e| crate::Error::agent("start virtual GPU", e.to_string()))?;
         crate::agent::nvidia::record(runtime, device.pid())?;
         std::env::set_var("SMOLNV_TEST_BRIDGE", device.bridge());

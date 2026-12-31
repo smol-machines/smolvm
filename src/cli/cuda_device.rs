@@ -11,6 +11,7 @@ fn invalid(reason: &str) -> Error {
 pub(super) struct Device {
     bundle: PathBuf,
     pub gib: u32,
+    uuid: Option<String>,
 }
 
 impl Device {
@@ -20,11 +21,16 @@ impl Device {
         detached: bool,
     ) -> Result<Option<Broker>> {
         if detached {
-            manager.set_detached_gpu(self.bundle.clone(), self.gib);
+            manager.set_detached_gpu(self.bundle.clone(), self.gib, self.uuid.clone());
             return Ok(None);
         }
-        let broker = Broker::start_with_device_limit(&self.bundle, self.gib)
-            .map_err(|e| invalid(&e.to_string()))?;
+        let broker = Broker::start_on(
+            &self.bundle,
+            self.gib,
+            Path::new("/tmp"),
+            self.uuid.as_deref(),
+        )
+        .map_err(|e| invalid(&e.to_string()))?;
         manager.set_test_gpu(&broker);
         Ok(Some(broker))
     }
@@ -189,5 +195,9 @@ pub(super) fn prepare(
         .push(format!("{}:/opt/smolvm-nvidia:ro", guest.display()));
     params.cuda = false; // The device owns CUDA setup. Keep the legacy record flag clear.
     super::vm_common::build_vm_record(params)?;
-    Ok(Some(Device { bundle, gib }))
+    Ok(Some(Device {
+        bundle,
+        gib,
+        uuid: cmd.cuda_gpu.clone(),
+    }))
 }

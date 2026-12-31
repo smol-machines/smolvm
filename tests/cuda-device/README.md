@@ -15,6 +15,15 @@ A separate run pauses the whole VM between checkpoint and restore, then
 resumes it on the same host. It checks that live handles block pause and
 that resume requires explicit GPU access. Reserve guest RAM for the copy.
 
+For an A → B → A test, supply two distinct full UUIDs from matching R620
+cards on the same host. The test checks each UUID through CUDA, runs a
+kernel using its original handles and verifies every word. Without a second
+UUID it exercises the remap API on one card only.
+
+```sh
+bash tests/cuda-device/check-bundled.sh /path/to/package "$GPU_A" "$GPU_B"
+```
+
 The source-build instructions below are for device development.
 
 The guest kernel translates selected NVIDIA device requests into messages

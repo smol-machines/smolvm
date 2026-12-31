@@ -12,7 +12,16 @@ fn invalid(reason: &'static str) -> Error {
     Error::other(reason)
 }
 
+#[cfg(test)]
 fn selected_gpu(output: &str, bundled: &str, selected: Option<&str>) -> Result<String> {
+    gpu_info(output, bundled, selected).map(|(uuid, _)| uuid)
+}
+
+fn gpu_info<'a>(
+    output: &'a str,
+    bundled: &str,
+    selected: Option<&str>,
+) -> Result<(String, &'a str)> {
     let mut rows = output.lines().filter(|row| {
         selected.is_none_or(|wanted| {
             row.split_once(',')
@@ -79,7 +88,35 @@ fn selected_gpu(output: &str, bundled: &str, selected: Option<&str>) -> Result<S
             )))
         }
     }
-    Ok(id.replace('-', ""))
+    Ok((id.replace('-', ""), pci))
+}
+
+fn assignment(
+    output: &str,
+    version: &str,
+    pin: Option<&str>,
+    requested: Option<&str>,
+    source: Option<&str>,
+) -> Result<String> {
+    if let (Some(pin), Some(target)) = (pin, requested) {
+        if !pin.trim().eq_ignore_ascii_case(target) {
+            return Err(invalid(
+                "GPU selection conflicts with the pinned device bundle",
+            ));
+        }
+    }
+    let (target, pci) = gpu_info(output, version, requested.or(pin))?;
+    if let Some(source) = source {
+        let (old, old_pci) = gpu_info(output, version, Some(source))?;
+        if old != target
+            && (!version.trim().starts_with("620.") || !pci.eq_ignore_ascii_case(old_pci))
+        {
+            return Err(invalid(
+                "GPU reassignment requires R620 and matching PCI device IDs",
+            ));
+        }
+    }
+    Ok(target)
 }
 
 /// One supervised process per trusted VM. Keep alive on the launching thread until VM exit.
@@ -166,6 +203,16 @@ impl Broker {
     /// Put sockets under the VM's private runtime directory so normal VM
     /// removal also reclaims them if the owning VMM is killed.
     pub fn start_in(bundle: &Path, gib: u32, runtime: &Path) -> Result<Self> {
+        Self::start_on(bundle, gib, runtime, None)
+    }
+
+    /// Start on one operator-selected GPU, respecting an existing bundle pin.
+    pub fn start_on(
+        bundle: &Path,
+        gib: u32,
+        runtime: &Path,
+        requested: Option<&str>,
+    ) -> Result<Self> {
         if !(1..=Self::MAX_DEVICE_GIB).contains(&gib) {
             return Err(invalid("GPU allocation budget must be 1 to 256 GiB"));
         }
@@ -174,6 +221,16 @@ impl Broker {
         if !guest.join("init").is_file() {
             return Err(invalid("invalid virtual GPU test bundle"));
         }
+        let uuid = Self::resolve_gpu(&bundle, requested, None)?;
+        Self::spawn(bundle, guest, uuid, gib, runtime)
+    }
+
+    /// Preflight both cards against the same local inventory before consuming a pause.
+    pub fn resolve_gpu(
+        bundle: &Path,
+        requested: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<String> {
         let bundled = std::fs::read_to_string(bundle.join("driver-version")).map_err(|_| {
             invalid("cannot read driver-version, rebuild the device bundle with build-device.sh")
         })?;
@@ -191,12 +248,13 @@ impl Broker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let uuid = selected_gpu(
+        assignment(
             &String::from_utf8_lossy(&output.stdout),
             &bundled,
             selected.as_deref(),
-        )?;
-        Self::spawn(bundle, guest, uuid, gib, runtime)
+            requested,
+            source,
+        )
     }
 
     fn spawn(
@@ -561,6 +619,27 @@ mod tests {
         for invalid in ["", "N/A", "0x233010de, x", "0x23300000", "0xzzzz10de"] {
             assert!(check("620.85.02", invalid).is_err());
         }
+    }
+
+    #[test]
+    fn remapping_checks_both_cards_and_preserves_bundle_pins() {
+        let a = "GPU-00000000-0000-0000-0000-000000000001";
+        let b = "GPU-00000000-0000-0000-0000-000000000002";
+        let rows = format!("{a}, 620.85, 0x2C0510DE\n{b}, 620.85, 0x2C0510DE");
+        let select = |rows: &str, pin| assignment(rows, "620.85", pin, Some(b), Some(a));
+        assert_eq!(select(&rows, None).unwrap(), format!("{:032x}", 2));
+        assert!(select(&rows, Some(a)).is_err());
+        assert!(select(&rows.replacen("2C05", "2330", 1), None).is_err());
+        assert!(select(&rows.replace(a, b), None).is_err());
+        assert!(select(&rows.replace(b, a), None).is_err());
+        assert!(assignment(
+            &rows.replace("620.85", "570.1").replace("2C05", "2330"),
+            "570.1",
+            None,
+            Some(b),
+            Some(a)
+        )
+        .is_err());
     }
 
     #[test]
