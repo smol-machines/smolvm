@@ -141,10 +141,11 @@ pub(crate) fn open_read_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// hard link. A second name is harmless only when nobody but root or this user
 /// could have made it, so the file's directory must belong to root or this user
 /// and be writable by neither its group nor others, and the file must belong to
-/// root or this user. Never through a link, never blocking on a FIFO. Only the
-/// Linux restore shares a RAM image this way.
+/// root or this user: `None` for one that belongs to anyone else, which the
+/// caller may copy but not share. Never through a link, never blocking on a
+/// FIFO. Only the Linux restore shares a RAM image this way.
 #[cfg(all(unix, any(target_os = "linux", test)))]
-pub(crate) fn open_shared_read_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_shared_read_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::MetadataExt;
     let (base, name) = base_and_name(path)?;
     let (dir, _) = unix::open_dirs(base, &[], false)?;
@@ -167,12 +168,7 @@ pub(crate) fn open_shared_read_file(path: &Path) -> std::io::Result<std::fs::Fil
     if !meta.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    if !trusted(meta.uid()) {
-        return Err(std::io::Error::other(
-            "a shared file owned by neither this user nor root",
-        ));
-    }
-    Ok(file)
+    Ok(trusted(meta.uid()).then_some(file))
 }
 
 #[cfg(not(unix))]
@@ -1509,8 +1505,8 @@ mod tests {
         std::fs::hard_link(&image, dir.path().join("restored-machine-link")).unwrap();
 
         let mut read = String::new();
-        std::io::Read::read_to_string(&mut open_shared_read_file(&image).unwrap(), &mut read)
-            .unwrap();
+        let mut shared = open_shared_read_file(&image).unwrap().unwrap();
+        std::io::Read::read_to_string(&mut shared, &mut read).unwrap();
         assert_eq!(read, "ram");
         assert!(
             open_read_file(&image).is_err(),
