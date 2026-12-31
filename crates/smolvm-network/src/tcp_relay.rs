@@ -82,7 +82,12 @@ const FULL_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 /// Their bytes are bounded separately, by the flow's [`QueueBudget`]s.
 const CHANNEL_CAPACITY: usize = 32;
 const RELAY_BUFFER_BYTES: usize = 16 * 1024;
-const CLOSE_RETRY_LIMIT: u16 = 64;
+/// How long a guest gets, once its relay is done, to answer the next resend or
+/// window probe before the flow is given up. smoltcp paces those by how fast
+/// the guest has been answering, from a second apart up to a minute for one
+/// that keeps its window closed, so the whole wait adapts with them. A guest
+/// that is still there answers at once, whether or not it reads.
+const GUEST_ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// The longest an idle relay thread waits before rechecking both directions
 /// on its own. Every way a direction gains work wakes it sooner: the host
 /// socket turning readable or writable, and the poll loop handing it a guest
@@ -257,8 +262,9 @@ struct TrackedConnection {
     buffered_guest_data: Option<Vec<u8>>,
     // partial host->guest payload not yet fully accepted by smoltcp
     buffered_proxy_data: Option<(Vec<u8>, usize)>,
-    // bounded retry count for closing with unsent buffered data
-    close_attempts: u16,
+    // set once the relay ended gracefully: when to give the flow up unless the
+    // guest is heard from first, which clears it
+    give_up_at: Option<smoltcp::time::Instant>,
     // set once we've sent FIN to the guest after the host half-closed, so the
     // HalfClosed handling closes the guest send-half exactly once
     guest_send_closed: bool,
@@ -951,6 +957,7 @@ impl TcpRelayTable {
             return PollIngressSingleResult::None;
         };
         let result = interface.poll_ingress_single(now, device, &mut connection.set);
+        connection.give_up_at = None;
         self.touched.insert(id);
         result
     }
@@ -1049,7 +1056,7 @@ impl TcpRelayTable {
             // After the flow is opened: what the guest sent along with its
             // handshake ACK may already be acknowledged, and then neither the
             // guest nor a timer brings this flow back for it.
-            relay_flow_data(connection, &mut read_buffer);
+            relay_flow_data(connection, &mut read_buffer, now);
             loop {
                 if matches!(
                     interface.poll_egress(now, device, &mut connection.set),
@@ -1062,9 +1069,15 @@ impl TcpRelayTable {
                 self.reap(id);
                 continue;
             }
-            let next = interface
-                .poll_at(now, &connection.set)
-                .map(|at| at.total_millis());
+            let mut next = interface.poll_at(now, &connection.set);
+            if connection.exit_state.load() == RelayExitMode::Graceful {
+                if connection.give_up_at.is_none() {
+                    connection.give_up_at = next_resend(connection, next, now)
+                        .map(|resend| resend + GUEST_ANSWER_LIMIT.into());
+                }
+                next = next.into_iter().chain(connection.give_up_at).min();
+            }
+            let next = next.map(|at| at.total_millis());
             if next != connection.next_poll {
                 connection.next_poll = next;
                 if let Some(at) = next {
@@ -1215,7 +1228,7 @@ impl TcpRelayTable {
                 relay_spawned: false,
                 buffered_guest_data: None,
                 buffered_proxy_data: None,
-                close_attempts: 0,
+                give_up_at: None,
                 guest_send_closed: false,
                 exit_state,
                 reserved_published_port: None,
@@ -1326,7 +1339,7 @@ impl TcpRelayTable {
                 relay_spawned: false,
                 buffered_guest_data: None,
                 buffered_proxy_data: None,
-                close_attempts: 0,
+                give_up_at: None,
                 guest_send_closed: false,
                 exit_state,
                 reserved_published_port: Some(local_port),
@@ -1373,7 +1386,11 @@ impl TcpRelayTable {
 
 /// Move payloads between a flow's smoltcp socket and its host relay, and act
 /// on how the relay ended: close or abort the guest side.
-fn relay_flow_data(connection: &mut TrackedConnection, read_buffer: &mut [u8]) {
+fn relay_flow_data(
+    connection: &mut TrackedConnection,
+    read_buffer: &mut [u8],
+    now: smoltcp::time::Instant,
+) {
     if !connection.relay_spawned {
         return;
     }
@@ -1383,6 +1400,7 @@ fn relay_flow_data(connection: &mut TrackedConnection, read_buffer: &mut [u8]) {
         set.get_mut::<tcp::Socket>(connection.handle),
         connection,
         read_buffer,
+        now,
     );
     connection.set = set;
 }
@@ -1391,6 +1409,7 @@ fn relay_socket_data(
     socket: &mut tcp::Socket<'_>,
     connection: &mut TrackedConnection,
     read_buffer: &mut [u8],
+    now: smoltcp::time::Instant,
 ) {
     match connection.exit_state.load() {
         RelayExitMode::Abort => {
@@ -1398,14 +1417,15 @@ fn relay_socket_data(
             return;
         }
         RelayExitMode::Graceful => {
+            // What the relay left goes out at the guest's pace, in as many
+            // passes as its acknowledgements take; only silence ends it early.
+            if connection.give_up_at.is_some_and(|at| now >= at) {
+                socket.abort();
+                return;
+            }
             flush_proxy_data(socket, connection);
             if connection.buffered_proxy_data.is_none() {
                 socket.close();
-            } else {
-                connection.close_attempts += 1;
-                if connection.close_attempts >= CLOSE_RETRY_LIMIT {
-                    socket.abort();
-                }
             }
             return;
         }
@@ -1483,6 +1503,19 @@ fn take_if_established(connection: &mut TrackedConnection) -> Option<NewTcpConne
     })
 }
 
+/// When a flow whose next timer is due at `next` sends the guest something it
+/// has to answer. A timer within the ACK delay may only be for an ACK, so the
+/// pass it brings decides instead.
+fn next_resend(
+    connection: &TrackedConnection,
+    next: Option<smoltcp::time::Instant>,
+    now: smoltcp::time::Instant,
+) -> Option<smoltcp::time::Instant> {
+    let socket = connection.set.get::<tcp::Socket>(connection.handle);
+    let ack_delay = socket.ack_delay().unwrap_or_default();
+    next.filter(|at| *at > now + ack_delay)
+}
+
 /// Whether a flow is over and can be dropped.
 ///
 /// An aborted socket reaches `Closed` synchronously, but its RST is only
@@ -1502,6 +1535,11 @@ fn take_if_established(connection: &mut TrackedConnection) -> Option<NewTcpConne
 /// In `TIME-WAIT` both ends have closed, but the relay may still have to take
 /// the guest's last bytes: the flow stays for them, at most until that state
 /// times out.
+///
+/// A flow whose relay ended gracefully is only aborted for a guest that went
+/// silent. Its reset gets the one try this pass made: the guest's link address
+/// may have expired by then with no one left to answer for it, and a guest that
+/// does come back draws a reset with its next segment.
 fn flow_finished(connection: &TrackedConnection) -> bool {
     let socket = connection.set.get::<tcp::Socket>(connection.handle);
     let guest_bytes_left = connection.relay_spawned
@@ -1512,7 +1550,9 @@ fn flow_finished(connection: &TrackedConnection) -> bool {
             RelayExitMode::Running | RelayExitMode::HalfClosed
         );
     (socket.state() == tcp::State::TimeWait && !guest_bytes_left)
-        || (socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none())
+        || (socket.state() == tcp::State::Closed
+            && (socket.remote_endpoint().is_none()
+                || connection.exit_state.load() == RelayExitMode::Graceful))
 }
 
 /// Have the host socket reset its connection when it closes, for a flow given
@@ -2744,7 +2784,7 @@ mod tests {
             relay_spawned: true,
             buffered_guest_data: None,
             buffered_proxy_data: None,
-            close_attempts: 0,
+            give_up_at: None,
             guest_send_closed: false,
             exit_state: RelayExitState::new(),
             reserved_published_port: None,
@@ -3488,7 +3528,11 @@ mod tests {
         assert!(!socket.may_recv());
         let mut connection = test_connection_with(to_proxy, socket);
 
-        relay_flow_data(&mut connection, &mut [0u8; RELAY_BUFFER_BYTES]);
+        relay_flow_data(
+            &mut connection,
+            &mut [0u8; RELAY_BUFFER_BYTES],
+            smoltcp::time::Instant::ZERO,
+        );
 
         // to_proxy in the connection must have been dropped (set to None)
         assert!(connection.to_proxy.is_none());
@@ -4141,6 +4185,25 @@ mod tests {
         interface
     }
 
+    /// The [`test_interface`] asking for its own address, which refreshes the
+    /// one entry both ends of a test flow send through.
+    fn gateway_arp_request() -> Vec<u8> {
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        let ip = [100, 96, 0, 1];
+        let ethernet_ipv4_request = [0, 1, 8, 0, 6, 4, 0, 1];
+        [
+            &mac[..],
+            &mac,
+            &[8, 6],
+            &ethernet_ipv4_request,
+            &mac,
+            &ip,
+            &[0; 6],
+            &ip,
+        ]
+        .concat()
+    }
+
     /// The `(source, destination)` of a TCP segment in an Ethernet frame.
     fn tcp_tuple(frame: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
         use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket};
@@ -4720,7 +4783,9 @@ mod tests {
         table: TcpRelayTable,
         relay_wake: Arc<WakePipe>,
         id: u64,
-        opened: Instant,
+        /// The poll loop's clock. Only the test moves it, a millisecond a
+        /// pass or in the steps it takes, so a slow machine shifts no timer.
+        clock: Duration,
     }
 
     impl RelayedFlow {
@@ -4768,8 +4833,12 @@ mod tests {
                 table,
                 relay_wake,
                 id,
-                opened: Instant::now(),
+                clock: Duration::ZERO,
             }
+        }
+
+        fn now_ms(&self) -> i64 {
+            self.clock.as_millis() as i64
         }
 
         fn client(&mut self) -> &mut tcp::Socket<'static> {
@@ -4788,7 +4857,8 @@ mod tests {
         /// One pass of the poll loop. Returns the flow once the guest has
         /// finished opening it, for the test to start its relay or not.
         fn poll(&mut self) -> Option<NewTcpConnection> {
-            let now_ms = self.opened.elapsed().as_millis() as i64;
+            self.clock += Duration::from_millis(1);
+            let now_ms = self.now_ms();
             let established = poll_round(
                 &mut self.table,
                 &mut self.interface,
@@ -4821,16 +4891,79 @@ mod tests {
                 assert!(self.poll().is_none());
             }
         }
+
+        /// Relay `total` bytes from a server that closes after them to a guest
+        /// that closed its side and reads nothing yet, until the relay is done.
+        fn finish_relay_unread(total: usize) -> Self {
+            let server = sending_server(total);
+            let mut flow = Self::open(0);
+            flow.relay_until(server, |flow| {
+                if flow.client().may_send() {
+                    flow.client().close();
+                }
+                flow.tracked().exit_state.load() == RelayExitMode::Graceful
+            });
+            flow
+        }
+
+        /// Pass `time` of the poll loop's clock with the guest there but
+        /// reading nothing: it only answers what the flow sends, and keeps its
+        /// address known. Entries last a minute, as long as the longest wait
+        /// between probes, and one that lapses in between loses the answer.
+        fn sit(&mut self, time: Duration) {
+            let until = self.clock + time;
+            while self.clock < until {
+                self.clock += Duration::from_secs(1);
+                if self.clock.as_secs().is_multiple_of(20) {
+                    self.link.queue.push_back(gateway_arp_request());
+                }
+                // A probe, its answer, and whatever that lets the flow send.
+                for _ in 0..4 {
+                    assert!(self.poll().is_none());
+                }
+            }
+        }
+
+        /// Read to the end of the flow; returns how many bytes that was.
+        fn read_all(&mut self) -> usize {
+            let mut received = 0;
+            let mut buffer = [0u8; 2 * 1024];
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while self.client().may_recv() {
+                assert!(Instant::now() < deadline, "the flow stalled");
+                if let Ok(read) = self.client().recv_slice(&mut buffer) {
+                    received += read;
+                }
+                self.poll();
+            }
+            received
+        }
+
+        /// Pass `time` of the poll loop's clock with the guest gone: nothing
+        /// answers what the flow sends. Returns whether the flow is still held.
+        fn held_without_guest(&mut self, time: Duration) -> bool {
+            let until = self.clock + time;
+            while self.clock < until {
+                self.clock += Duration::from_secs(1);
+                self.link.queue.clear();
+                let now = smoltcp::time::Instant::from_millis(self.now_ms());
+                self.table.service(&mut self.interface, &mut self.link, now);
+            }
+            self.table.active_connections() > 0
+        }
     }
 
     /// A host server that sends `total` bytes on its one connection as fast
-    /// as they are taken, then closes.
+    /// as they are taken, then closes its side and waits for the other: closing
+    /// both at once would answer what the guest still sends with a reset.
     fn sending_server(total: usize) -> SocketAddr {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = stream.write_all(&vec![7u8; total]);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = io::copy(&mut stream, &mut io::sink());
         });
         address
     }
@@ -4986,5 +5119,68 @@ mod tests {
             received.is_some()
         });
         assert_eq!(received, Some(total));
+    }
+
+    #[test]
+    fn a_guest_that_closed_its_side_gets_every_host_byte_at_its_own_pace() {
+        // More than the flow's send buffer and the guest's window hold, so the
+        // finished relay leaves bytes for the poll loop to pass on.
+        let total = 448 * 1024;
+        let mut flow = RelayedFlow::finish_relay_unread(total);
+        flow.settle(Duration::from_millis(50));
+        assert!(flow.tracked().buffered_proxy_data.is_some());
+        // Long enough for the probes of its closed window to be a minute apart.
+        flow.sit(Duration::from_secs(200));
+        assert_eq!(flow.read_all(), total);
+        assert_eq!(flow.client().state(), tcp::State::TimeWait);
+    }
+
+    #[test]
+    fn a_guest_that_closes_between_two_far_probes_keeps_its_flow() {
+        let total = 448 * 1024;
+        let server = sending_server(total);
+        let mut flow = RelayedFlow::open(0);
+        flow.relay_until(server, |flow| {
+            flow.tracked().exit_state.load() == RelayExitMode::HalfClosed
+        });
+        flow.settle(Duration::from_millis(50));
+        // The probes after 63 and 123 seconds are the last before the close.
+        flow.sit(Duration::from_secs(130));
+        // Bytes along with the FIN, so its ACK is a delayed one.
+        flow.client().send_slice(b"bye").unwrap();
+        flow.client().close();
+        flow.relay_until(server, |flow| {
+            flow.tracked().exit_state.load() == RelayExitMode::Graceful
+        });
+        // The next timer is that ACK's. It asks nothing of a guest, though
+        // smoltcp's would challenge it, so here it goes unanswered.
+        flow.poll();
+        assert!(flow.held_without_guest(Duration::from_secs(20)));
+        flow.sit(Duration::from_secs(50));
+        assert_eq!(flow.read_all(), total);
+    }
+
+    #[test]
+    fn a_guest_that_vanishes_while_its_flow_closes_does_not_hold_it() {
+        // With bytes the poll loop still has to pass on, and with all of them
+        // in the flow's send buffer already.
+        for (total, left) in [(448 * 1024, true), (128 * 1024, false)] {
+            // It was answering until now: the next probe is a second away.
+            let mut flow = RelayedFlow::finish_relay_unread(total);
+            flow.settle(Duration::from_millis(50));
+            assert_eq!(flow.tracked().buffered_proxy_data.is_some(), left);
+            assert!(flow.held_without_guest(Duration::from_secs(9)));
+            assert!(!flow.held_without_guest(Duration::from_secs(4)));
+
+            // It has just answered a probe, a minute before the next one.
+            let mut flow = RelayedFlow::finish_relay_unread(total);
+            flow.settle(Duration::from_millis(50));
+            while flow.tracked().next_poll.unwrap() < flow.now_ms() + 55_000 {
+                assert!(flow.clock < Duration::from_secs(300));
+                flow.sit(Duration::from_secs(1));
+            }
+            assert!(flow.held_without_guest(Duration::from_secs(50)));
+            assert!(!flow.held_without_guest(Duration::from_secs(25)));
+        }
     }
 }
