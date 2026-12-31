@@ -88,7 +88,7 @@ static void check_checkpoint_ranges(void) {
   struct session uvm = {.uvm = 12, .binding = 7};
   uint32_t status;
   uint8_t req[33] = {RANGE_CREATE};
-  uint64_t base = checkpoint_base(CP_COMMAND);
+  uint64_t base = 0x1a000;
   uint64_t size = checkpoint_bytes(CP_COMMAND) + 4096;
   memcpy(req + 1, &base, 8);
   memcpy(req + 9, &size, 8);
@@ -97,11 +97,11 @@ static void check_checkpoint_ranges(void) {
   memcpy(req + 9, &size, 8);
   if (hopper570)
     assert(memory_call(&uvm, req, &status) < 0);
-  base += 4096;
+  base += 1;
   memcpy(req + 1, &base, 8);
   assert(memory_call(&uvm, req, &status) < 0);
   req[0] = DYNAMIC_RANGE;
-  base = checkpoint_base(CP_SIGNAL);
+  base = 0x600000;
   size = 4096;
   memcpy(req + 1, &base, 8);
   memcpy(req + 9, &size, 8);

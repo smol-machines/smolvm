@@ -455,17 +455,22 @@ static inline void local_params(unsigned int *p, unsigned int owner) {
   p[16] = LOCAL_BYTES;
   p[18] = LOCAL_BYTES;
 }
-// The R620 checkpoint copy engine reserves these exact low GPU virtual
-// addresses. No arbitrary low mapping, pin or dynamic range is accepted.
-static inline unsigned checkpoint_base(unsigned slot) {
-  static const unsigned bases[] = {
-      0x200000, 0x400000, 0x11000, 0x1a000, 0x600000, 0x800000, 0x1b000, 0x2b000
-  };
-  return slot >= CP_USERD && slot < CP_END ? bases[slot - CP_USERD] : 0;
+// The R620 checkpoint copy engine takes its scratch ranges from the first
+// free addresses of the process, usually from 0x200000 up. A program linked
+// at a fixed address, such as 0x400000, moves them. Accept any low address
+// for these buffers only, with their exact size and alignment.
+static inline int checkpoint_mapped(unsigned slot) {
+  return slot >= CP_USERD && slot < CP_END;
+}
+static inline int checkpoint_address(unsigned slot, unsigned long long base) {
+  unsigned bytes = checkpoint_bytes(slot);
+  unsigned align = bytes == LOCAL_BYTES ? LOCAL_BYTES : 4096;
+  return checkpoint_mapped(slot) && base && !(base & (align - 1)) &&
+         base <= (1ULL << 32) - bytes;
 }
 static inline int checkpoint_range(unsigned long long base, unsigned long long bytes) {
   for (unsigned slot = CP_USERD; slot < CP_END; slot++)
-    if (base == checkpoint_base(slot) && bytes == checkpoint_bytes(slot))
+    if (bytes == checkpoint_bytes(slot) && checkpoint_address(slot, base))
       return 1;
   return 0;
 }
