@@ -21,9 +21,13 @@ install -m644 "$FW"/LICENSE-* "$dest/"
 cd crates/smol-nvidia
 install -m644 build-device.sh driver.sh prepare-installed.sh "$dest/"
 musl-gcc -O2 -Wall -Wextra -Werror -static native/device-init.c -o "$dest/device-init"
-# Linux UAPI headers come from the host. Use musl's libc headers first.
+# The broker sandbox allows glibc's polling syscalls. Other libcs use
+# different syscalls, so keep the host broker on glibc even for static guests.
+host_cc=(cc)
+if [[ -n ${LINUX_GLIBC:-} ]]; then
+    host_cc=(zig cc -target "x86_64-linux-gnu.$LINUX_GLIBC")
+fi
 for major in 570 620; do
-    musl-gcc -static -O2 -Wall -Wextra -Werror -idirafter /usr/include \
-        -idirafter /usr/include/x86_64-linux-gnu -DSMOLNV_SUPERVISED \
+    "${host_cc[@]}" -O2 -s -Wall -Wextra -Werror -DSMOLNV_SUPERVISED \
         -DSMOLNV_DRIVER_MAJOR="$major" native/broker.c -o "$dest/broker-$major"
 done
