@@ -1077,6 +1077,13 @@ pub struct PackManifest {
     #[serde(default)]
     pub smolvm_version: String,
 
+    /// Oldest engine that can continue the running state in `checkpoint`, set
+    /// when the manifest is written. Absent without running state, and on
+    /// checkpoints older than this field, which only an engine as new as
+    /// `smolvm_version` is known to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_engine: Option<String>,
+
     /// Asset inventory - files included in the assets blob.
     pub assets: AssetInventory,
 
@@ -1193,6 +1200,7 @@ impl PackManifest {
             host_platform,
             created: rfc3339_now(),
             smolvm_version: env!("CARGO_PKG_VERSION").to_string(),
+            oldest_engine: None,
             assets: AssetInventory {
                 libraries: Vec::new(),
                 agent_rootfs: AssetEntry {
@@ -1213,7 +1221,19 @@ impl PackManifest {
 
     /// Serialize manifest to JSON.
     pub fn to_json(&self) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec_pretty(self)?)
+        // Worked out here, so nothing that changes a checkpoint on its way to a
+        // file can leave the answer behind.
+        let oldest_engine = self
+            .checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.oldest_engine().to_string());
+        if self.oldest_engine == oldest_engine {
+            return Ok(serde_json::to_vec_pretty(self)?);
+        }
+        Ok(serde_json::to_vec_pretty(&Self {
+            oldest_engine,
+            ..self.clone()
+        })?)
     }
 
     /// Deserialize manifest from JSON.
