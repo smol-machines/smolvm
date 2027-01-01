@@ -215,6 +215,14 @@ fn check_exec_recovery(
         }
         _ => {}
     }
+    // Its VM is up, so it is not "not running", and the start that would suggest
+    // ends what the machine is doing.
+    if resolved == RecordState::Unreachable && record.is_process_alive() {
+        return Err(smolvm::Error::agent(
+            "connect",
+            format!("machine '{name}' is running, but its agent did not answer in time; it may be busy, so retry the command. If it stays this way, stop the machine and start it again."),
+        ));
+    }
     let start_hint = match requested_name {
         Some(n) => format!("smolvm machine start --name {n}"),
         None => "smolvm machine start".to_owned(),
@@ -248,6 +256,29 @@ mod exec_recovery_tests {
         assert_eq!(
             db.get_vm("worker").unwrap().unwrap().state,
             RecordState::Running
+        );
+    }
+
+    /// A start, which the message for a stopped machine suggests, would end
+    /// what a busy machine is doing.
+    #[test]
+    fn a_machine_too_busy_to_answer_is_not_called_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SmolvmDb::open_at(&dir.path().join("test.db")).unwrap();
+        let mut record = VmRecord::new("worker".to_owned(), 1, 256, vec![], vec![], false);
+        record.state = RecordState::Running;
+        let message = |record: &VmRecord| {
+            check_exec_recovery(&db, record, None, RecordState::Unreachable, || None)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(message(&record).contains("is not running"));
+        record.pid = Some(std::process::id() as i32);
+        record.pid_start_time = smolvm::process::process_start_time(std::process::id() as i32);
+        let busy = message(&record);
+        assert!(
+            busy.contains("did not answer in time") && !busy.contains("is not running"),
+            "{busy}"
         );
     }
 }

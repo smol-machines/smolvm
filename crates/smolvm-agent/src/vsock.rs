@@ -29,6 +29,10 @@ mod linux {
     const AF_VSOCK: libc::c_int = 40;
     const VMADDR_CID_ANY: u32 = u32::MAX;
 
+    /// Host connections the kernel holds until the agent accepts them. Past
+    /// this many the guest refuses, and the host has to ask again.
+    const LISTEN_BACKLOG: libc::c_int = 128;
+
     #[repr(C)]
     struct sockaddr_vm {
         svm_family: libc::sa_family_t,
@@ -69,7 +73,7 @@ mod linux {
                 }
 
                 // Listen
-                if libc::listen(fd.as_raw_fd(), 1) < 0 {
+                if libc::listen(fd.as_raw_fd(), LISTEN_BACKLOG) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
 
