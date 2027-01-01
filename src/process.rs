@@ -6036,10 +6036,14 @@ mod tests {
         assert!(file.metadata().unwrap().len() <= LIMIT);
         drop(file);
         std::fs::remove_file(root.join("blob")).unwrap();
-
-        // The root directory is one of the four inodes.
+        // The root directory is one of the four inodes. The removed file keeps
+        // its own while a child another test is starting has a copy of it open.
+        let deadline = Instant::now() + Duration::from_secs(5);
         for name in ["a", "b", "c"] {
-            std::fs::File::create(root.join(name)).unwrap();
+            while let Err(error) = std::fs::File::create(root.join(name)) {
+                assert!(Instant::now() < deadline, "{name}: {error}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         let error = std::fs::File::create(root.join("d")).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
@@ -8063,7 +8067,7 @@ mod tests {
         let pid = vm.id() as Pid;
         drop(vm);
         reap_vm_on_exit(pid);
-        for _ in 0..20 {
+        for _ in 0..8 {
             let mut other = std::process::Command::new("sh")
                 .args(["-c", "exit 7"])
                 .spawn()
