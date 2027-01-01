@@ -259,6 +259,7 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
         .map(|d| {
             let name = d["annotations"]["io.containerd.image.name"]
                 .as_str()
+                .or_else(|| d["annotations"]["org.opencontainers.image.ref.name"].as_str())
                 .map(String::from);
             (d, name, 0)
         })
@@ -272,7 +273,7 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
         )
         .map_err(|e| format!("{digest}: {e}"))?;
         if let Some(manifests) = doc["manifests"].as_array() {
-            // An index: take the entry for this host's platform.
+            // An index: take the entry for this host's Linux platform.
             if nesting == MAX_INDEX_NESTING {
                 return Err(format!(
                     "{digest}: image indexes nest deeper than {MAX_INDEX_NESTING} levels"
@@ -281,7 +282,8 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
             let arch = super::util::host_arch();
             let chosen = manifests
                 .iter()
-                .find(|m| m["platform"]["architecture"] == arch)
+                .find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch)
+                .or_else(|| manifests.iter().find(|m| m["platform"]["os"] == "linux"))
                 .or_else(|| manifests.first());
             if let Some(m) = chosen {
                 pending.push((m.clone(), name, nesting + 1));
@@ -1711,6 +1713,68 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"manifests": [descriptor]})).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn oci_index_reads_ref_name_and_selects_linux_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("blobs/sha256")).unwrap();
+        let blob = |bytes: &[u8]| {
+            let hash = hex::encode(Sha256::digest(bytes));
+            std::fs::write(root.join("blobs/sha256").join(&hash), bytes).unwrap();
+            format!("sha256:{hash}")
+        };
+        let arch = super::super::util::host_arch();
+        let win_cfg = blob(
+            &serde_json::to_vec(&serde_json::json!({"architecture": arch, "os": "windows"}))
+                .unwrap(),
+        );
+        let linux_cfg = blob(
+            &serde_json::to_vec(&serde_json::json!({"architecture": arch, "os": "linux"})).unwrap(),
+        );
+        let win_manifest = blob(
+            &serde_json::to_vec(&serde_json::json!({"config": {"digest": win_cfg}, "layers": []}))
+                .unwrap(),
+        );
+        let linux_manifest = blob(
+            &serde_json::to_vec(
+                &serde_json::json!({"config": {"digest": linux_cfg}, "layers": []}),
+            )
+            .unwrap(),
+        );
+        let nested = blob(
+            &serde_json::to_vec(&serde_json::json!({
+                "manifests": [
+                    {
+                        "digest": win_manifest,
+                        "platform": {"os": "windows", "architecture": arch}
+                    },
+                    {
+                        "digest": linux_manifest,
+                        "platform": {"os": "linux", "architecture": arch}
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+        std::fs::write(
+            root.join("index.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "manifests": [{
+                    "digest": nested,
+                    "annotations": {"org.opencontainers.image.ref.name": "ghcr.io/org/app:v1"}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let images = read_images(root).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].repo_tags, vec!["ghcr.io/org/app:v1"]);
+        let cfg: serde_json::Value = serde_json::from_slice(&images[0].config).unwrap();
+        assert_eq!(cfg["os"], "linux");
     }
 
     #[test]
