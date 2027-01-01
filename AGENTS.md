@@ -460,7 +460,9 @@ command saved with the machine. The value is what it prints, without the last
 newline. It fails the launch if it exits with an error, prints nothing, or runs
 longer than 60 seconds. Use an absolute path or a program on `PATH`. The command
 is saved with the machine, so do not write the secret itself in it. A Smolfile
-cannot name a command. For a variable bound with `--credential`, the command runs
+may name one as `{ from_command = "..." }`, which `machine run` and
+`machine create` refuse, showing the command, unless given
+`--allow-secret-commands`. For a variable bound with `--credential`, the command runs
 once per start, and `machine credentials refresh` runs it again.
 
 **Threat model:** this is defense-in-depth, not zero-knowledge. The target

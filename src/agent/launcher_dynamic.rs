@@ -1254,16 +1254,10 @@ fn has_hypervisor_entitlement() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return true;
     };
-    // The packed run/start paths install a global `waitpid(-1)` SIGCHLD reaper
-    // before forking (`process::install_sigchld_handler`), which can reap
-    // `codesign` before `output()` waits and yield ECHILD — the same race
-    // `smolvm_pack::signing` documents. Probe under the default disposition.
-    let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let probed = std::process::Command::new("codesign")
         .args(["-d", "--entitlements", "-"])
         .arg(&exe)
         .output();
-    unsafe { libc::signal(libc::SIGCHLD, previous) };
 
     let Ok(out) = probed else {
         return true;

@@ -116,10 +116,20 @@ GCP_CREDS    = { from_file = "/abs/creds.json" }  # absolute host file (at launc
 API_TOKEN    = { from_keychain = "acme-api/ci" }  # macOS Keychain or Linux Secret Service item, SERVICE[/ACCOUNT] (at launch)
 ```
 
-A Smolfile cannot name a command to run on the host, because it often comes with
-someone else's repository. To take a secret from a command, such as a password
-manager's CLI, pass `--secret-command GUEST_VAR=COMMAND` to `machine run`,
-`create`, `exec` or `branch`.
+A secret can also be what a command prints, such as a password manager's CLI:
+
+```toml
+[secrets]
+API_KEY = { from_command = "op read op://dev/api/key" }
+```
+
+The command runs on your computer, and a Smolfile often comes with someone
+else's repository. `machine run` and `machine create` therefore refuse it and
+show the command; once you trust it, pass `--allow-secret-commands`. Each person
+needs the flag when they create the machine, not when they start it or run
+commands in it. `pack create` always refuses a command. To name one without a
+Smolfile, pass `--secret-command GUEST_VAR=COMMAND` to `machine run`, `create`,
+`exec` or `branch`.
 
 Credential bindings are `[[network.credentials]]` tables, described in
 [credential substitution](credential-substitution.md). The other accepted keys

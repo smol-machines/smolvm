@@ -21,11 +21,35 @@ pub fn load(path: &std::path::Path) -> smolvm::Result<Smolfile> {
     smolvm::smolfile::load(path)
 }
 
+/// Load the Smolfile a machine is made from. One that takes a secret from a
+/// host command is refused unless the user passed `--allow-secret-commands`.
+fn load_for_machine(
+    path: &std::path::Path,
+    allow_secret_commands: bool,
+) -> smolvm::Result<Smolfile> {
+    let smolfile = smolvm::smolfile::load_allowing_secret_commands(path)?;
+    if allow_secret_commands || smolfile.secrets.values().all(|r| r.from_command.is_none()) {
+        return Ok(smolfile);
+    }
+    // The plain load names the commands it refuses.
+    ::smolfile::load(path).map_err(|e| {
+        let reason = match &e {
+            ::smolfile::SmolfileError::Parse { source, .. } => source.message().to_string(),
+            other => other.to_string(),
+        };
+        smolvm::Error::config(
+            format!("read {}", path.display()),
+            format!("{reason}; if you trust it, pass --allow-secret-commands"),
+        )
+    })
+}
+
 /// Whether the Smolfile at `path` binds credentials (`[[network.credentials]]`),
 /// for flags decided before the Smolfile is merged. An unreadable one binds
 /// none here; the merge reports why.
 pub fn binds_credentials(path: Option<&std::path::Path>) -> bool {
-    path.and_then(|path| load(path).ok())
+    // Only read here: nothing it names is run.
+    path.and_then(|path| smolvm::smolfile::load_allowing_secret_commands(path).ok())
         .and_then(|smolfile| smolfile.network)
         .is_some_and(|network| !network.credentials.is_empty())
 }
@@ -211,6 +235,7 @@ pub fn build_create_spec(
     cli_workdir: Option<String>,
     cli_user: Option<String>,
     smolfile_path: Option<PathBuf>,
+    allow_secret_commands: bool,
     cli_storage_gb: Option<u64>,
     cli_overlay_gb: Option<u64>,
     cli_block_io: Option<BlockIoEngine>,
@@ -304,7 +329,7 @@ pub fn build_create_spec(
         auth: sf_auth,
         // Deployment metadata for a control plane, not a machine option.
         service: _,
-    } = load(&path)?;
+    } = load_for_machine(&path, allow_secret_commands)?;
     let auto_graph = sf_auto_graph.unwrap_or(false);
     let cuda = sf_cuda.unwrap_or(false) || auto_graph;
     let fork = sf_fork.unwrap_or_default();
@@ -619,6 +644,7 @@ pub fn build_create_params(
     cli_workdir: Option<String>,
     cli_user: Option<String>,
     smolfile_path: Option<PathBuf>,
+    allow_secret_commands: bool,
     cli_storage_gb: Option<u64>,
     cli_overlay_gb: Option<u64>,
     cli_block_io: Option<BlockIoEngine>,
@@ -646,6 +672,7 @@ pub fn build_create_params(
         cli_workdir,
         cli_user,
         smolfile_path,
+        allow_secret_commands,
         cli_storage_gb,
         cli_overlay_gb,
         cli_block_io,
@@ -1105,6 +1132,36 @@ mod tests {
         }
     }
 
+    /// A Smolfile runs a command on the host only for a user who allowed it,
+    /// who is told which command it is and how.
+    #[test]
+    fn a_secret_command_in_a_smolfile_needs_the_users_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Smolfile");
+        std::fs::write(
+            &path,
+            "[secrets]\nTOKEN = { from_command = \"gh auth token\" }\n",
+        )
+        .unwrap();
+        let error = load_for_machine(&path, false).unwrap_err().to_string();
+        assert!(
+            error.contains("TOKEN runs \"gh auth token\"")
+                && error.contains("--allow-secret-commands")
+                && !error.contains('\n'),
+            "{error}"
+        );
+        assert!(load(&path).is_err(), "nor does a pack carry one");
+        std::fs::write(
+            &path,
+            "[secrets]\nTOKEN = { from_command = \"gh auth token\" }\n",
+        )
+        .unwrap();
+        let secrets = load_for_machine(&path, true).unwrap().secrets;
+        assert!(secrets["TOKEN"].from_command.is_some());
+        std::fs::write(&path, "[secrets]\nTOKEN = { from_env = \"HOME\" }\n").unwrap();
+        assert!(load_for_machine(&path, false).is_ok());
+    }
+
     fn build_from_smolfile(path: PathBuf) -> smolvm::Result<CreateVmParams> {
         build_create_params(
             "test-vm".to_string(),
@@ -1124,6 +1181,7 @@ mod tests {
             None,
             None,
             Some(path),
+            false,
             None,
             None,
             None,
@@ -1551,6 +1609,7 @@ allow_private = ["192.168.1.0/24"]
             None,
             None,
             Some(path),
+            false,
             None,
             None,
             None,
@@ -1619,6 +1678,7 @@ allow_private = ["192.168.1.0/24"]
             None,
             None,
             Some(path),
+            false,
             None,
             None,
             None,
@@ -1813,6 +1873,7 @@ mod resource_cap_precedence_tests {
             None,
             None,
             smolfile_path,
+            false,
             None,
             None,
             None,
@@ -1980,6 +2041,7 @@ mod smolfile_local_image_tests {
             None,
             None,
             Some(path),
+            false,
             None,
             None,
             None,
@@ -2013,6 +2075,7 @@ mod smolfile_local_image_tests {
             None,
             None,
             None,
+            false,
             None,
             None,
             None,
@@ -2163,6 +2226,7 @@ mod cli_entrypoint_tests {
             None,
             None,
             Some(path),
+            false,
             None,
             None,
             None,

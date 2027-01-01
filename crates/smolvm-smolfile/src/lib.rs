@@ -156,8 +156,10 @@
 //! | `from_env` | string | Host environment variable to read at exec time |
 //! | `from_file` | string | Absolute host file path to read at exec time |
 //! | `from_keychain` | string | Host keychain item (`SERVICE` or `SERVICE/ACCOUNT`) to read at exec time |
+//! | `from_command` | string | Host command whose output is the value; refused by [`parse`] and [`load`] |
 //!
-//! A host command is not accepted here; use `--secret-command` on the command line.
+//! A `from_command` runs on this computer, so only [`load_allowing_secret_commands`]
+//! accepts one, for a caller whose user has said so.
 //!
 //! # Command Model
 //!
@@ -276,7 +278,7 @@ pub struct Smolfile {
     /// entry maps an env var name to a reference (a host store entry, host
     /// env var, or file) — never an inline value. The plaintext is resolved
     /// on the host at exec time and never written to the VM record or DB.
-    #[serde(default, deserialize_with = "secrets_without_commands")]
+    #[serde(default)]
     pub secrets: std::collections::BTreeMap<String, smolvm_protocol::SecretRef>,
     /// Working directory inside the VM.
     pub workdir: Option<String>,
@@ -533,30 +535,48 @@ pub struct ServiceConfig {
 // Parsing
 // ============================================================================
 
-/// Parse a Smolfile from a TOML string.
+/// Parse a Smolfile from a TOML string, refusing a secret taken from a host
+/// command (see [`load_allowing_secret_commands`]).
 pub fn parse(content: &str) -> Result<Smolfile, toml::de::Error> {
-    toml::from_str(content)
+    let smolfile = toml::from_str(content)?;
+    refuse_secret_commands(&smolfile)?;
+    Ok(smolfile)
 }
 
-/// Read `[secrets]`, refusing `from_command`: a Smolfile often comes with
-/// someone else's repository, and using it must not run their code on the host.
-fn secrets_without_commands<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<std::collections::BTreeMap<String, smolvm_protocol::SecretRef>, D::Error> {
-    let secrets = std::collections::BTreeMap::<String, smolvm_protocol::SecretRef>::deserialize(
-        deserializer,
-    )?;
-    if let Some((name, _)) = secrets.iter().find(|(_, r)| r.from_command.is_some()) {
-        return Err(serde::de::Error::custom(format!(
-            "secret '{name}': a Smolfile cannot run a command on this computer; \
-             pass --secret-command {name}=COMMAND instead"
-        )));
+/// Refuse `from_command`, naming each command: a Smolfile often comes with
+/// someone else's repository, and using it must not run their code on the host
+/// unasked. The commands are quoted, so none can pass itself off as another.
+fn refuse_secret_commands(smolfile: &Smolfile) -> Result<(), toml::de::Error> {
+    let commands: Vec<_> = smolfile
+        .secrets
+        .iter()
+        .filter_map(|(name, r)| Some(format!("{name} runs {:?}", r.from_command.as_ref()?)))
+        .collect();
+    if commands.is_empty() {
+        return Ok(());
     }
-    Ok(secrets)
+    Err(serde::de::Error::custom(format!(
+        "a secret in this Smolfile is the output of a command on this computer, \
+         which a Smolfile may not run unasked: {}",
+        commands.join(", ")
+    )))
 }
 
-/// Load and parse a Smolfile from a file path.
+/// Load and parse a Smolfile from a file path, refusing a secret taken from a
+/// host command (see [`load_allowing_secret_commands`]).
 pub fn load(path: &Path) -> Result<Smolfile, SmolfileError> {
+    let smolfile = load_allowing_secret_commands(path)?;
+    refuse_secret_commands(&smolfile).map_err(|e| SmolfileError::Parse {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    Ok(smolfile)
+}
+
+/// [`load`], accepting secrets that are the output of a host command
+/// (`from_command`). Resolving one runs the Smolfile's command on this
+/// computer: only for a caller whose user has allowed that.
+pub fn load_allowing_secret_commands(path: &Path) -> Result<Smolfile, SmolfileError> {
     let content = std::fs::read_to_string(path).map_err(|e| SmolfileError::Read {
         path: path.display().to_string(),
         source: e,
@@ -614,11 +634,30 @@ mod tests {
     }
 
     #[test]
-    fn a_smolfile_cannot_name_a_secret_command() {
-        let error = parse("[secrets]\nTOKEN = { from_command = \"gh auth token\" }\n")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("--secret-command TOKEN="), "{error}");
+    fn a_secret_command_is_refused_by_name_unless_allowed() {
+        let content = "[secrets]\nTOKEN = { from_command = \"gh auth token\" }\n\
+                       KEY = { from_command = \"evil\\u001b[2K\\rop read x\" }\n\
+                       PLAIN = { from_env = \"HOME\" }\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Smolfile");
+        std::fs::write(&path, content).unwrap();
+        for error in [
+            parse(content).unwrap_err().to_string(),
+            load(&path).unwrap_err().to_string(),
+        ] {
+            assert!(error.contains("TOKEN runs \"gh auth token\""), "{error}");
+            assert!(error.contains("KEY runs \"evil"), "{error}");
+            assert!(
+                !error.contains('\u{1b}') && !error.contains("PLAIN"),
+                "{error}"
+            );
+        }
+        let secrets = load_allowing_secret_commands(&path).unwrap().secrets;
+        assert_eq!(
+            secrets["TOKEN"].from_command.as_deref(),
+            Some("gh auth token")
+        );
+        assert!(parse("[secrets]\nPLAIN = { from_env = \"HOME\" }\n").is_ok());
     }
 
     #[test]
