@@ -999,6 +999,13 @@ fn pump_loop(
         open_fifo_writer(&stdio.stderr)
     };
     let mut stdin = open_fifo_stdin(&stdio.stdin);
+    // The agent pipes a non-tty process's stdin; with no fifo to forward from,
+    // close it at once, as runc hands such a process /dev/null.
+    if stdin.is_none() && !stdio.terminal {
+        client
+            .send_raw(&AgentRequest::Stdin { data: Vec::new() })
+            .map_err(|e| format!("send stdin EOF: {e}"))?;
+    }
 
     // Poll-cadence read timeout for the frame loop; the guard restores the
     // default on drop (moot — the connection is dropped with the pump).
@@ -1023,7 +1030,16 @@ fn pump_loop(
                         .map_err(|e| format!("send Resize: {e}"))?;
                 }
                 Ok(PumpCmd::CloseStdin) => {
-                    if stdin.take().is_some() {
+                    if let Some(mut f) = stdin.take() {
+                        // containerd closes its end before CloseIO, so the fifo can
+                        // still hold a pipe buffer of input: forward it first.
+                        while let Ok(n @ 1..) = f.read(&mut inbuf) {
+                            client
+                                .send_raw(&AgentRequest::Stdin {
+                                    data: inbuf[..n].to_vec(),
+                                })
+                                .map_err(|e| format!("send Stdin: {e}"))?;
+                        }
                         // Empty Stdin frame = EOF (matches the interactive protocol).
                         client
                             .send_raw(&AgentRequest::Stdin { data: Vec::new() })
@@ -2443,6 +2459,106 @@ mod pod_request_tests {
                 .unwrap_or(0),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod stdin_pump_tests {
+    //! The real pump against an agent that records the `Stdin` frames it gets,
+    //! with input written into a real fifo in the order containerd writes it.
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// Runs one process through `run_pump` and returns the input the agent
+    /// received before the EOF frame, or `None` if no EOF came.
+    fn input_seen_by_agent(input: Option<&[u8]>) -> Option<Vec<u8>> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let agent = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let mut header = [0u8; 4];
+                stream.read_exact(&mut header).ok()?;
+                let mut body = vec![0u8; u32::from_be_bytes(header) as usize];
+                stream.read_exact(&mut body).ok()?;
+                let reply = match smolvm_protocol::binary_stream::decode_request(&body)
+                    .unwrap()
+                    .body
+                {
+                    AgentRequest::PodStart { .. } => AgentResponse::Started,
+                    AgentRequest::Stdin { data } if data.is_empty() => AgentResponse::Exited {
+                        exit_code: 0,
+                        oom: false,
+                    },
+                    AgentRequest::Stdin { data } => {
+                        seen.extend(data);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                stream
+                    .write_all(&smolvm_protocol::encode_message(&reply).unwrap())
+                    .unwrap();
+                if matches!(reply, AgentResponse::Exited { .. }) {
+                    return Some(seen);
+                }
+            }
+        });
+
+        let fifo = dir.path().join("stdin");
+        if input.is_some() {
+            nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        }
+        let stdio = Stdio {
+            stdin: match input {
+                Some(_) => fifo.to_str().unwrap().to_string(),
+                None => String::new(),
+            },
+            stdout: String::new(),
+            stderr: String::new(),
+            terminal: false,
+        };
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let exit_tx = Arc::new(watch::channel(None).0);
+        let pump = std::thread::spawn(move || {
+            run_pump(socket, "c".into(), None, stdio, exit_tx, cmd_rx, started_tx)
+        });
+        started_rx.recv().unwrap().unwrap();
+        if let Some(input) = input {
+            // containerd's order: copy all of it, close its end, then CloseIO.
+            let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            writer.write_all(input).unwrap();
+            drop(writer);
+            cmd_tx.send(PumpCmd::CloseStdin).unwrap();
+        }
+        let seen = agent.join().unwrap();
+        pump.join().unwrap();
+        seen
+    }
+
+    #[test]
+    fn stdin_written_before_close_io_reaches_the_process_before_eof() {
+        let mebibyte: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
+        for input in [&b"hello\n"[..], &mebibyte[..64 << 10], &mebibyte] {
+            let seen = input_seen_by_agent(Some(input)).expect("EOF frame");
+            assert!(
+                seen == input,
+                "the process read {} of {} bytes",
+                seen.len(),
+                input.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_without_stdin_reads_eof_at_once() {
+        assert_eq!(input_seen_by_agent(None), Some(Vec::new()));
     }
 }
 
