@@ -26,6 +26,8 @@ pub mod serve;
 pub mod serve_tls;
 pub mod smolfile;
 pub mod vm_common;
+#[cfg(unix)]
+pub mod volume;
 
 use std::io::Write;
 

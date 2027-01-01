@@ -29,6 +29,18 @@ For parallel work, [branch the machine](branching.md) to give each agent its own
 If `agent-data` is a directory in your current folder, SmolVM mounts that
 directory. Choose a volume name that doesn't match a local directory.
 
+A volume stays until you delete it. `smolvm volume usage` shows what each
+namespace keeps in the store, and `smolvm volume rm` deletes one:
+
+```bash
+smolvm volume usage
+smolvm volume rm agent-data
+```
+
+A volume made with `--volume-namespace` is deleted with the same
+`--namespace`. A volume that a paused machine holds is refused until that
+machine is resumed or deleted.
+
 ## S3 buckets
 
 `-v s3://BUCKET[/PREFIX]:/PATH[:ro]` mounts an S3-compatible bucket in the
