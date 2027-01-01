@@ -1134,6 +1134,16 @@ pub struct RunCmd {
     )]
     pub secret_command: Vec<String>,
 
+    /// Let the Smolfile take secrets from commands it names (`from_command`).
+    /// They run on this computer, as you: read them first, and allow only a
+    /// Smolfile you trust.
+    #[arg(
+        long = "allow-secret-commands",
+        requires = "smolfile",
+        help_heading = "Security"
+    )]
+    pub allow_secret_commands: bool,
+
     /// Run command before the workload (can be used multiple times); the same
     /// as `init` in a Smolfile, which the CLI form extends when both are given.
     /// Init provisions the machine, so it runs as root regardless of `--user`
@@ -1473,9 +1483,11 @@ fn rule_as_create_flag(rule: &smolvm_protocol::EgressRule) -> Option<(&'static s
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_init_layer(
     params: &vm_common::CreateVmParams,
     smolfile: Option<&Path>,
+    allow_secret_commands: bool,
     cli_init: &[String],
     rebuild: bool,
     digest: Option<&str>,
@@ -1557,6 +1569,9 @@ fn ensure_init_layer(
         if let Some(sf) = smolfile {
             create.push("--smolfile".into());
             create.push(sf.to_string_lossy().to_string());
+            if allow_secret_commands {
+                create.push("--allow-secret-commands".into());
+            }
         }
         if let Some(image) = &params.image {
             create.push("--image".into());
@@ -1780,6 +1795,7 @@ impl RunCmd {
             self.workdir.clone(),
             self.user.clone(),
             self.smolfile.clone(),
+            self.allow_secret_commands,
             self.storage,
             self.overlay,
             self.block_io,
@@ -2195,6 +2211,7 @@ impl RunCmd {
             let cached = ensure_init_layer(
                 &params,
                 self.smolfile.as_deref(),
+                self.allow_secret_commands,
                 &self.init,
                 self.rebuild_init_cache,
                 resolved_digest.as_deref(),
@@ -3625,6 +3642,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             None,
             None,
@@ -6469,6 +6487,16 @@ pub struct CreateCmd {
     )]
     pub secret_command: Vec<String>,
 
+    /// Let the Smolfile take secrets from commands it names (`from_command`).
+    /// They run on this computer, as you: read them first, and allow only a
+    /// Smolfile you trust.
+    #[arg(
+        long = "allow-secret-commands",
+        requires = "smolfile",
+        help_heading = "Security"
+    )]
+    pub allow_secret_commands: bool,
+
     /// Load configuration from a Smolfile (TOML)
     #[arg(long = "smolfile", visible_short_alias = 's', value_name = "PATH")]
     pub smolfile: Option<PathBuf>,
@@ -6887,6 +6915,7 @@ impl CreateCmd {
             secret_file,
             secret_keychain,
             secret_command,
+            allow_secret_commands,
             smolfile,
             spec_stdin,
             // The source.
@@ -6930,6 +6959,7 @@ impl CreateCmd {
             workdir.clone(),
             user.clone(),
             smolfile.clone(),
+            *allow_secret_commands,
             *storage,
             *overlay,
             *block_io,

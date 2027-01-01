@@ -23,6 +23,13 @@ pub fn load(path: &Path) -> crate::Result<Smolfile> {
     smolfile::load(path).map_err(|e| crate::Error::config("load smolfile", e.to_string()))
 }
 
+/// [`load`], accepting secrets that are the output of a host command: for a
+/// user who has said this Smolfile may run one.
+pub fn load_allowing_secret_commands(path: &Path) -> crate::Result<Smolfile> {
+    smolfile::load_allowing_secret_commands(path)
+        .map_err(|e| crate::Error::config("load smolfile", e.to_string()))
+}
+
 // ============================================================================
 // Network helpers (smolvm-specific, depend on ipnet and std::net)
 // ============================================================================

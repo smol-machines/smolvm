@@ -7,7 +7,7 @@
 use std::os::fd::IntoRawFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 #[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -180,11 +180,6 @@ mod win {
         Some((cpu_time_ns, pmc.WorkingSetSize as u64))
     }
 }
-
-/// Flag indicating whether SIGCHLD handler has been installed. Only the Unix
-/// SIGCHLD-reaping path uses this; Windows has no zombie-reaping model.
-#[cfg_attr(not(unix), allow(dead_code))]
-static SIGCHLD_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Default timeout for graceful shutdown before SIGKILL.
 pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3512,65 +3507,31 @@ fn exit_code_of(status: libc::c_int) -> i32 {
     }
 }
 
-/// Install a GLOBAL SIGCHLD handler that reaps every terminated child via
-/// `waitpid(-1, WNOHANG)`. Used only by the `pack_run` fork-pool paths (single
-/// process, no concurrent `.output()` subprocesses racing it).
+/// Collect this process's VM child as soon as it exits, so it does not linger
+/// as a zombie. For the packed launches, which start one VM and never wait for
+/// it; `serve` uses [`register_vm_child`] and [`reap_vm_children`].
 ///
-/// **Do NOT use this in `serve`** — its concurrent VM boots run `busctl`/`mkfs`
-/// `.output()` calls that this handler would reap out from under, causing
-/// `ECHILD`. `serve` uses the selective [`register_vm_child`]/[`reap_vm_children`]
-/// pair instead.
-///
-/// The handler is only installed once; subsequent calls are no-ops.
-///
-/// # Safety
-///
-/// This function installs a signal handler which must be async-signal-safe.
-/// The handler only calls waitpid() which is safe.
+/// A thread waits for that one child. A SIGCHLD handler collecting any child
+/// would take the exit status of other programs this process runs, such as the
+/// command a secret comes from, before whoever started them could read it.
 #[cfg(unix)]
-pub fn install_sigchld_handler() {
-    // Only install once
-    if SIGCHLD_HANDLER_INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = sigchld_handler as *const () as usize;
-        sa.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
-        libc::sigemptyset(&mut sa.sa_mask);
-
-        if libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut()) != 0 {
-            // Failed to install handler, reset flag
-            SIGCHLD_HANDLER_INSTALLED.store(false, Ordering::SeqCst);
-            tracing::warn!("failed to install SIGCHLD handler");
-        } else {
-            tracing::debug!("installed SIGCHLD handler for zombie reaping");
-        }
+pub fn reap_vm_on_exit(pid: Pid) {
+    let waiter = std::thread::Builder::new()
+        .name("reap-vm".to_string())
+        .spawn(move || {
+            while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        });
+    if let Err(error) = waiter {
+        tracing::warn!(%error, "no thread to collect the VM process when it exits");
     }
 }
 
-/// Windows has no SIGCHLD / zombie-reaping model; child cleanup is handled by
-/// the OS when the last handle closes. This is a no-op.
+/// Windows has no zombies: the OS cleans up when the last handle closes.
 #[cfg(not(unix))]
-pub fn install_sigchld_handler() {}
-
-/// SIGCHLD signal handler that reaps zombie children.
-///
-/// This handler is async-signal-safe as it only calls waitpid().
-#[cfg(unix)]
-extern "C" fn sigchld_handler(_sig: libc::c_int) {
-    // Reap all terminated children (non-blocking)
-    // Loop until no more children to reap
-    loop {
-        let result = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
-        if result <= 0 {
-            // No more children to reap (0) or error (-1)
-            break;
-        }
-        // Successfully reaped a child, continue to check for more
-    }
-}
+pub fn reap_vm_on_exit(_pid: Pid) {}
 
 /// Check if a process is alive.
 ///
@@ -8088,6 +8049,34 @@ mod tests {
             "the boot path still sees the signal"
         );
         assert_eq!(try_wait(pid), None, "the status is handed out once");
+    }
+
+    /// A program run while a packed VM is up, such as a secret's command, keeps
+    /// its exit status for whoever started it.
+    #[cfg(unix)]
+    #[test]
+    fn reaping_the_vm_leaves_other_children_to_their_waiters() {
+        let vm = std::process::Command::new("sleep")
+            .arg("0.1")
+            .spawn()
+            .unwrap();
+        let pid = vm.id() as Pid;
+        drop(vm);
+        reap_vm_on_exit(pid);
+        for _ in 0..20 {
+            let mut other = std::process::Command::new("sh")
+                .args(["-c", "exit 7"])
+                .spawn()
+                .unwrap();
+            // Long enough for a reaper of any child to have taken it.
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(other.wait().unwrap().code(), Some(7));
+        }
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1,
+            "the VM was collected"
+        );
     }
 
     #[cfg(target_os = "linux")]

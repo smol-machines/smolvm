@@ -71,7 +71,8 @@ pub struct SecretRef {
     pub from_keychain: Option<String>,
 
     /// Run this host shell command and use what it prints. Only the person at
-    /// this host may set it: a Smolfile, an API request and a pack are refused.
+    /// this host may set it: an API request and a pack are refused, and so is a
+    /// Smolfile that person has not allowed to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_command: Option<String>,
 }

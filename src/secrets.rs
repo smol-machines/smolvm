@@ -173,9 +173,9 @@ fn classify_file_source_error(e: FileSourceError) -> ResolutionFailure {
 /// | `RecordReplay` | yes | yes | yes | yes |
 /// | `Untrusted` | no | no | no | no |
 ///
-/// A Smolfile is `TrustedLocal` for the first three but may not hold a
-/// `from_command`: its parser refuses one, since a Smolfile often comes with
-/// someone else's repository.
+/// A Smolfile is `TrustedLocal`, but its parser refuses a `from_command`
+/// unless the user passed `--allow-secret-commands`, since a Smolfile often
+/// comes with someone else's repository.
 ///
 /// Every source kind dereferences *this host's* environment / filesystem,
 /// so they are only meaningful for a trusted-local actor (the CLI running

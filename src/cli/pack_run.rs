@@ -610,8 +610,11 @@ impl PackRunCmd {
         }
 
         // 3. Read manifest (safe now that checksum is verified)
-        let manifest = read_manifest_from_sidecar(&sidecar_path)
+        let mut manifest = read_manifest_from_sidecar(&sidecar_path)
             .map_err(|e| Error::agent("read manifest", e.to_string()))?;
+        if self.local_bake {
+            drop_bake_secret_refs(&mut manifest);
+        }
         // A pack of a machine with volumes names copies kept in a volume
         // store; a run in place has no machine to give a clone of them to.
         if !manifest.volumes.is_empty() && !self.info {
@@ -891,7 +894,6 @@ impl PackRunCmd {
         // launcher's subprocess model: serialize a `BootConfig` and re-spawn this
         // executable as `current_exe _boot-vm <config.json>`, which loads libkrun
         // from `SMOLVM_LIB_DIR` and boots the VM. See `src/agent/manager.rs`.
-        smolvm::process::install_sigchld_handler();
         let ready_doorbell = bind_ready_doorbell(&vsock_path);
 
         let console_log_path = runtime_dir.path().join("console.log");
@@ -1016,6 +1018,8 @@ impl PackRunCmd {
                 self.debug,
             )?
         };
+
+        smolvm::process::reap_vm_on_exit(child_pid);
 
         // Capture the child's start time so we can verify PID identity
         // later (guards against PID reuse).  The proc info may not be
@@ -1367,6 +1371,13 @@ pub(crate) fn resolve_packed_launch(
         workdir: cli_workdir.or_else(|| manifest.workdir.clone()),
         user: cli_user.or_else(|| manifest.user.clone()),
     })
+}
+
+/// Forget the secret refs an image cache baked on this computer recorded from
+/// the machine it was baked in. The run that made or reuses the cache brings
+/// its own refs, and packed ones are refused.
+fn drop_bake_secret_refs(manifest: &mut smolvm_pack::PackManifest) {
+    manifest.secret_refs.clear();
 }
 
 /// Build environment variables from manifest defaults and CLI overrides.
@@ -2164,7 +2175,6 @@ fn run_from_cache(
 
     let packed_mounts = mounts_to_packed(&mounts);
 
-    smolvm::process::install_sigchld_handler();
     let ready_doorbell = bind_ready_doorbell(&vsock_path);
 
     let console_log_path = runtime_dir.path().join("console.log");
@@ -2272,6 +2282,8 @@ fn run_from_cache(
             debug,
         )?
     };
+
+    smolvm::process::reap_vm_on_exit(child_pid);
 
     let child_start_time = {
         let mut st = smolvm::process::process_start_time(child_pid);
@@ -2768,7 +2780,6 @@ fn daemon_start(
     }
 
     // Fork child → launch VM
-    smolvm::process::install_sigchld_handler();
     let ready_doorbell = bind_ready_doorbell(&vsock_path);
 
     let console_log_path = daemon.join("console.log");
@@ -2874,6 +2885,8 @@ fn daemon_start(
         })
         .map_err(|e| Error::agent("fork VM process", e.to_string()))?
     };
+
+    smolvm::process::reap_vm_on_exit(child_pid);
 
     // Capture child start time for PID identity verification
     let child_start_time = {
@@ -3113,6 +3126,27 @@ mod tests {
             assert_ne!(dir, planted);
         }
         assert_eq!(resolve_lib_dir(cache.path(), false, true).unwrap(), planted);
+    }
+
+    /// `machine run` of a Smolfile with `init` and `[secrets]` bakes an image
+    /// cache from a machine holding those refs. Its own run is not refused for
+    /// them; a pack carrying them is.
+    #[test]
+    fn a_local_image_cache_is_not_refused_for_the_secrets_it_was_baked_with() {
+        let mut manifest = smolvm_pack::PackManifest::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        manifest.secret_refs.insert(
+            "KEY".to_string(),
+            smolvm::secrets::env_ref("BAKED_SECRET_SRC"),
+        );
+        let none = std::collections::BTreeMap::new();
+        assert!(build_env(&manifest, &[], &none).is_err());
+        drop_bake_secret_refs(&mut manifest);
+        assert!(build_env(&manifest, &[], &none).is_ok());
     }
 
     /// Regression for #1315: CLI `--secret-env`/`--secret-file` refs must reach
