@@ -1010,6 +1010,7 @@ impl SmolvmDb {
                             .db_err("retire pause intents")?;
                         }
                         let new_data = serde_json::to_vec(&record).db_err("serialize vm record")?;
+                        recovery::retire_dead_owner(&tx, name)?;
                         tx.execute(
                             "UPDATE vms SET data = ?2 WHERE name = ?1",
                             params![name, new_data],
@@ -1071,6 +1072,7 @@ impl SmolvmDb {
                     .db_err(format!("deserialize vm record '{name}'"))?;
                 f(name, &mut record);
                 let new_data = serde_json::to_vec(&record).db_err("serialize batch vm record")?;
+                recovery::retire_dead_owner(&tx, name)?;
                 tx.execute(
                     "UPDATE vms SET data = ?2 WHERE name = ?1",
                     params![name, new_data],
