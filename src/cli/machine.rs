@@ -768,6 +768,9 @@ pub struct RunCmd {
     /// A container path alone (`-v /var/lib/docker`) is a directory on the
     /// machine's own disk instead of its overlay root, which nested container
     /// runtimes need; it persists across stop and start.
+    /// `-v /data:uid=1000,gid=1000,mode=750` also sets that directory's owner
+    /// and mode when it is created or they change, like `machine cp --uid
+    /// --gid --mode`.
     #[arg(
         short = 'v',
         long = "volume",
@@ -4884,6 +4887,7 @@ mod tests {
     #[test]
     fn update_moves_a_guest_path_to_another_host_directory() {
         use smolvm::config::{RecordState, VmRecord};
+        use smolvm_protocol::disk_volume::DiskVolume;
 
         let dir = tempfile::tempdir().unwrap();
         let db = smolvm::db::SmolvmDb::open_at(&dir.path().join("state.db")).unwrap();
@@ -4894,7 +4898,7 @@ mod tests {
         });
         let mut record = VmRecord::new("l".to_string(), 2, 1024, vec![], vec![], false);
         record.state = RecordState::Stopped;
-        record.disk_volumes = vec!["/cache".to_string()];
+        record.disk_volumes = vec![DiskVolume::parse("/cache").unwrap()];
         db.insert_vm("l", &record).unwrap();
         let update = |args: &[&str]| {
             let argv = [&["machine", "update", "--name", "l"][..], args].concat();
@@ -4906,7 +4910,7 @@ mod tests {
             let mounted: Vec<_> = record.host_mounts().into_iter().map(|m| m.source).collect();
             (mounted, record.disk_volumes)
         };
-        let cache = || vec!["/cache".to_string()];
+        let cache = || vec![DiskVolume::parse("/cache").unwrap()];
 
         // The first switch has nothing to remove yet, and still mounts.
         for project in &projects {
@@ -6196,6 +6200,9 @@ pub struct CreateCmd {
     /// creates or reuses a disk that outlives the machine. Stop the machine
     /// before attaching the disk to another one. A local directory named
     /// `agent-data` takes precedence.
+    /// `-v /data:uid=1000,gid=1000,mode=750` also sets that directory's owner
+    /// and mode when it is created or they change, like `machine cp --uid
+    /// --gid --mode`.
     #[arg(
         short = 'v',
         long = "volume",
@@ -8551,7 +8558,9 @@ pub struct UpdateCmd {
     /// Add volume mount. A staged mount is guest-local until sync or graceful stop,
     /// which mirror it onto the host source, deleting host files the copy lacks.
     /// A guest path alone adds a
-    /// directory on the machine's own disk.
+    /// directory on the machine's own disk; `/data:uid=1000,gid=1000,mode=750`
+    /// also sets its owner and mode, and re-adding the path with changed ones
+    /// applies them on the next start.
     #[arg(short = 'v', long = "volume", value_name = "HOST:GUEST[:ro|rw|staged]")]
     pub volume: Vec<String>,
 
@@ -9398,11 +9407,8 @@ impl UpdateCmd {
         let (final_live_mounts, final_staged_mounts) =
             HostMount::split_storage_tuples(&final_mounts);
 
-        for target in &new_disk_volumes {
-            if !final_disk_volumes.contains(target) {
-                final_disk_volumes.push(target.clone());
-            }
-        }
+        let final_disk_volumes =
+            smolvm::data::storage::merge_disk_volumes(&final_disk_volumes, &new_disk_volumes);
         smolvm::data::storage::ensure_disk_volumes_distinct(
             &final_disk_volumes,
             final_mounts.iter().filter_map(|m| m.target.to_str()),
@@ -9460,8 +9466,8 @@ impl UpdateCmd {
                 r.mount_owners = HostMount::stored_owners(&final_mounts);
             }
             if r.disk_volumes != final_disk_volumes {
-                for target in &new_disk_volumes {
-                    changes.push(format!("  added disk volume: {target}"));
+                for volume in &new_disk_volumes {
+                    changes.push(format!("  added disk volume: {volume}"));
                 }
                 r.disk_volumes = final_disk_volumes.clone();
             }
