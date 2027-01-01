@@ -1570,7 +1570,7 @@ impl RegistryClient {
     pub async fn list_repositories(&self) -> Result<Vec<String>> {
         #[derive(serde::Deserialize)]
         struct Catalog {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_default")]
             repositories: Vec<String>,
         }
 
@@ -1604,34 +1604,47 @@ impl RegistryClient {
         Ok(repos)
     }
 
-    /// List the tags for a repository (`GET /v2/<repo>/tags/list`).
+    /// List the tags for a repository (`GET /v2/<repo>/tags/list`), following
+    /// `Link: rel="next"` pagination.
     ///
     /// Unlike the catalog endpoint this is near-universally supported, since it
     /// only requires `repository:<repo>:pull` scope.
     pub async fn list_tags(&self, repo: &str) -> Result<Vec<String>> {
         #[derive(serde::Deserialize)]
         struct TagList {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_default")]
             tags: Vec<String>,
         }
 
-        let url = format!("{}/v2/{}/tags/list", self.base_url, repo);
-        let resp = self
-            .send_replayable(self.request(reqwest::Method::GET, &url))
-            .await?;
+        let mut next = Some(format!("{}/v2/{}/tags/list", self.base_url, repo));
+        let mut tags = Vec::new();
+        for _ in 0..1000 {
+            let Some(url) = next.take() else { break };
+            let resp = self
+                .send_replayable(self.request(reqwest::Method::GET, &url))
+                .await?;
 
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(RegistryError::BlobNotFound(repo.to_string()));
-        }
-        if !resp.status().is_success() {
-            return Err(RegistryError::ApiError {
-                status: resp.status().as_u16(),
-                body: error_body(resp).await,
-            });
-        }
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(RegistryError::BlobNotFound(repo.to_string()));
+            }
+            if !resp.status().is_success() {
+                return Err(RegistryError::ApiError {
+                    status: resp.status().as_u16(),
+                    body: error_body(resp).await,
+                });
+            }
 
-        let list: TagList = serde_json::from_slice(&resp.bytes().await?)?;
-        Ok(list.tags)
+            next = resp
+                .headers()
+                .get(LINK)
+                .and_then(|v| v.to_str().ok())
+                .and_then(Self::parse_next_link)
+                .map(|rel| self.resolve_location(&rel))
+                .transpose()?;
+            let page: TagList = serde_json::from_slice(&resp.bytes().await?)?;
+            tags.extend(page.tags);
+        }
+        Ok(tags)
     }
 
     /// Extract the `rel="next"` URL reference from an RFC 5988 `Link` header.
@@ -2403,6 +2416,16 @@ fn unquote(value: &str) -> String {
     out
 }
 
+/// Deserialize a JSON array field, treating an explicit `null` (which Go
+/// registries emit for an empty `tags` or `repositories` slice) as empty.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct TokenResponse {
     token: Option<String>,
@@ -2479,6 +2502,68 @@ mod tests {
                 reqwest::StatusCode::OK
             );
         }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_tags_follows_link_pagination() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let pages = [
+                (
+                    "Link: </v2/org/app/tags/list?last=v1>; rel=\"next\"\r\n",
+                    r#"{"name":"org/app","tags":["v1"]}"#,
+                ),
+                ("", r#"{"name":"org/app","tags":["v2","v3"]}"#),
+            ];
+            for (extra, body) in pages {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let c = client(&format!("http://{addr}"));
+        assert_eq!(
+            c.list_tags("org/app").await.unwrap(),
+            vec!["v1", "v2", "v3"]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_endpoints_accept_null_arrays() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"{"name":"org/empty","tags":null}"#,
+                r#"{"repositories":null}"#,
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let c = client(&format!("http://{addr}"));
+        assert!(c.list_tags("org/empty").await.unwrap().is_empty());
+        assert!(c.list_repositories().await.unwrap().is_empty());
         server.await.unwrap();
     }
 
