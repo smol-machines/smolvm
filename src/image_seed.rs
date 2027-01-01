@@ -601,14 +601,14 @@ mod imp {
     /// kinds of image only become seedable at that start:
     ///
     /// - a staged archive, which the start fetches on the host;
-    /// - a private registry image, when the start brings the registry
-    ///   credentials (`start_has_credentials`) that the create did not have, so
-    ///   the create's seed attempt was refused.
+    /// - a registry image whose create made no seed (`left_to_start`): it was
+    ///   refused without the credentials the start brings, or the disk is a
+    ///   volume, which the start makes from the image's stored disk.
     ///
     /// Callers pass only machines that have never completed a start.
-    pub fn discard_unbooted_storage(name: &str, image: &str, start_has_credentials: bool) -> bool {
+    pub fn discard_unbooted_storage(name: &str, image: &str, left_to_start: bool) -> bool {
         let archive = local_archive(image).is_some_and(|archive| archive.is_file());
-        let registry = start_has_credentials
+        let registry = left_to_start
             && local_archive(image).is_none()
             && !crate::data::image_source::is_local_ref(image)
             && crate::data::image_source::packed_layers_dir_for_ref(image).is_none();
@@ -732,22 +732,27 @@ mod imp {
         trust_host_certs: bool,
         on_download: fn(),
     ) -> Result<bool> {
+        let small_gb = small_seed_gb(storage_gb);
+        // Asked with this start's credentials, and before anything else: the
+        // machine may have the image, wherever it then comes from.
+        let (digest, asked) = resolve_image(image, auth, digest_ttl)?;
+        if start_on_stored_image(name, image, &digest, auth, small_gb) {
+            return Ok(true);
+        }
         let EnsuredSeed {
             root,
             key_dir,
-            digest,
-            asked,
             cache,
             built,
         } = ensure_seed(
             exe,
             image,
+            &digest,
             auth,
-            digest_ttl,
             proxy,
             no_proxy,
             trust_host_certs,
-            small_seed_gb(storage_gb),
+            small_gb,
             on_download,
         )?;
         let Some((seed, format)) = seed_disk(&key_dir) else {
@@ -758,7 +763,7 @@ mod imp {
         };
         // Before the machine's disk is on the seed: its first start reads this.
         if let Some(file) = disk_note(image, auth) {
-            note_disk(&key_dir, file, image, &digest, small_seed_gb(storage_gb));
+            note_disk(&key_dir, file, image, &digest, small_gb);
         }
         attach_seed_disk(name, &seed, format, storage_gb)?;
         if let Some(asked) = asked.filter(|_| matches!(auth, PullAuth::FromConfig)) {
@@ -784,14 +789,13 @@ mod imp {
         auth: &PullAuth,
         digest_ttl: Option<u64>,
     ) -> Result<()> {
+        let (digest, _) = resolve_image(image, auth, digest_ttl)?;
         let EnsuredSeed {
             root,
             key_dir,
-            digest: _,
-            asked: _,
             cache,
             built,
-        } = ensure_seed(exe, image, auth, digest_ttl, None, None, false, None, || {})?;
+        } = ensure_seed(exe, image, &digest, auth, None, None, false, None, || {})?;
         // Prune takes the cache's exclusive lock: let go of the shared one.
         drop(cache);
         note_recent_image(&root, image);
@@ -816,9 +820,6 @@ mod imp {
     struct EnsuredSeed {
         root: PathBuf,
         key_dir: PathBuf,
-        digest: String,
-        /// What the registry was asked for it, when it was.
-        asked: Option<Asked>,
         cache: CacheLock,
         built: bool,
     }
@@ -870,15 +871,22 @@ mod imp {
         })
     }
 
+    /// The size of an image's disk, for machines whose own is `small_gb` or the
+    /// default and up.
+    fn disk_gib(small_gb: Option<u64>) -> u64 {
+        small_gb.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB)
+    }
+
     /// The volume that holds the disk of `image` at `digest`. The same on every
-    /// host that runs this version, unlike [`seed_key`], which is of the
-    /// template file on this one.
+    /// host and in every version, unlike [`seed_key`], which is of this version
+    /// and the template file on this host: a machine's disk outlives the version
+    /// that made it, so an image's does. [`SEED_FORMAT`] says when it does not.
+    /// The same too however `image` is written, as it is in the guest's store.
     pub(super) fn shared_disk_name(image: &str, digest: &str, size_gib: u64) -> String {
         let mut hash = Sha256::new();
         for part in [
             SEED_FORMAT,
-            env!("CARGO_PKG_VERSION"),
-            image,
+            &smolvm_protocol::normalize_image_ref(image),
             digest,
             std::env::consts::ARCH,
             &size_gib.to_string(),
@@ -919,7 +927,7 @@ mod imp {
         if file.exists() {
             return;
         }
-        let size = small_gb.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
+        let size = disk_gib(small_gb);
         let line = format!("{} {size}", shared_disk_name(image, digest, size));
         if let Err(error) = crate::nofollow::replace_file(&file, line.as_bytes(), 0o600) {
             tracing::debug!(%error, "could not note the image's disk");
@@ -1003,15 +1011,76 @@ mod imp {
         Some((base.to_path_buf(), PathBuf::from(seed)))
     }
 
-    /// Make sure the seed for `image` at its current digest exists, building it
+    /// The digest `image` is at for a caller with `auth`, and what the registry
+    /// was asked for it, when it was.
+    fn resolve_image(
+        image: &str,
+        auth: &PullAuth,
+        digest_ttl: Option<u64>,
+    ) -> Result<(String, Option<Asked>)> {
+        // A staged archive is named by its content hash, which is its digest.
+        if let Some(hash) = crate::data::image_source::local_archive_hash(image) {
+            return Ok((hash.to_string(), None));
+        }
+        resolved_digest(image, auth, digest_ttl, || ask_registry(image, auth))
+    }
+
+    fn ask_registry(image: &str, auth: &PullAuth) -> Result<(String, bool)> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::config("image seed", e.to_string()))?
+            .block_on(crate::image_store::authorized_reference(image, auth))
+    }
+
+    /// Start machine `name` on the disk of `image` that some host of the store
+    /// put there, with nothing fetched or copied to this one. `false` when its
+    /// storage disk is no volume, or no host has stored the image.
+    fn start_on_stored_image(
+        name: &str,
+        image: &str,
+        digest: &str,
+        auth: &PullAuth,
+        small_gb: Option<u64>,
+    ) -> bool {
+        let Some(note) = disk_note(image, auth) else {
+            return false;
+        };
+        let size = disk_gib(small_gb);
+        let shared = shared_disk_name(image, digest, size);
+        let cloned = crate::mighty_volume::start_on_stored_image(
+            &crate::agent::vm_data_dir(name),
+            |account| {
+                let volume = match note {
+                    OWN_DISK_FILE => own_disk_name(&shared, &account?),
+                    _ => shared,
+                };
+                Some((volume, size))
+            },
+        );
+        if cloned {
+            // This host's own seed of the image, if it has one, is in use as
+            // much as the stored disk is, which goes when the seed does.
+            let used = seed_key(image, digest, storage_template().as_deref(), small_gb)
+                .ok()
+                .and_then(|key| seed_disk(&seed_root().join(key)));
+            if let Some((seed, _)) = used {
+                let _ = std::fs::File::open(seed)
+                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            }
+        }
+        cloned
+    }
+
+    /// Make sure the seed for `image` at `digest` exists, building it
     /// (with `exe`) when it does not. `small_gb` asks for the seed of a disk
     /// below the default size (see [`small_seed_gb`]).
     #[allow(clippy::too_many_arguments)]
     fn ensure_seed(
         exe: &Path,
         image: &str,
+        digest: &str,
         auth: &PullAuth,
-        digest_ttl: Option<u64>,
         proxy: Option<&str>,
         no_proxy: Option<&str>,
         trust_host_certs: bool,
@@ -1019,18 +1088,8 @@ mod imp {
         on_download: fn(),
     ) -> Result<EnsuredSeed> {
         let template = storage_template();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| Error::config("image seed", e.to_string()))?;
-        let resolve = || rt.block_on(crate::image_store::authorized_reference(image, auth));
-        // A staged archive is named by its content hash, which is its digest.
-        let archive_hash = crate::data::image_source::local_archive_hash(image);
-        let (digest, asked) = match archive_hash {
-            Some(hash) => (hash.to_string(), None),
-            None => resolved_digest(image, auth, digest_ttl, resolve)?,
-        };
-        let key = seed_key(image, &digest, template.as_deref(), small_gb)?;
+        let is_archive = crate::data::image_source::local_archive_hash(image).is_some();
+        let key = seed_key(image, digest, template.as_deref(), small_gb)?;
         let root = seed_root();
         std::fs::create_dir_all(&root).map_err(|e| Error::config("image seed", e.to_string()))?;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711))
@@ -1048,7 +1107,7 @@ mod imp {
             // file would let new callers lock a different inode for this key.
             let _build = Lock::exclusive(&root.join(format!("{key}.lock")))?;
             if seed_disk(&key_dir).is_none() {
-                if archive_hash.is_none() {
+                if !is_archive {
                     on_download();
                 }
                 build_seed(
@@ -1065,7 +1124,7 @@ mod imp {
                 // The builder pulled the tag, not the digest. If the tag moved
                 // in the meantime, discard the seed rather than miskey it. An
                 // archive is its content, so it cannot have moved.
-                if archive_hash.is_none() && resolve()?.0 != digest {
+                if !is_archive && ask_registry(image, auth)?.0 != digest {
                     let _ = std::fs::remove_dir_all(&key_dir);
                     // The cached digest is what moved. Drop it, or every
                     // retry inside the TTL window repeats this build and
@@ -1083,8 +1142,6 @@ mod imp {
         Ok(EnsuredSeed {
             root,
             key_dir,
-            digest,
-            asked,
             cache,
             built,
         })
@@ -1216,17 +1273,11 @@ mod imp {
         let root = seed_root();
         for image in prewarm_candidates(&root, now_secs()) {
             let started = std::time::Instant::now();
-            match ensure_seed(
-                exe,
-                &image,
-                &PullAuth::FromConfig,
-                None,
-                None,
-                None,
-                false,
-                None,
-                || {},
-            ) {
+            let auth = PullAuth::FromConfig;
+            let ensured = resolve_image(&image, &auth, None).and_then(|(digest, _)| {
+                ensure_seed(exe, &image, &digest, &auth, None, None, false, None, || {})
+            });
+            match ensured {
                 Ok(EnsuredSeed { built, .. }) => tracing::info!(
                     %image,
                     built,
@@ -2118,6 +2169,10 @@ mod tests {
         assert_eq!(name, shared_disk_name("alpine", "sha256:1", 20));
         assert_ne!(name, shared_disk_name("alpine", "sha256:2", 20));
         assert_ne!(name, shared_disk_name("alpine", "sha256:1", 10));
+        // However it is written, as the guest finds it on the disk.
+        let written = "docker.io/library/alpine:latest";
+        assert_eq!(name, shared_disk_name(written, "sha256:1", 20));
+        assert_ne!(name, shared_disk_name("alpine:3", "sha256:1", 20));
     }
 
     #[test]
