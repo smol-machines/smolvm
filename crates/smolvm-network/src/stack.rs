@@ -368,6 +368,7 @@ fn run_network_stack(
     let udp_channels = {
         let shutdown_queues = queues.clone();
         udp_relay::start_udp_relay(
+            gateway_addrs.to_vec(),
             relay_wake.clone(),
             Arc::new(move || shutdown_queues.is_shutting_down()),
         )
@@ -530,13 +531,20 @@ fn run_network_stack(
                         device.drop_staged_frame();
                     }
                 }
+                FrameAction::UdpFlow { destination }
+                    if published_udp.is_ended_session(destination) =>
+                {
+                    // A late answer to a published-port client whose session
+                    // ended: nothing to deliver it to, and not a flow to relay.
+                    device.drop_staged_frame();
+                }
                 FrameAction::UdpFlow { destination } => {
                     // Same egress policy as TCP; a denied destination's datagram
                     // is silently dropped (a guest sees a normal UDP black hole),
                     // but the denial is recorded in the boot log — these lines are
                     // the machine's egress audit trail (`read_egress_denials`).
                     let mut relay_allowed =
-                        udp_relay::should_relay_udp(destination, &datagram_egress);
+                        udp_relay::should_relay_udp(&gateway_addrs, destination, &datagram_egress);
                     if !relay_allowed && destination.port() != 53 {
                         egress.record_denial("sendto", &destination);
                     }
