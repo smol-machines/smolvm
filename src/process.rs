@@ -2894,6 +2894,7 @@ fn make_idmap_userns(uid: u32, gid: u32) -> std::io::Result<libc::c_int> {
 pub fn setup_private_idmap_mounts(
     pack: Option<(&std::path::Path, &std::path::Path)>,
     seed_dirs: &[std::path::PathBuf],
+    kept_bases: &[std::path::PathBuf],
     uid: u32,
     gid: u32,
 ) -> std::io::Result<()> {
@@ -2916,6 +2917,8 @@ pub fn setup_private_idmap_mounts(
     {
         return Err(errno());
     }
+
+    crate::cache_volume::drop_others(kept_bases);
 
     let userns_fd = make_idmap_userns(uid, gid)?;
     let close_userns = || unsafe {
@@ -2948,7 +2951,7 @@ pub fn setup_pack_idmap_mount(
     uid: u32,
     gid: u32,
 ) -> std::io::Result<()> {
-    setup_private_idmap_mounts(Some((shared, target)), &[], uid, gid)
+    setup_private_idmap_mounts(Some((shared, target)), &[], &[], uid, gid)
 }
 
 #[cfg(target_os = "linux")]

@@ -182,6 +182,7 @@ use state::ApiState;
         types::SetPortsRequest,
         types::SetCpuLimitRequest,
         types::CacheDiskSpec,
+        types::CacheVolumeSpec,
         types::PublishCacheDiskRequest,
         types::PrefetchCacheBaseRequest,
         types::PublishCacheDiskResponse,

@@ -391,6 +391,26 @@ pub fn reconcile() {
     }
 }
 
+/// A volume base at `path` was mounted again, maybe under another device number
+/// than the one the grants for it name: have them name this one. The same file
+/// by inode and birth, at a path only root writes.
+pub fn follow_remount(path: &Path) {
+    #[cfg(target_os = "linux")]
+    if crate::process::vm_uid_drop_active() {
+        match imp::follow_remount_in(&grants_root(), path) {
+            Ok(0) => {}
+            Ok(moved) => {
+                tracing::info!(base = %path.display(), moved, "grants follow a remounted base")
+            }
+            Err(error) => {
+                tracing::warn!(base = %path.display(), %error, "could not move the grants of a remounted base")
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
 /// `<cache_dir>/smolvm/disk-grants/`, a root-only sibling of the VM data
 /// dirs that no VMM can reach.
 pub fn grants_root() -> PathBuf {
@@ -726,6 +746,44 @@ mod imp {
             rebound += 1;
         }
         Ok(rebound)
+    }
+
+    /// Point every grant for the file at `path` at the device it is on now.
+    /// Returns how many moved.
+    pub(super) fn follow_remount_in(root: &Path, path: &Path) -> std::io::Result<usize> {
+        let path = path.canonicalize()?;
+        let now = Identity::of(&open_layer(&path)?.metadata()?);
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut moved = 0;
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| name.starts_with('.'))
+            {
+                continue;
+            }
+            let Ok(body) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let Ok(mut grant) = serde_json::from_slice::<Grant>(&body) else {
+                continue;
+            };
+            if grant.backing_path != path
+                || grant.backing.dev == now.dev
+                || (grant.backing.ino, grant.backing.born) != (now.ino, now.born)
+            {
+                continue;
+            }
+            grant.backing = now;
+            write_grant(root, &grant)?;
+            moved += 1;
+        }
+        Ok(moved)
     }
 
     /// Grant `layer_file` the file `backing` leads to now, which must be one
@@ -1355,6 +1413,37 @@ mod imp {
             let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
             assert_eq!(refusal.backing, theirs);
             assert!(refusal.to_string().contains("did not attach"), "{refusal}");
+        }
+
+        /// A base mounted again after the host restarted has another device
+        /// number; its grants follow it, and no other file's do.
+        #[test]
+        fn grants_follow_a_base_mounted_again_under_another_device() {
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let base = dir.path().join("base.raw");
+            std::fs::write(&base, [0_u8; 512]).unwrap();
+            let layer = dir.path().join("cache.qcow2");
+            qcow2(&layer, Some(base.to_str().unwrap()), true);
+            record_in(&grants, &layer, &base, &Admitted::unchecked()).unwrap();
+            let of = |path: &Path| Identity::of(&std::fs::metadata(path).unwrap());
+            let now = of(&base);
+            let mut grant = Grant {
+                layer: of(&layer),
+                backing: of(&base),
+                backing_path: base.canonicalize().unwrap(),
+                replacement: None,
+            };
+            assert_eq!(follow_remount_in(&grants, &base).unwrap(), 0);
+            grant.backing.dev += 1;
+            write_grant(&grants, &grant).unwrap();
+            assert_eq!(follow_remount_in(&grants, &base).unwrap(), 1);
+            assert_eq!(granted(&grants, &grant.layer).unwrap().0, now);
+            // Another file at the path is not the one granted.
+            grant.backing.ino += 1;
+            grant.backing.dev += 1;
+            write_grant(&grants, &grant).unwrap();
+            assert_eq!(follow_remount_in(&grants, &base).unwrap(), 0);
         }
 
         /// A flatten in place writes a layer's bytes into a new file and

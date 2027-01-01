@@ -67,6 +67,83 @@ pub mod api;
 #[cfg(target_os = "linux")]
 pub mod artifact_cache;
 pub mod attach;
+/// Cache disk bases kept on volumes.
+#[cfg(unix)]
+pub mod cache_volume;
+/// Cache disk bases kept on volumes: none on this platform.
+#[cfg(not(unix))]
+pub mod cache_volume {
+    use std::path::{Path, PathBuf};
+
+    /// Whether `path` is a base on a volume.
+    pub fn is_base(_path: &Path) -> bool {
+        false
+    }
+
+    /// The path of `base` if this host has it on a volume.
+    pub fn find(_dir: &Path, _base: &str) -> Option<PathBuf> {
+        None
+    }
+
+    /// What a checkpoint records a volume base by.
+    pub fn digest(_path: &Path) -> Option<String> {
+        None
+    }
+
+    /// Note that the base at `path` was used now.
+    pub fn mark_used(_path: &Path) {}
+
+    /// Mount the base at `path` again if the host restarted since.
+    pub fn ensure_mounted(_path: &Path) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// Take up what the server's last run left in `dir`.
+    pub fn resume(_dir: &Path) {}
+
+    /// Have `base`, kept on a volume, mounted on this host.
+    pub fn attach(
+        _dir: &Path,
+        _base: &str,
+        _namespace: Option<&str>,
+        _name: &str,
+    ) -> crate::Result<PathBuf> {
+        Err(unsupported())
+    }
+
+    /// What a publish left in the store.
+    #[derive(Debug)]
+    pub struct Published {
+        /// Bytes the image holds.
+        pub size_bytes: u64,
+        /// What [`digest`] says of the base once it is mounted.
+        pub sha256: String,
+    }
+
+    /// Keep what a machine sees in its cache disk as a version on a volume.
+    pub fn publish(
+        _dir: &Path,
+        _current: &Path,
+        _layer: Option<&Path>,
+        _base: &str,
+        _namespace: Option<&str>,
+        _name: &str,
+    ) -> crate::Result<Published> {
+        Err(unsupported())
+    }
+
+    fn unsupported() -> crate::Error {
+        crate::Error::config("cache disk volume", "volumes need a Linux host")
+    }
+
+    /// Let the volume base `base` go from this host.
+    pub fn release(_dir: &Path, _base: &str) -> crate::Result<bool> {
+        Ok(true)
+    }
+
+    /// Let go of the volume bases nothing uses.
+    pub fn release_idle(_dir: &Path, _attached: impl Fn(&str) -> bool) {}
+}
 pub mod config;
 pub mod credentials;
 // The shared CUDA daemon manages unix-domain sockets, flock, and detached

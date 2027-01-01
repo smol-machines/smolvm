@@ -25,7 +25,9 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod compact;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use compact::{copy_onto, flatten_standalone, flatten_to_raw};
+pub(crate) use compact::{
+    copy_onto, disk_size, flatten_standalone, flatten_to_raw, write_changes_onto,
+};
 
 /// Bound how many generations of ancestors a branch may have. Disk chains no
 /// longer grow with lineage (compaction keeps them under

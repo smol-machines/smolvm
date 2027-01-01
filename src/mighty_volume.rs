@@ -672,7 +672,7 @@ pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
 /// system directories, which a service's or an ordinary user's PATH often
 /// leaves out, and a volume served as a block device was refused for it
 /// ("blkid could not run on this host") where the tool was installed.
-fn host_tool(name: &str) -> PathBuf {
+pub(crate) fn host_tool(name: &str) -> PathBuf {
     ["/usr/sbin", "/sbin", "/usr/local/sbin", "/usr/bin", "/bin"]
         .iter()
         .map(|dir| Path::new(dir).join(name))
@@ -684,7 +684,7 @@ fn host_tool(name: &str) -> PathBuf {
 /// machine moved here from another node, or the volume was used before) is
 /// left as it is. Only a probe that ran and found nothing counts as blank: a
 /// probe that could not run or could not read the device formats nothing.
-fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
+pub(crate) fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
     let fail = |what: String| Error::agent("storage volume", what);
     if !is_blank(device)? {
         return Ok(());

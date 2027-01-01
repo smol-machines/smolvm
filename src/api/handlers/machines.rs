@@ -7975,11 +7975,22 @@ pub async fn publish_cache_disk(
         )));
     }
     let target = dir.join(&req.base);
-    if target.exists() {
+    if target.exists() || crate::cache_volume::find(&dir, &req.base).is_some() {
         return Err(ApiError::Conflict(format!(
             "cache base '{}' already exists; publish each version under a new name",
             req.base
         )));
+    }
+    if let Some(volume) = req.volume {
+        if req.upload_urls.is_some() {
+            return Err(ApiError::BadRequest(
+                "a cache disk is published to a volume or to uploadUrls, not both".into(),
+            ));
+        }
+        let layer = crate::data::disk::CacheDisk::layer_path(&vm_data_dir(&name));
+        return publish_cache_volume(dir, cache.base, layer, req.base, volume, guard, progress)
+            .await
+            .map(Json);
     }
 
     let upload_urls = req
@@ -8009,6 +8020,11 @@ pub async fn publish_cache_disk(
         // A machine that never started has no layer yet: its cache is the base.
         let top = if layer.exists() {
             layer
+        } else if crate::cache_volume::is_base(&cache.base) {
+            return Err(ApiError::BadRequest(
+                "the machine has not started yet, so it has nothing to publish over its base"
+                    .into(),
+            ));
         } else {
             cache.base.clone()
         };
@@ -8077,6 +8093,57 @@ pub async fn publish_cache_disk(
     }))
 }
 
+/// Keep a stopped machine's cache disk as a version on a volume. `_stopped` is
+/// the machine's lifecycle lock, held until nothing reads its layer.
+async fn publish_cache_volume(
+    dir: std::path::PathBuf,
+    current: std::path::PathBuf,
+    layer: std::path::PathBuf,
+    base: String,
+    volume: crate::api::types::CacheVolumeSpec,
+    stopped: tokio::sync::OwnedMutexGuard<()>,
+    progress: crate::api::progress::Progress,
+) -> Result<crate::api::types::PublishCacheDiskResponse, ApiError> {
+    /// A first version writes the whole disk, and the daemon's last flush of it
+    /// says nothing until it is done.
+    const LONGEST: Duration = Duration::from_secs(30 * 60);
+    let started = std::time::Instant::now();
+    let named = base.clone();
+    let from_volume = crate::cache_volume::is_base(&current);
+    let mut publishing = tokio::task::spawn_blocking(move || {
+        let _stopped = stopped;
+        crate::cache_volume::ensure_mounted(&current)?;
+        crate::cache_volume::publish(
+            &dir,
+            &current,
+            layer.exists().then_some(layer.as_path()),
+            &named,
+            volume.namespace.as_deref(),
+            &volume.name,
+        )
+    });
+    let published = loop {
+        match tokio::time::timeout(Duration::from_secs(5), &mut publishing).await {
+            Ok(done) => break done.map_err(|e| ApiError::internal(format!("task error: {e}")))?,
+            Err(_) if started.elapsed() < LONGEST => progress.touch(),
+            Err(_) => {}
+        }
+    }
+    .map_err(ApiError::from)?;
+    tracing::info!(
+        base = %base,
+        size_bytes = published.size_bytes,
+        from_volume,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "published cache disk to a volume"
+    );
+    Ok(crate::api::types::PublishCacheDiskResponse {
+        base,
+        size_bytes: published.size_bytes,
+        sha256: published.sha256,
+    })
+}
+
 /// Remove a cache base from this server: a base a failed publish left behind,
 /// or one whose cache disk was deleted. Refused while a machine here is
 /// attached to it. Removing a base that is not here succeeds, so a retry is
@@ -8113,6 +8180,11 @@ pub async fn delete_cache_base(
             return Err(ApiError::Conflict(format!(
                 "cache base '{}' is attached to machine '{name}'",
                 path.file_name().unwrap_or_default().to_string_lossy()
+            )));
+        }
+        if !crate::cache_volume::release(&dir, &base)? {
+            return Err(ApiError::Conflict(format!(
+                "cache base '{base}' is still held on this server"
             )));
         }
         crate::data::disk::remove_base(&path)
@@ -8160,18 +8232,33 @@ pub async fn prefetch_cache_base(
         return Ok(axum::http::StatusCode::NO_CONTENT);
     }
     // Refused here, not in the background where nobody would see it.
-    checked_checkpoint_source(&req.source_url)?;
-    if req.sha256.len() != 64 || !req.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ApiError::BadRequest(
-            "sha256 must be 64 hex characters".into(),
-        ));
+    match (&req.volume, &req.source_url) {
+        (Some(_), None) => {}
+        (None, Some(url)) => {
+            checked_checkpoint_source(url)?;
+            if !req
+                .sha256
+                .as_deref()
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(ApiError::BadRequest(
+                    "sha256 must be 64 hex characters".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(ApiError::BadRequest(
+                "name one place the cache base is: volume or sourceUrl".into(),
+            ))
+        }
     }
     let spec = crate::api::types::CacheDiskSpec {
         base: base.clone(),
         mount_path: String::new(),
-        source_url: Some(req.source_url),
-        sha256: Some(req.sha256),
+        source_url: req.source_url,
+        sha256: req.sha256,
         slot: false,
+        volume: req.volume,
     };
     tokio::spawn(async move {
         if let Err(error) = fetch_cache_base(&state, &spec).await {
@@ -8280,6 +8367,9 @@ async fn fetch_cache_base(
         crate::api::cache_base_budget::mark_used(&target);
         return Ok(());
     }
+    if let Some(volume) = spec.volume.clone() {
+        return attach_cache_volume(dir, spec.base.clone(), volume).await;
+    }
     let Some(raw) = spec.source_url.as_deref() else {
         return Ok(());
     };
@@ -8364,6 +8454,40 @@ async fn fetch_cache_base(
     fetch
         .await
         .map_err(|e| ApiError::internal(format!("cache base fetch task: {e}")))?
+}
+
+/// Have the cache base on `volume` mounted here.
+async fn attach_cache_volume(
+    dir: std::path::PathBuf,
+    base: String,
+    volume: crate::api::types::CacheVolumeSpec,
+) -> Result<(), ApiError> {
+    // In a task of its own, as a download is: a caller that gave up leaves it
+    // running, and never half attached.
+    tokio::spawn(async move {
+        let lock = cache_base_fetch_lock(&base);
+        let _attaching = lock.lock_owned().await;
+        tokio::task::spawn_blocking(move || -> crate::Result<()> {
+            let started = std::time::Instant::now();
+            let new = crate::cache_volume::find(&dir, &base).is_none();
+            let path = crate::cache_volume::attach(
+                &dir,
+                &base,
+                volume.namespace.as_deref(),
+                &volume.name,
+            )?;
+            crate::cache_volume::mark_used(&path);
+            if new {
+                tracing::info!(base = %base, elapsed_ms = started.elapsed().as_millis() as u64, "cache base attached");
+            }
+            Ok(())
+        })
+        .await
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("cache base attach task: {e}")))?
+    .map_err(|e| ApiError::internal(format!("cache base attach task: {e}")))?
+    .map_err(ApiError::from)
 }
 
 /// A cache base download in progress, removed when the fetch ends however it
@@ -9507,8 +9631,9 @@ mod tests {
                 State(state.clone()),
                 Path(base.to_string()),
                 Json(crate::api::types::PrefetchCacheBaseRequest {
-                    source_url: url.to_string(),
-                    sha256: sha.to_string(),
+                    source_url: Some(url.to_string()),
+                    sha256: Some(sha.to_string()),
+                    volume: None,
                 }),
             )
         };

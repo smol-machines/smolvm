@@ -4705,6 +4705,28 @@
         },
         "additionalProperties": false
       },
+      "CacheVolumeSpec": {
+        "type": "object",
+        "description": "A version of a cache disk kept on a volume.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Name of the volume.",
+            "example": "deps-v4"
+          },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Namespace of the volume, where this server keeps volumes in them."
+          }
+        },
+        "additionalProperties": false
+      },
       "CapacityResponse": {
         "type": "object",
         "description": "Live node capacity: current allocations and real utilization across all\nrunning machines on this host. Read-only introspection — a fleet control\nplane (or any operator) polls this to gauge node load. The reporter owns\ntotals/reserved; this endpoint reports only what the runtime itself knows.",
@@ -8044,18 +8066,31 @@
       "PrefetchCacheBaseRequest": {
         "type": "object",
         "description": "Fetch a cache base ahead of the first machine that needs it.",
-        "required": [
-          "sourceUrl",
-          "sha256"
-        ],
         "properties": {
           "sha256": {
-            "type": "string",
-            "description": "SHA-256 (hex) the fetched base must have."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 (hex) the fetched base must have. Required with `sourceUrl`."
           },
           "sourceUrl": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Where to fetch the base: a signed https URL on an allowed object store."
+          },
+          "volume": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CacheVolumeSpec",
+                "description": "The volume that holds the base, in place of `sourceUrl`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -8171,6 +8206,17 @@
               "type": "string"
             },
             "description": "Also upload the new base to these pre-signed object-store URLs, one\ncontiguous part per URL, before answering."
+          },
+          "volume": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CacheVolumeSpec",
+                "description": "Keep the new base on this new volume, in place of a file here and an\nupload of it: only what the machine changed is written when its own base\nis on a volume too."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -8190,7 +8236,7 @@
           },
           "sha256": {
             "type": "string",
-            "description": "SHA-256 (hex) of the new base, to verify a later fetch of it."
+            "description": "SHA-256 (hex) of the new base, to verify a later fetch of it. For a\nbase on a volume, which is not fetched, of the volume's name."
           },
           "sizeBytes": {
             "type": "integer",
