@@ -3704,9 +3704,10 @@ async fn create_machine_to_end(
         let volume_mounts = volume_mounts.clone();
         move || {
             creation.prepare_directory().map_err(ApiError::from)?;
+            // A volume is made from the image's disk in the store, by the start.
             #[cfg(unix)]
             let seed_image = seed_image
-                .filter(|_| !crate::mighty_volume::storage_disk_is_stored(&volume_mounts));
+                .filter(|_| !volume_mounts.iter().any(|mount| mount.is_storage_disk()));
             if let Some(image) = seed_image {
                 let seeded = crate::image_seed::builder_exe()
                     .map_err(|e| crate::Error::config("image seed", e.to_string()))
@@ -4902,6 +4903,10 @@ async fn start_machine_transaction(
                 .is_ok_and(|mounts| crate::mighty_volume::storage_disk_is_stored(&mounts));
         #[cfg(not(unix))]
         let stored = false;
+        #[cfg(unix)]
+        let on_volume = crate::mighty_volume::storage_disk_on_volume(&vm_data_dir(&name_clone));
+        #[cfg(not(unix))]
+        let on_volume = false;
         let mut seed_image = seed_image.filter(|_| !stored);
         let seedable_image = |image: &str| {
             (seeds_platform && !stored)
@@ -4938,7 +4943,7 @@ async fn start_machine_transaction(
                 && crate::image_seed::discard_unbooted_storage(
                     &name_clone,
                     &image,
-                    start_has_credentials,
+                    start_has_credentials || on_volume,
                 )
             {
                 seed_image = seedable_image(&image);

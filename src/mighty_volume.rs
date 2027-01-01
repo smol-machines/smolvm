@@ -810,7 +810,7 @@ fn clone_image_disk(
 ) -> ImageDisk {
     // Once for a machine, and kept where the machine's own process cannot
     // write: after its first start its disk file is not to be believed.
-    let tried = records_dir(vm_dir).join("image-disk");
+    let tried = records_dir(vm_dir).join(IMAGE_DISK_TRIED);
     if tried.exists() {
         return ImageDisk::NotUsed;
     }
@@ -822,37 +822,9 @@ fn clone_image_disk(
     let Some(image) = image else {
         return ImageDisk::NotUsed;
     };
-    let started = std::time::Instant::now();
-    let client = volume.client();
-    let larger = volume.size_gib.filter(|gib| *gib > image.size_gib);
-    // Whether the clone is as large as the volume is to be.
-    let cloned = match larger {
-        Some(gib) => client
-            .clone_volume_at_size(&image.volume, &volume.name, gib)
-            .and_then(|made| {
-                if !made {
-                    client.clone_volume(&image.volume, None, &volume.name)?;
-                }
-                Ok(made)
-            }),
-        None => client
-            .clone_volume(&image.volume, None, &volume.name)
-            .map(|()| true),
-    };
-    match cloned {
-        Ok(whole) => {
-            tracing::info!(
-                volume = %volume.name,
-                image = %image.volume,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "storage volume cloned from its image's disk"
-            );
-            if whole {
-                ImageDisk::Cloned
-            } else {
-                ImageDisk::NotUsed
-            }
-        }
+    match clone_onto(volume, &image.volume, image.size_gib) {
+        Ok(true) => ImageDisk::Cloned,
+        Ok(false) => ImageDisk::NotUsed,
         Err(error) if lacks(&error, &image.volume) => ImageDisk::Lacking(image),
         Err(error) => {
             tracing::debug!(volume = %volume.name, %error, "storage volume not cloned from its image's disk");
@@ -860,6 +832,79 @@ fn clone_image_disk(
         }
     }
 }
+
+/// Make `volume` a clone of the image's disk `image`, which is `size_gib`
+/// large. Whether the clone is as large as the volume is to be.
+fn clone_onto(volume: &StorageVolume, image: &str, size_gib: u64) -> std::io::Result<bool> {
+    let started = std::time::Instant::now();
+    let client = volume.client();
+    let whole = match volume.size_gib.filter(|gib| *gib > size_gib) {
+        Some(gib) => {
+            let made = client.clone_volume_at_size(image, &volume.name, gib)?;
+            if !made {
+                client.clone_volume(image, None, &volume.name)?;
+            }
+            made
+        }
+        None => {
+            client.clone_volume(image, None, &volume.name)?;
+            true
+        }
+    };
+    tracing::info!(
+        volume = %volume.name,
+        image,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "storage volume cloned from its image's disk"
+    );
+    Ok(whole)
+}
+
+/// Start the machine in `vm_dir`, which has never started, on its image's disk
+/// in the store, so that this host need not have the image. `image` names that
+/// disk and its size for the account the machine's volume belongs to; the
+/// caller has made sure the machine may have the image. `false` when the
+/// machine's storage disk is no volume or the store does not have the image:
+/// the machine is then as it was.
+pub(crate) fn start_on_stored_image(
+    vm_dir: &Path,
+    image: impl FnOnce(Option<crate::image_seed::Account>) -> Option<(String, u64)>,
+) -> bool {
+    let Ok(mounts) = recorded_mounts(vm_dir) else {
+        return false;
+    };
+    let Some(volume) = mounts
+        .iter()
+        .find(|mount| mount.is_storage_disk())
+        .map(|mount| &mount.volume)
+        .filter(|volume| volume.filesystem == Filesystem::Ext4 && volume.handoff.is_none())
+    else {
+        return false;
+    };
+    let Some((image, size_gib)) = image(account_of(volume)) else {
+        return false;
+    };
+    let cloned = ensure_daemon(&volume.daemon_dir)
+        .and_then(|()| hold(vm_dir, &volume.name))
+        .and_then(|()| Ok(clone_onto(volume, &image, size_gib)?));
+    match cloned {
+        Ok(_) => {
+            // What `clone_image_disk` would do at this start is done.
+            if let Err(error) = std::fs::write(records_dir(vm_dir).join(IMAGE_DISK_TRIED), b"") {
+                tracing::debug!(%error, "could not note the first start");
+            }
+            true
+        }
+        Err(error) => {
+            tracing::debug!(volume = %volume.name, %image, %error, "the image's disk was not cloned from the store");
+            release_hold(vm_dir, &volume.name);
+            false
+        }
+    }
+}
+
+/// Beside a machine's records: its first start has looked for its image's disk.
+const IMAGE_DISK_TRIED: &str = "image-disk";
 
 /// What [`clone_image_disk`] did for a machine's storage volume.
 #[derive(Debug, PartialEq, Eq)]
@@ -3069,6 +3114,49 @@ mod tests {
         daemon.lock().unwrap().1.insert(NO_CLONE_SIZE.to_string());
         assert_eq!(clone_large("six", "t1.six"), ImageDisk::NotUsed);
         assert!(has("t1.six"));
+    }
+
+    /// A host that has neither the image nor a copy of it starts a machine on
+    /// the disk another host stored, and leaves the machine as it was when the
+    /// store has none.
+    #[test]
+    fn a_first_start_needs_no_image_on_this_host() {
+        let root = tempfile::tempdir().unwrap();
+        let image = format!("{IMAGE_NAMESPACE}.a1");
+        let daemon = naming_daemon(root.path(), &[&image]);
+        let has = |name: &str| daemon.lock().unwrap().1.contains(name);
+        let machine = |name: &str, gib: u64| {
+            let dir = root.path().join("vms").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let volume =
+                StorageVolume::new(&format!("t1.{name}"), Some(root.path()), None).unwrap();
+            record_mounts(&dir, &[as_storage_disk(volume, gib).unwrap()]).unwrap();
+            dir
+        };
+        let start =
+            |dir: &Path, image: &str| start_on_stored_image(dir, |_| Some((image.to_string(), 20)));
+
+        let one = machine("one", 40);
+        assert!(start(&one, &image));
+        assert!(has("t1.one") && holds(&one, "t1.one"));
+        let volume = recorded_mounts(&one).unwrap().remove(0).volume;
+        assert_eq!(
+            clone_image_disk(&one, &volume, || unreachable!()),
+            ImageDisk::NotUsed,
+            "the launch does not look for the image again"
+        );
+
+        let two = machine("two", 40);
+        assert!(!start(&two, &format!("{IMAGE_NAMESPACE}.b2")));
+        assert!(!has("t1.two") && !holds(&two, "t1.two"));
+        assert!(!records_dir(&two).join(IMAGE_DISK_TRIED).exists());
+        assert!(!start_on_stored_image(&two, |_| None));
+        // An image's disk is ext4, and a disk this large is not.
+        let large = machine("large", crate::storage::MAX_DISK_FILE_GIB + 1);
+        assert!(!start_on_stored_image(&large, |_| unreachable!()));
+        // A machine whose disk is a file here.
+        let file = root.path().join("vms").join("file");
+        assert!(!start_on_stored_image(&file, |_| unreachable!()));
     }
 
     #[test]
