@@ -159,6 +159,14 @@ pub struct ServeStartCmd {
     #[arg(long = "seed-digest-ttl", value_name = "SECONDS", default_value_t = 0)]
     seed_digest_ttl: u64,
 
+    /// Images whose disks are kept ready to start from, so that the first
+    /// machine of each does not wait for a download: a comma-separated list, or
+    /// the flag repeated. Fetched one at a time after the server starts, with
+    /// this host's own registry credentials, and looked at every hour for a tag
+    /// that moved. Hosts that share a volume store fetch each image once.
+    #[arg(long = "warm-image", value_name = "IMAGE", value_delimiter = ',')]
+    warm_images: Vec<String>,
+
     /// Require the mTLS client certificate's subject CN to equal this value
     /// for API access. Only applies when serve TLS is configured
     /// (SMOLVM_SERVE_TLS_CERT/_KEY/_CLIENT_CA). Unset (the default), every
@@ -766,12 +774,18 @@ impl ServeStartCmd {
         // machines used recently, in the background, once startup has settled.
         #[cfg(unix)]
         {
+            let warm_images = self.warm_images.clone();
             let spawned = std::thread::Builder::new()
                 .name("image-seed-prewarm".into())
-                .spawn(|| {
+                .spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     match smolvm::image_seed::builder_exe() {
-                        Ok(exe) => smolvm::image_seed::prewarm_recent_seeds(&exe),
+                        Ok(exe) => {
+                            smolvm::image_seed::prewarm_recent_seeds(&exe);
+                            if !warm_images.is_empty() {
+                                smolvm::image_seed::keep_images_warm(&exe, &warm_images);
+                            }
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "no smolvm binary to prewarm image seeds with")
                         }

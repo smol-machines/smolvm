@@ -67,7 +67,7 @@ pub fn prune_in_background() {
 
 #[cfg(unix)]
 pub use imp::{
-    discard_unbooted_storage, ensure_image_seed, exit_by_signal, interruptible,
+    discard_unbooted_storage, ensure_image_seed, exit_by_signal, interruptible, keep_images_warm,
     prewarm_recent_seeds, revalidate_seed, seed_root, seed_storage, seed_storage_with_trust,
     seedable_image, shared_disk_of, wants_seed, Account, SharedDisk, SEED_MACHINE_PREFIX,
 };
@@ -1059,17 +1059,21 @@ mod imp {
             },
         );
         if cloned {
-            // This host's own seed of the image, if it has one, is in use as
-            // much as the stored disk is, which goes when the seed does.
-            let used = seed_key(image, digest, storage_template().as_deref(), small_gb)
-                .ok()
-                .and_then(|key| seed_disk(&seed_root().join(key)));
-            if let Some((seed, _)) = used {
-                let _ = std::fs::File::open(seed)
-                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-            }
+            mark_used(image, digest, small_gb);
         }
         cloned
+    }
+
+    /// This host's own seed of the image, if it has one, is in use as much as
+    /// the stored disk is, which goes when the seed does.
+    fn mark_used(image: &str, digest: &str, small_gb: Option<u64>) {
+        let used = seed_key(image, digest, storage_template().as_deref(), small_gb)
+            .ok()
+            .and_then(|key| seed_disk(&seed_root().join(key)));
+        if let Some((seed, _)) = used {
+            let _ = std::fs::File::open(seed)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
     }
 
     /// Make sure the seed for `image` at `digest` exists, building it
@@ -1289,6 +1293,76 @@ mod imp {
                 }
             }
         }
+    }
+
+    /// How often the images to keep ready are looked at again: a tag that moved
+    /// since, or a disk that was evicted, is made ready again.
+    const WARM_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+    /// Keep the disks of `images` ready (`smolvm serve --warm-image`), so that
+    /// the first machine of each starts as fast as the next one. With a volume
+    /// store the disk goes there, once for every host that shares the store, and
+    /// a host that finds it there fetches nothing. Without one this host keeps a
+    /// seed of its own. One image at a time; never returns.
+    pub fn keep_images_warm(exe: &Path, images: &[String]) {
+        loop {
+            for image in images {
+                let started = std::time::Instant::now();
+                match warm_image(exe, image) {
+                    Ok(made) => tracing::info!(
+                        %image,
+                        made,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "image is ready to start from"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%image, %error, "could not make an image ready; its first machine will fetch it")
+                    }
+                }
+            }
+            std::thread::sleep(WARM_EVERY);
+        }
+    }
+
+    /// Make the disk of `image` ready. Whether anything had to be made.
+    fn warm_image(exe: &Path, image: &str) -> Result<bool> {
+        // What the host itself can pull: its disk is for every account.
+        let auth = PullAuth::FromConfig;
+        let Some(note) = disk_note(image, &auth) else {
+            return Err(Error::config("warm image", "not an image in a registry"));
+        };
+        let (digest, _) = resolve_image(image, &auth, None)?;
+        let size_gib = disk_gib(None);
+        let volume = shared_disk_name(image, &digest, size_gib);
+        // Here before the store is asked: a seed evicted in between would take
+        // the disk just found there with it.
+        mark_used(image, &digest, None);
+        let in_store = crate::mighty_volume::stores_image_disks();
+        if in_store && crate::mighty_volume::image_disk_is_stored(&volume)? {
+            return Ok(false);
+        }
+        let EnsuredSeed {
+            root,
+            key_dir,
+            cache,
+            built,
+        } = ensure_seed(exe, image, &digest, &auth, None, None, false, None, || {})?;
+        let (seed, _) = seed_disk(&key_dir)
+            .ok_or_else(|| Error::config("warm image", "the image's seed disappeared"))?;
+        note_disk(&key_dir, note, image, &digest, None);
+        drop(cache);
+        if in_store {
+            crate::mighty_volume::store_image_disk_now(&SharedDisk {
+                volume,
+                size_gib,
+                seed: seed.clone(),
+                own: false,
+            })?;
+        }
+        if built {
+            prune_after_build(&root, &seed);
+        }
+        Ok(built || in_store)
     }
 
     /// Reauthorize a seed attached at API create with the credentials supplied

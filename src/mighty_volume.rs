@@ -788,6 +788,9 @@ const MOST_STORING: usize = 16;
 static STORES_IMAGE_DISKS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Held while an image's disk is stored: one at a time on a host.
+static STORING_ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The image disks being stored or waiting to be.
 static STORING: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -940,7 +943,6 @@ fn account_of(volume: &StorageVolume) -> Option<crate::image_seed::Account> {
 /// Store an image's disk on a thread of its own, one image at a time.
 /// `machine` is the volume that would have been a clone of it.
 fn store_image_disk_later(image: crate::image_seed::SharedDisk, machine: &StorageVolume) {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let storing = || STORING.lock().unwrap_or_else(|e| e.into_inner());
     if !STORES_IMAGE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -957,7 +959,7 @@ fn store_image_disk_later(image: crate::image_seed::SharedDisk, machine: &Storag
     let spawned = std::thread::Builder::new()
         .name("store-image-disk".into())
         .spawn(move || {
-            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = STORING_ONE.lock().unwrap_or_else(|e| e.into_inner());
             let started = std::time::Instant::now();
             match store_image_disk(&image, &daemon_dir, key.as_deref()) {
                 Ok(()) => tracing::info!(
@@ -974,6 +976,27 @@ fn store_image_disk_later(image: crate::image_seed::SharedDisk, machine: &Storag
     if spawned.is_err() {
         storing().remove(&name);
     }
+}
+
+/// Whether this process keeps images' disks in a volume store that answers.
+pub(crate) fn stores_image_disks() -> bool {
+    STORES_IMAGE_DISKS.load(std::sync::atomic::Ordering::Relaxed)
+        && Client::new(default_daemon_dir()).reachable()
+}
+
+/// Whether the store has the image's disk `name`.
+pub(crate) fn image_disk_is_stored(name: &str) -> Result<bool> {
+    Ok(Client::new(default_daemon_dir()).exists(name)?)
+}
+
+/// Store an image's disk now, if the store lacks it. For the disks every
+/// account shares, which no account's key is for.
+pub(crate) fn store_image_disk_now(image: &crate::image_seed::SharedDisk) -> Result<()> {
+    let _one = STORING_ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if image_disk_is_stored(&image.volume)? {
+        return Ok(());
+    }
+    store_image_disk(image, &default_daemon_dir(), None)
 }
 
 /// Fill a volume of this host's own from the seed and only then give the disk
@@ -1182,6 +1205,62 @@ pub fn storage_disk_device(vm_dir: &Path) -> Result<Option<PathBuf>> {
 /// Whether the machine's storage disk is a volume.
 pub fn storage_disk_on_volume(vm_dir: &Path) -> bool {
     recorded_mounts(vm_dir).is_ok_and(|mounts| mounts.iter().any(Mount::is_storage_disk))
+}
+
+/// A new machine's storage volume, made and attached while the machine's create
+/// was still fetching what it runs, so that its first start finds it ready.
+/// Given to the machine with [`Self::keep`], or taken back with
+/// [`Self::discard`] when the create ends without a machine to have it.
+#[must_use]
+pub struct EarlyDisk {
+    volume: StorageVolume,
+}
+
+impl EarlyDisk {
+    /// Make and attach the volume of `mount`, empty. `None` when the store has
+    /// the volume already (it is then a machine's that moves here, and its start
+    /// takes it), when this host's daemon is not answering, or when any of it
+    /// fails: the start does then what is left to do, and says what is wrong.
+    pub fn make(mount: &Mount) -> Option<Self> {
+        let volume = &mount.volume;
+        let client = volume.client();
+        let started = std::time::Instant::now();
+        // A daemon that is being restarted is waited for by the create itself.
+        if !client.reachable() || client.exists(&volume.name).unwrap_or(true) {
+            return None;
+        }
+        if let Err(error) = client.ensure(&volume.name, volume.size_gib) {
+            tracing::debug!(volume = %volume.name, %error, "storage volume not made ahead of its start");
+            return None;
+        }
+        // Refused when another host has attached it since: it is theirs.
+        if let Err(error) = volume.attach_served(true) {
+            tracing::debug!(volume = %volume.name, %error, "storage volume not attached ahead of its start");
+            return None;
+        }
+        tracing::info!(
+            volume = %volume.name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "storage volume made ahead of its start"
+        );
+        Some(Self {
+            volume: volume.clone(),
+        })
+    }
+
+    /// The machine in `vm_dir`, whose mounts are recorded, has the volume: it
+    /// is released when the machine stops or is deleted.
+    pub fn keep(self, vm_dir: &Path) -> Result<()> {
+        hold(vm_dir, &self.volume.name)
+    }
+
+    /// Nothing will use the volume: release it and delete it.
+    pub fn discard(self) {
+        self.volume.detach();
+        if let Err(error) = self.volume.client().delete(&self.volume.name) {
+            tracing::warn!(volume = %self.volume.name, %error, "a storage volume made for a machine that was not created was not deleted");
+        }
+    }
 }
 
 /// Whether the storage disk among `mounts` is a volume the store has already,
@@ -3056,6 +3135,43 @@ mod tests {
         }
         std::fs::remove_file(&key).unwrap();
         assert!(account_of(&volume("t1.new")).is_none(), "its key is gone");
+    }
+
+    #[test]
+    fn a_new_machines_volume_is_made_ahead_of_its_start_or_taken_back() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = naming_daemon(root.path(), &["t1.old"]);
+        let verbs = || -> Vec<String> {
+            std::mem::take(&mut daemon.lock().unwrap().0)
+                .iter()
+                .map(|line| line.split(' ').next().unwrap().to_string())
+                .collect()
+        };
+        let mount = |name: &str| {
+            let volume = StorageVolume::new(name, Some(root.path()), Some(20)).unwrap();
+            mounted(&volume).remove(0)
+        };
+        let dir = root.path().join("vms").join("one");
+        std::fs::create_dir_all(&dir).unwrap();
+        record_mounts(&dir, &[mount("t1.new")]).unwrap();
+
+        let disk = EarlyDisk::make(&mount("t1.new")).unwrap();
+        assert_eq!(verbs(), ["exists", "ensure", "attach"]);
+        disk.keep(&dir).unwrap();
+        // The machine's own now: what ends the machine lets it go.
+        assert!(holds(&dir, "t1.new"));
+        release_after_stop(&dir);
+        assert_eq!(verbs(), ["detach"]);
+
+        // No machine came of the create: nothing is left of it.
+        EarlyDisk::make(&mount("t1.gone")).unwrap().discard();
+        assert_eq!(verbs(), ["exists", "ensure", "attach", "detach", "delete"]);
+        assert!(!daemon.lock().unwrap().1.contains("t1.gone"));
+
+        // A volume that is there is some machine's: left to the start, which
+        // knows whether it may be taken, and never deleted.
+        assert!(EarlyDisk::make(&mount("t1.old")).is_none());
+        assert_eq!(verbs(), ["exists"]);
     }
 
     #[test]

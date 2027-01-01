@@ -3208,15 +3208,97 @@ async fn create_machine_inner(
     cached_checkpoint: bool,
     memory_handed_over: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
-    tokio::spawn(create_machine_to_end(
-        state,
-        req,
-        verified,
-        cached_checkpoint,
-        memory_handed_over,
-    ))
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        let early = EarlyStorage::default();
+        let created = create_machine_to_end(
+            state,
+            req,
+            verified,
+            cached_checkpoint,
+            memory_handed_over,
+            #[cfg(unix)]
+            &early,
+        )
+        .await;
+        // Before the answer: the machine can be started once it is given, and
+        // a create that failed can be tried again under the same names.
+        #[cfg(unix)]
+        early
+            .settle(created.as_ref().ok().map(|machine| &*machine.name))
+            .await;
+        created
+    })
     .await
     .map_err(|e| ApiError::internal(format!("create task: {e}")))?
+}
+
+/// The storage volume a create makes beside fetching the machine's pack, which
+/// takes about as long: waiting for the registry and for the volume store is
+/// most of what a small machine's start is.
+#[cfg(unix)]
+#[derive(Default)]
+struct EarlyStorage(
+    parking_lot::Mutex<Option<tokio::task::JoinHandle<Option<crate::mighty_volume::EarlyDisk>>>>,
+);
+
+#[cfg(unix)]
+impl EarlyStorage {
+    fn begin(&self, mount: crate::mighty_volume::Mount) {
+        *self.0.lock() = Some(tokio::task::spawn_blocking(move || {
+            crate::mighty_volume::EarlyDisk::make(&mount)
+        }));
+    }
+
+    /// Give the volume to `machine`, or take it back when there is none.
+    async fn settle(&self, machine: Option<&str>) {
+        let Some(making) = self.0.lock().take() else {
+            return;
+        };
+        let machine = machine.map(str::to_owned);
+        let settled = async {
+            let Some(disk) = making.await? else {
+                return Ok(());
+            };
+            tokio::task::spawn_blocking(move || match machine {
+                Some(machine) => {
+                    if let Err(error) = disk.keep(&vm_data_dir(&machine)) {
+                        tracing::warn!(%machine, %error, "could not note the machine's storage volume as its own");
+                    }
+                }
+                None => disk.discard(),
+            })
+            .await
+        };
+        if let Err(error) = settled.await {
+            tracing::warn!(%error, "making a storage volume ahead of its start did not finish");
+        }
+    }
+}
+
+/// The volume `name` as a machine's own storage disk of `storage_gb`.
+#[cfg(unix)]
+fn storage_mount(
+    namespace: Option<&str>,
+    name: &str,
+    storage_gb: Option<u64>,
+) -> Result<crate::mighty_volume::Mount, ApiError> {
+    crate::mighty_volume::in_namespace(namespace, name)
+        .and_then(|(stored, key)| {
+            crate::mighty_volume::StorageVolume::new(
+                &stored,
+                Some(&crate::mighty_volume::default_daemon_dir()),
+                None,
+            )?
+            .with_attach_flags(key.as_deref(), None, None)
+        })
+        .and_then(|storage| {
+            crate::mighty_volume::as_storage_disk(
+                storage,
+                storage_gb.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB),
+            )
+        })
+        .map_err(|error| ApiError::BadRequest(error.to_string()))
 }
 
 /// [`create_machine`], optionally reusing a verification of the `from`
@@ -3232,6 +3314,7 @@ async fn create_machine_to_end(
     verified: Option<crate::portable_checkpoint::VerifiedSidecar>,
     cached_checkpoint: bool,
     memory_handed_over: bool,
+    #[cfg(unix)] early: &EarlyStorage,
 ) -> Result<Json<MachineInfo>, ApiError> {
     req.fold_cloud_shape().map_err(ApiError::BadRequest)?;
     for (key, value) in &req.labels {
@@ -3338,6 +3421,14 @@ async fn create_machine_to_end(
     // The caller named an image and its registry answered with a pack.
     let mut image_reference = false;
     if let Some(ref registry_ref) = req.registry_ref.clone() {
+        #[cfg(unix)]
+        if let Some(name) = req.storage_volume.as_deref() {
+            early.begin(storage_mount(
+                req.volume_namespace.as_deref(),
+                name,
+                req.storage_gb,
+            )?);
+        }
         let pulled_path = pull_from_registry(
             registry_ref,
             req.registry_identity_token.as_deref(),
@@ -3438,24 +3529,12 @@ async fn create_machine_to_end(
     #[cfg(unix)]
     let volume_mounts = match storage_volume.as_deref() {
         Some(name) => {
-            let storage = crate::mighty_volume::in_namespace(volume_namespace.as_deref(), name)
-                .and_then(|(stored, key)| {
-                    crate::mighty_volume::StorageVolume::new(
-                        &stored,
-                        Some(&crate::mighty_volume::default_daemon_dir()),
-                        None,
-                    )?
-                    .with_attach_flags(key.as_deref(), None, None)
-                })
-                .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-            let gib = req
-                .storage_gb
-                .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
             let mut mounts = volume_mounts;
-            mounts.push(
-                crate::mighty_volume::as_storage_disk(storage, gib)
-                    .map_err(|error| ApiError::BadRequest(error.to_string()))?,
-            );
+            mounts.push(storage_mount(
+                volume_namespace.as_deref(),
+                name,
+                req.storage_gb,
+            )?);
             mounts
         }
         None => volume_mounts,
@@ -3581,6 +3660,16 @@ async fn create_machine_to_end(
     let manifest_checkpoint = manifest
         .as_ref()
         .and_then(|manifest| manifest.checkpoint.clone());
+    // What turned out to be more than a pack of an image brings its own disks: a
+    // volume of the name the request gave is then a clone that it makes itself.
+    #[cfg(unix)]
+    if vm_seed.is_some()
+        || manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.checkpoint.is_some() || !manifest.volumes.is_empty())
+    {
+        early.settle(None).await;
+    }
     // A checkpoint gives the machine a clone of each volume it names, and the
     // request may say what the clones are called.
     #[cfg(unix)]
