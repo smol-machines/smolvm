@@ -103,6 +103,9 @@ pub(crate) fn choose_evictions(
 /// Record that `base` was used now, in its access time: its modification time
 /// is part of the identity its recorded digest is bound to. Best-effort.
 pub(crate) fn mark_used(base: &Path) {
+    if crate::cache_volume::is_base(base) {
+        return crate::cache_volume::mark_used(base);
+    }
     let marked = std::fs::File::open(base)
         .and_then(|file| file.set_times(std::fs::FileTimes::new().set_accessed(SystemTime::now())));
     if let Err(e) = marked {
@@ -251,6 +254,11 @@ pub(crate) async fn make_room(state: &ApiState) {
                 return;
             }
         };
+        // A base on a volume holds no room here of its own: it goes when it is
+        // idle, not when the directory is full.
+        crate::cache_volume::release_idle(&dir, |name| {
+            attached.contains_key(std::ffi::OsStr::new(name))
+        });
         let chosen = choose_evictions(&bases, available, budget, SystemTime::now(), |name| {
             attached.contains_key(std::ffi::OsStr::new(name))
         });

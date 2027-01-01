@@ -796,6 +796,97 @@ fn copy_ranges_onto(
         .map_err(|e| compact_err("sync the disk copied onto", e))
 }
 
+/// The size of the disk at `path`. `raw` says its bytes are not to be believed
+/// if they look like a qcow2 header.
+pub(crate) fn disk_size(path: &Path, raw: bool) -> Result<u64> {
+    if raw || probed_format(path)? == DiskFormat::Raw {
+        return Ok(std::fs::metadata(path)?.len());
+    }
+    Ok(open_readonly(path, true)?.size())
+}
+
+/// Bring `out`, a raw copy of `stop`, to what `top` reads as, where `stop` is a
+/// layer of `top`'s chain: only what the layers above it define is written.
+/// What they made zero is given back to the filesystem where it can take it.
+pub(crate) fn write_changes_onto(top: &Path, stop: &Path, out: &Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let layers = chain(top)?;
+    let stop = stop
+        .canonicalize()
+        .map_err(|e| compact_err("resolve stop", e))?;
+    let above = layers
+        .iter()
+        .position(|layer| *layer == stop)
+        .ok_or_else(|| {
+            compact_err(
+                "write changes",
+                format!("{} is not in the chain", stop.display()),
+            )
+        })?;
+    let view = open_readonly(top, true)?;
+    let size = view.size();
+    let mut ranges = Vec::new();
+    for layer in &layers[..above] {
+        defined_ranges(layer, size, &mut ranges)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(out)
+        .map_err(|e| compact_err(&format!("open {}", out.display()), e))?;
+    let held = file
+        .metadata()
+        .map_err(|e| compact_err("size of the image written onto", e))?
+        .len();
+    if held != size {
+        return Err(compact_err(
+            "write changes",
+            format!("{} holds {held} bytes, not {size}", out.display()),
+        ));
+    }
+    let mut buffer = vec![0_u8; COPY_CHUNK as usize];
+    for (start, end) in coalesce(ranges) {
+        let mut offset = start;
+        while offset < end {
+            let length = (end - offset).min(COPY_CHUNK);
+            let chunk = &mut buffer[..length as usize];
+            view.read(&mut *chunk, offset)
+                .map_err(|e| compact_err("read chain", e))?;
+            let zero = chunk.iter().all(|byte| *byte == 0);
+            if !(zero && punch_hole(&file, offset, length)) {
+                file.write_all_at(chunk, offset)
+                    .map_err(|e| compact_err("write data", e))?;
+            }
+            offset += length;
+        }
+    }
+    file.sync_all()
+        .map_err(|e| compact_err("sync the image written onto", e))
+}
+
+/// Make a range of `file` read as zeros and hold nothing. `false` where the
+/// filesystem cannot, and the zeros are to be written.
+fn punch_hole(file: &std::fs::File, offset: u64, length: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: the descriptor is open for the call, which takes no pointers.
+        let rc = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset as libc::off_t,
+                length as libc::off_t,
+            )
+        };
+        rc == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, length);
+        false
+    }
+}
+
 fn coalesce(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
@@ -3000,6 +3091,48 @@ mod tests {
         create_overlay(&storage, SIZE, &active).unwrap();
         let (copy, _) = shallow_clone_base(source, "storage", &storage).unwrap();
         assert_eq!(chain(&copy).unwrap().len(), 1);
+    }
+
+    /// What a publish to a volume writes: a copy of the base taken to what the
+    /// machine reads, from its own layers alone, zeros over data included.
+    #[test]
+    fn a_copy_of_a_base_takes_only_what_the_layers_over_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        // The machine's disk may begin with anything, a qcow2 header too.
+        let base = raw_root(dir.path());
+        {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::File::options().write(true).open(&base).unwrap();
+            file.write_all_at(b"QFI\xfb", 0).unwrap();
+        }
+        let below = dir.path().join("generation.qcow2");
+        create_overlay_as(&below, SIZE, &base, DiskFormat::Raw).unwrap();
+        {
+            let access = writable(&below);
+            access
+                .write(&vec![0x77_u8; 9000][..], CLUSTER + 100)
+                .unwrap();
+            access.flush().unwrap();
+        }
+        let top = dir.path().join("cache.qcow2");
+        create_overlay(&top, SIZE, &below).unwrap();
+        {
+            let access = writable(&top);
+            access
+                .write(&vec![0_u8; CLUSTER as usize][..], 2 * CLUSTER)
+                .unwrap();
+            access.write(&vec![0x78_u8; 4096][..], SIZE - 4096).unwrap();
+            access.flush().unwrap();
+        }
+        let out = dir.path().join("next.raw");
+        std::fs::copy(&base, &out).unwrap();
+        write_changes_onto(&top, &base, &out).unwrap();
+        assert_eq!(disk_size(&out, true).unwrap(), SIZE);
+        assert!(std::fs::read(&out).unwrap() == read_all(&top));
+        // A chain that does not go down to what was copied is refused.
+        let other = dir.path().join("other.raw");
+        std::fs::copy(&base, &other).unwrap();
+        assert!(write_changes_onto(&top, &other, &out).is_err());
     }
 
     /// A cache generation over a deep inherited cache chain is merged onto the

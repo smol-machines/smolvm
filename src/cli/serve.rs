@@ -630,6 +630,7 @@ impl ServeStartCmd {
                 )
             })?;
             println!("Cache disks enabled from {}", dir.display());
+            smolvm::cache_volume::resume(&dir);
             state.set_cache_disk_dir(Some(dir));
             state.set_cache_disk_max_bytes(self.cache_disk_max_gb.map(|gb| gb << 30));
         }

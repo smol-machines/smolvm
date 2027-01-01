@@ -131,6 +131,22 @@ pub struct CacheDiskSpec {
     /// machine can later be restored with a different cache mounted here.
     #[serde(default)]
     pub slot: bool,
+    /// The volume that holds this base, in place of a file fetched from
+    /// `sourceUrl`. Request only.
+    #[serde(default, skip_serializing)]
+    pub volume: Option<CacheVolumeSpec>,
+}
+
+/// A version of a cache disk kept on a volume.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct CacheVolumeSpec {
+    /// Namespace of the volume, where this server keeps volumes in them.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Name of the volume.
+    #[schema(example = "deps-v4")]
+    pub name: String,
 }
 
 /// Fetch a cache base ahead of the first machine that needs it.
@@ -138,9 +154,14 @@ pub struct CacheDiskSpec {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PrefetchCacheBaseRequest {
     /// Where to fetch the base: a signed https URL on an allowed object store.
-    pub source_url: String,
-    /// SHA-256 (hex) the fetched base must have.
-    pub sha256: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    /// SHA-256 (hex) the fetched base must have. Required with `sourceUrl`.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// The volume that holds the base, in place of `sourceUrl`.
+    #[serde(default)]
+    pub volume: Option<CacheVolumeSpec>,
 }
 
 /// Publish a stopped machine's cache disk as a new base.
@@ -156,6 +177,11 @@ pub struct PublishCacheDiskRequest {
     /// contiguous part per URL, before answering.
     #[serde(default)]
     pub upload_urls: Option<Vec<String>>,
+    /// Keep the new base on this new volume, in place of a file here and an
+    /// upload of it: only what the machine changed is written when its own base
+    /// is on a volume too.
+    #[serde(default)]
+    pub volume: Option<CacheVolumeSpec>,
 }
 
 /// A published cache disk base.
@@ -166,7 +192,8 @@ pub struct PublishCacheDiskResponse {
     pub base: String,
     /// Bytes the new base occupies on disk.
     pub size_bytes: u64,
-    /// SHA-256 (hex) of the new base, to verify a later fetch of it.
+    /// SHA-256 (hex) of the new base, to verify a later fetch of it. For a
+    /// base on a volume, which is not fetched, of the volume's name.
     pub sha256: String,
 }
 

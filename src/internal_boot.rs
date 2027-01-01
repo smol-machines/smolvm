@@ -493,7 +493,14 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(uid);
-            if let Err(e) = crate::process::setup_private_idmap_mounts(pack, &seed_dirs, uid, gid) {
+            let bases = cache_disk_layer(&config).map(|layer| qcow2_backing_chain(&layer));
+            if let Err(e) = crate::process::setup_private_idmap_mounts(
+                pack,
+                &seed_dirs,
+                &bases.unwrap_or_default(),
+                uid,
+                gid,
+            ) {
                 eprintln!("[idmap] failed to mount private backing store, refusing to boot: {e}");
                 if e.raw_os_error() == Some(libc::EINVAL) {
                     eprintln!(

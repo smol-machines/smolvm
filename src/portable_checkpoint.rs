@@ -6199,6 +6199,54 @@ pub(crate) fn rewrite_qcow2_backing(path: &Path, backing: &str) -> Result<()> {
         .map_err(|error| Error::agent("rewrite qcow2 backing", error.to_string()))
 }
 
+/// Have the qcow2 layer at `path` declare the format of the cache base it is
+/// put over. A base on a volume is raw whatever its first bytes say.
+fn set_qcow2_backing_format(path: &Path, base: &Path) -> Result<()> {
+    const BACKING_FORMAT: [u8; 4] = 0xE279_2ACA_u32.to_be_bytes();
+    let fail = |error: std::io::Error| Error::agent("declare cache base format", error.to_string());
+    let on_volume = crate::cache_volume::is_base(base);
+    let format: &[u8] = if on_volume {
+        b"raw"
+    } else {
+        detect_disk_format(base, None)?.as_bytes()
+    };
+    let mut file = crate::disk_utils::open_disk(path, true).map_err(fail)?;
+    let mut header = [0_u8; 104];
+    file.read_exact(&mut header).map_err(fail)?;
+    let version = u32::from_be_bytes(header[4..8].try_into().unwrap());
+    let mut at = match version {
+        3 => u64::from(u32::from_be_bytes(header[100..104].try_into().unwrap())),
+        _ => 72,
+    };
+    let end = u64::from_be_bytes(header[8..16].try_into().unwrap());
+    while at + 8 <= end {
+        let mut extension = [0_u8; 8];
+        file.seek(SeekFrom::Start(at)).map_err(fail)?;
+        file.read_exact(&mut extension).map_err(fail)?;
+        if extension[..4] == [0; 4] {
+            break;
+        }
+        let length = u64::from(u32::from_be_bytes(extension[4..].try_into().unwrap()));
+        if extension[..4] == BACKING_FORMAT && (1..=8).contains(&length) && at + 16 <= end {
+            // Every name of a format fits the eight bytes one is padded to.
+            let mut value = [0_u8; 12];
+            value[..4].copy_from_slice(&(format.len() as u32).to_be_bytes());
+            value[4..4 + format.len()].copy_from_slice(format);
+            file.seek(SeekFrom::Start(at + 4)).map_err(fail)?;
+            file.write_all(&value).map_err(fail)?;
+            return file.sync_all().map_err(fail);
+        }
+        at += 8 + length.div_ceil(8) * 8;
+    }
+    if on_volume {
+        return Err(Error::agent(
+            "declare cache base format",
+            format!("{} declares no format for its backing", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// The `(offset, bytes)` writes that make the qcow2 image in `file` name
 /// `backing` as its backing file. Only the header's backing name, its
 /// zero padding and its length field change.
@@ -9148,6 +9196,9 @@ fn install_with_input(
                     }
                     if let (true, Some(base)) = (rebased, cache_base) {
                         rewrite_qcow2_backing(&staged, base)?;
+                        // A slot's layers may go over a base of another format
+                        // than the one they were captured over.
+                        set_qcow2_backing_format(&staged, Path::new(base))?;
                     }
                     tracing::info!(asset = %file.asset.path, elapsed_ms = started.elapsed().as_millis(), writable = index == 0, "checkpoint disk installed");
                 }
@@ -14492,6 +14543,27 @@ mod tests {
         assert!(message.contains(CACHE_LAYERS_OFF_BASE), "{message}");
         assert!(message.contains("d/456c85d3/cache.base.qcow2"), "{message}");
         assert!(message.contains("cdisk-v87.raw"), "{message}");
+    }
+
+    /// A slot captured over a file and restored over a base on a volume reads it
+    /// as raw, even one a machine wrote a qcow2 header into, and back again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restored_cache_layer_declares_the_format_of_the_base_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cd-v1.qcow2");
+        create_qcow2(&file, "", "");
+        let volume = dir.path().join(".volumes/cd-v2.qcow2/mnt/cd-v2.qcow2");
+        std::fs::create_dir_all(volume.parent().unwrap()).unwrap();
+        std::fs::copy(&file, &volume).unwrap();
+        let layer = dir.path().join("cache.qcow2");
+        create_qcow2(&layer, file.to_str().unwrap(), "qcow2");
+        for (base, format) in [(&volume, "raw"), (&file, "qcow2")] {
+            set_qcow2_backing_format(&layer, base).unwrap();
+            let (backing, declared) = inspect_qcow2(&layer).unwrap();
+            assert_eq!(backing.as_deref(), file.to_str());
+            assert_eq!(declared.as_deref(), Some(format));
+        }
     }
 
     #[test]

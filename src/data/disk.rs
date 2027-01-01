@@ -283,6 +283,9 @@ impl CacheDisk {
     /// carry one; anything that does is refused.
     pub fn in_dir(dir: &std::path::Path, name: &str, mount_path: &str) -> Result<Self, String> {
         validate_base_name(name)?;
+        if let Some(base) = crate::cache_volume::find(dir, name) {
+            return Self::parse(&format!("{}:{mount_path}", base.display()));
+        }
         let cache = Self::parse(&format!("{}:{mount_path}", dir.join(name).display()))?;
         validate_cache_base(&cache.base)?;
         Ok(cache)
@@ -297,7 +300,10 @@ impl CacheDisk {
         };
         let mut file = std::fs::File::open(&self.base).map_err(fail)?;
         let mut header = [0u8; 32];
-        if file.read_exact(&mut header).is_ok() && header[..4] == *b"QFI\xfb" {
+        if !crate::cache_volume::is_base(&self.base)
+            && file.read_exact(&mut header).is_ok()
+            && header[..4] == *b"QFI\xfb"
+        {
             return Ok(u64::from_be_bytes(
                 header[24..32].try_into().expect("8 bytes"),
             ));
@@ -325,6 +331,7 @@ impl CacheDisk {
     /// An existing layer is kept as is: it holds what this machine wrote, and a
     /// branch arrives with its own layer already made over its source's.
     pub fn prepare_layer(&self, vm_dir: &std::path::Path) -> crate::Result<std::path::PathBuf> {
+        crate::cache_volume::ensure_mounted(&self.base)?;
         let layer = Self::layer_path(vm_dir);
         if layer.exists() {
             return Ok(layer);
@@ -332,7 +339,11 @@ impl CacheDisk {
         let base = self.base.canonicalize().map_err(|e| {
             crate::Error::agent("cache disk", format!("{}: {e}", self.base.display()))
         })?;
-        let format = detect_disk_format(&base);
+        let format = if crate::cache_volume::is_base(&base) {
+            DiskFormat::Raw
+        } else {
+            detect_disk_format(&base)
+        };
         crate::agent::create_disk_overlays(&[(layer.clone(), base, format)])?;
         Ok(layer)
     }
@@ -344,6 +355,9 @@ impl CacheDisk {
     /// the base and hashed again only when the file is no longer the one it
     /// describes.
     pub fn base_digest(&self) -> crate::Result<String> {
+        if let Some(digest) = crate::cache_volume::digest(&self.base) {
+            return Ok(digest);
+        }
         if let Some(digest) = recorded_base_digest(&self.base) {
             return Ok(digest);
         }

@@ -2091,6 +2091,7 @@ pub fn cache_disk_spec(cache: &crate::data::disk::CacheDisk) -> crate::api::type
         source_url: None,
         sha256: None,
         slot: cache.slot,
+        volume: None,
     }
 }
 
