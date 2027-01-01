@@ -854,8 +854,9 @@ pub(crate) fn apply_changes(
                 .unwrap_or_else(|_| vec!["/bin/sh".into(), "-c".into(), rest.to_string()])
         };
         let pairs = || -> Vec<(String, String)> {
-            if rest.contains('=') {
-                split_words(rest)
+            let words = split_words(rest);
+            if words.first().is_some_and(|w| w.contains('=')) {
+                words
                     .into_iter()
                     .filter_map(|w| {
                         w.split_once('=')
@@ -1412,6 +1413,26 @@ mod tests {
             serde_json::json!(["/bin/sh", "-c", "/run.sh"])
         );
         assert!(apply_changes(&mut c, &["RUN true".into()]).is_err());
+    }
+
+    #[test]
+    fn space_separated_env_change_keeps_values_containing_equals() {
+        let mut c = serde_json::Map::new();
+        apply_changes(
+            &mut c,
+            &[
+                "ENV JAVA_OPTS -Xmx512m -Dfoo=bar".into(),
+                "ENV DATABASE_URL postgres://db/app?sslmode=require".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            c["Env"],
+            serde_json::json!([
+                "JAVA_OPTS=-Xmx512m -Dfoo=bar",
+                "DATABASE_URL=postgres://db/app?sslmode=require"
+            ])
+        );
     }
 
     #[tokio::test]
