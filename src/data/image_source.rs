@@ -275,7 +275,7 @@ fn stage_from_file(path: &Path, cache_base: &Path) -> Result<String> {
     // Stage the file a symlink points at, not the link: a hardlink to a
     // symlink is itself a symlink to a host path, which the guest cannot
     // follow through the share.
-    let path = &path.canonicalize()?;
+    let path = &file_named(path)?;
     let hash = hash_file(path)?;
     let archive_path = cache_base.join(&hash).join(ARCHIVE_FILE);
     // A cache hit is trusted only if the staged file is still the size we just
@@ -303,6 +303,30 @@ fn stage_from_file(path: &Path, cache_base: &Path) -> Result<String> {
     create_shared_dir(archive_path.parent().expect("hash dir has a parent"))?;
     make_archive_readable(&archive_path)?;
     Ok(hash)
+}
+
+/// The file `path` names, behind any symlinks, by the name it was given. Not
+/// `canonicalize`: on macOS that may answer with any of a file's hard links,
+/// and another machine staging the same archive links and removes one.
+fn file_named(path: &Path) -> std::io::Result<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Some(name) = path.file_name() else {
+            return path.canonicalize();
+        };
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        }
+        .canonicalize()?;
+        let file = dir.join(name);
+        if !std::fs::symlink_metadata(&file)?.is_symlink() {
+            return Ok(file);
+        }
+        path = dir.join(std::fs::read_link(&file)?);
+    }
+    Err(std::io::Error::other("too many symbolic links"))
 }
 
 /// Stream stdin to a temp file (hashing as we go), then place it at
@@ -724,6 +748,28 @@ mod tests {
                 assert_eq!(entry, [ARCHIVE_FILE], "nothing else is left behind");
             }
         }
+    }
+
+    /// An archive with more than one name resolves to the one it was asked for,
+    /// through relative and chained symlinks too.
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_resolves_to_the_name_it_was_given() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let archive = root.join("a/mine.tar");
+        std::fs::write(&archive, b"tar bytes").unwrap();
+        std::fs::hard_link(&archive, root.join("a/b/other.tar")).unwrap();
+        assert_eq!(file_named(&archive).unwrap(), archive);
+        assert_eq!(file_named(&root.join("a/b/../mine.tar")).unwrap(), archive);
+        symlink("../mine.tar", root.join("a/b/one")).unwrap();
+        symlink(root.join("a/b/one"), root.join("two")).unwrap();
+        assert_eq!(file_named(&root.join("two")).unwrap(), archive);
+        symlink("loop", root.join("loop")).unwrap();
+        assert!(file_named(&root.join("loop")).is_err());
+        assert!(file_named(&root.join("absent")).is_err());
     }
 
     #[cfg(unix)]
