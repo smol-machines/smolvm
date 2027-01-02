@@ -321,6 +321,57 @@ fn startup_deletion_revokes_ticket_even_when_name_generation_is_reused() {
     assert!(db.get_vm("web").unwrap().unwrap().pid.is_none());
 }
 
+/// `serve` reaps its VMs on a timer, so another process deletes one while it
+/// has exited but still has a PID.
+#[cfg(unix)]
+#[test]
+fn deletion_waits_for_the_startup_process_to_exit_not_to_be_reaped() {
+    let (_root, db, storage, record) = fixture();
+    let reservation = db
+        .reserve_vm_launch(Some(record), &storage, &[], &[])
+        .unwrap();
+    let mut process = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = process.id() as i32;
+    let start = crate::process::process_start_time(pid).unwrap();
+    db.with_conn(|conn| {
+        let tx = conn.transaction().unwrap();
+        let (token, mut launch) = rows(&tx)?.remove(0);
+        launch.child = Some(ProcessIdentity { pid, start });
+        tx.execute(
+            "UPDATE vm_launch_admission SET data = ?2 WHERE token = ?1",
+            params![token, serde_json::to_vec(&launch).unwrap()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        Ok(())
+    })
+    .unwrap();
+    drop(reservation);
+    let while_running = db.remove_vm("web");
+
+    drop(process.stdin.take());
+    // SAFETY: `info` is a valid out-pointer; WNOWAIT leaves the child unreaped.
+    let waited = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options)
+    };
+    let still_has_a_pid = unsafe { libc::kill(pid, 0) } == 0;
+    let after_exit = db.remove_vm("web");
+    process.wait().unwrap();
+
+    assert!(while_running
+        .unwrap_err()
+        .to_string()
+        .contains("stop the admitted startup process"));
+    assert_eq!((waited, still_has_a_pid), (0, true));
+    assert_eq!(after_exit.unwrap().unwrap().name, "web");
+    assert!(db.get_vm("web").unwrap().is_none());
+}
+
 #[test]
 fn startup_registration_is_atomic_and_cannot_be_replayed_or_forgotten() {
     let (_root, db, storage, record) = fixture();

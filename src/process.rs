@@ -3714,6 +3714,30 @@ pub fn kill(pid: Pid) -> bool {
     win::process_kill(pid as u32)
 }
 
+/// Read a process's `proc_bsdinfo`. The kernel finds an exited, unreaped
+/// process only when `include_exited` is set.
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: Pid, include_exited: bool) -> Option<libc::proc_bsdinfo> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            u64::from(include_exited),
+            &mut info as *mut _ as *mut libc::c_void,
+            std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+    };
+    (ret > 0).then_some(info)
+}
+
+/// Whether a process has exited and waits for its parent to reap it. Unlike
+/// [`is_alive`], a process whose state cannot be read is not reported exited.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_exited_unreaped(pid: Pid) -> bool {
+    bsd_info(pid, true).is_some_and(|info| info.pbi_status == libc::SZOMB)
+}
+
 /// Get the start time of a process (seconds since epoch).
 ///
 /// Used alongside PID to create a stable process identity that survives
@@ -3721,69 +3745,11 @@ pub fn kill(pid: Pid) -> bool {
 /// than expected, it's a different process (PID was recycled).
 #[cfg(target_os = "macos")]
 pub fn process_start_time(pid: Pid) -> Option<u64> {
-    // Use proc_pidinfo(PROC_PIDTBSDINFO) — the modern macOS API for
-    // process information, which has stable struct layouts.
-    extern "C" {
-        fn proc_pidinfo(
-            pid: libc::c_int,
-            flavor: libc::c_int,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            buffersize: libc::c_int,
-        ) -> libc::c_int;
-    }
-
-    const PROC_PIDTBSDINFO: libc::c_int = 3;
-
-    /// Subset of `struct proc_bsdinfo` from <libproc.h>.
-    #[repr(C)]
-    struct ProcBsdInfo {
-        pbi_flags: u32,
-        pbi_status: u32,
-        pbi_xstatus: u32,
-        pbi_pid: u32,
-        pbi_ppid: u32,
-        pbi_uid: u32,
-        pbi_gid: u32,
-        pbi_ruid: u32,
-        pbi_rgid: u32,
-        pbi_svuid: u32,
-        pbi_svgid: u32,
-        _rfu_1: u32,
-        pbi_comm: [u8; 16], // MAXCOMLEN
-        pbi_name: [u8; 32], // 2 * MAXCOMLEN
-        pbi_nfiles: u32,
-        pbi_pgid: u32,
-        pbi_pjobc: u32,
-        e_tdev: u32,
-        e_tpgid: u32,
-        pbi_nice: i32,
-        pbi_start_tvsec: u64,
-        pbi_start_tvusec: u64,
-    }
-
-    let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
-    let ret = unsafe {
-        proc_pidinfo(
-            pid,
-            PROC_PIDTBSDINFO,
-            0,
-            &mut info as *mut _ as *mut libc::c_void,
-            std::mem::size_of::<ProcBsdInfo>() as libc::c_int,
-        )
-    };
-    if ret > 0 {
-        let usec = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
-        // proc_pidinfo can return a zeroed struct for session-leader children
-        // (e.g., VM processes that called setsid()). Treat 0 as unavailable.
-        if usec > 0 {
-            Some(usec)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    let info = bsd_info(pid, false)?;
+    let usec = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
+    // proc_pidinfo can return a zeroed struct for session-leader children
+    // (e.g., VM processes that called setsid()). Treat 0 as unavailable.
+    (usec > 0).then_some(usec)
 }
 
 /// Get the start time of a process (clock ticks since boot from /proc/pid/stat field 22).
