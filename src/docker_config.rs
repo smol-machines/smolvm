@@ -152,44 +152,54 @@ impl DockerConfig {
         self.inline_credential(&key)
     }
 
-    /// An `auths` entry for `key`, matched exactly or by hostname (Docker
-    /// accepts `https://ghcr.io` and `ghcr.io/v1/` spellings for `ghcr.io`).
+    /// An `auths` entry for `key`, matched exactly or by normalized server key
+    /// (Docker accepts `https://ghcr.io`, `ghcr.io/v1/`, and Docker Hub aliases
+    /// such as `docker.io` and `registry-1.docker.io`). Empty placeholder
+    /// entries are skipped when a populated alias is present.
     fn inline_credential(&self, key: &str) -> Option<DockerCredential> {
-        let entry = self.auths.get(key).or_else(|| {
-            let host = hostname_of(key);
-            self.auths
-                .iter()
-                .find(|(k, _)| hostname_of(k) == host)
-                .map(|(_, v)| v)
-        })?;
-        if let Some(token) = entry.identitytoken.as_deref().filter(|t| !t.is_empty()) {
-            return Some(DockerCredential {
-                username: IDENTITY_TOKEN_USERNAME.to_string(),
-                secret: token.to_string(),
-            });
+        let key = server_key(key);
+        if let Some(cred) = self.auths.get(&key).and_then(parse_auth_entry) {
+            return Some(cred);
         }
-        if let Some(auth) = entry.auth.as_deref().filter(|a| !a.is_empty()) {
-            use base64::Engine as _;
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(auth.trim())
-                .ok()?;
-            let decoded = String::from_utf8(decoded).ok()?;
-            let (username, secret) = decoded.split_once(':')?;
-            if username.is_empty() || secret.is_empty() {
-                return None;
-            }
-            return Some(DockerCredential {
-                username: username.to_string(),
-                secret: secret.to_string(),
-            });
+        let mut aliases: Vec<(&str, &AuthEntry)> = self
+            .auths
+            .iter()
+            .filter(|(k, _)| k.as_str() != key && server_key(k) == key)
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        aliases.sort_unstable_by_key(|(k, _)| *k);
+        aliases.into_iter().find_map(|(_, v)| parse_auth_entry(v))
+    }
+}
+
+fn parse_auth_entry(entry: &AuthEntry) -> Option<DockerCredential> {
+    if let Some(token) = entry.identitytoken.as_deref().filter(|t| !t.is_empty()) {
+        return Some(DockerCredential {
+            username: IDENTITY_TOKEN_USERNAME.to_string(),
+            secret: token.to_string(),
+        });
+    }
+    if let Some(auth) = entry.auth.as_deref().filter(|a| !a.is_empty()) {
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(auth.trim())
+            .ok()?;
+        let decoded = String::from_utf8(decoded).ok()?;
+        let (username, secret) = decoded.split_once(':')?;
+        if username.is_empty() || secret.is_empty() {
+            return None;
         }
-        match (entry.username.as_deref(), entry.password.as_deref()) {
-            (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => Some(DockerCredential {
-                username: u.to_string(),
-                secret: p.to_string(),
-            }),
-            _ => None,
-        }
+        return Some(DockerCredential {
+            username: username.to_string(),
+            secret: secret.to_string(),
+        });
+    }
+    match (entry.username.as_deref(), entry.password.as_deref()) {
+        (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => Some(DockerCredential {
+            username: u.to_string(),
+            secret: p.to_string(),
+        }),
+        _ => None,
     }
 }
 
@@ -469,6 +479,77 @@ mod tests {
         for host in ["a.io", "b.io", "c.io", "d.io", "missing.io"] {
             assert!(config.inline_credential(host).is_none(), "{host}");
         }
+    }
+
+    #[test]
+    fn inline_auth_matches_docker_hub_aliases() {
+        for auth_key in [
+            "docker.io",
+            "https://docker.io",
+            "https://docker.io/v1/",
+            "registry-1.docker.io",
+            "https://registry-1.docker.io/v2/",
+        ] {
+            let json = format!(r#"{{"auths":{{"{auth_key}":{{"auth":"Ym9iOnMzY3JldA=="}}}}}}"#);
+            let config = DockerConfig::from_json(&json).unwrap();
+            for query in ["docker.io", "registry-1.docker.io", DOCKER_HUB_KEY] {
+                let cred = config
+                    .credential_for_with(query, |_, _| panic!("no helper configured"))
+                    .unwrap_or_else(|| {
+                        panic!("expected credential for {query} from auths key {auth_key}")
+                    });
+                assert_eq!(
+                    (cred.username.as_str(), cred.secret.as_str()),
+                    ("bob", "s3cret"),
+                    "auths key {auth_key}, query {query}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_auth_skips_empty_marker_entries_for_populated_alias() {
+        for (json, query) in [
+            (
+                r#"{"auths":{"https://index.docker.io/v1/":{},"docker.io":{"auth":"Ym9iOnMzY3JldA=="}}}"#,
+                "docker.io",
+            ),
+            (
+                r#"{"auths":{"ghcr.io":{},"https://ghcr.io":{"auth":"Ym9iOnMzY3JldA=="}}}"#,
+                "ghcr.io",
+            ),
+            (
+                r#"{"auths":{"https://ghcr.io":{},"ghcr.io/v1/":{"auth":"Ym9iOnMzY3JldA=="}}}"#,
+                "ghcr.io",
+            ),
+            (
+                r#"{"auths":{"ghcr.io/v1/":{},"https://ghcr.io":{"auth":"Ym9iOnMzY3JldA=="}}}"#,
+                "ghcr.io",
+            ),
+        ] {
+            let config = DockerConfig::from_json(json).unwrap();
+            let cred = config
+                .credential_for_with(query, |_, _| panic!("no helper configured"))
+                .unwrap_or_else(|| panic!("expected credential for {query} from {json}"));
+            assert_eq!(
+                (cred.username.as_str(), cred.secret.as_str()),
+                ("bob", "s3cret"),
+                "{json}"
+            );
+        }
+
+        // A populated canonical key still takes precedence over a populated alias.
+        let both = DockerConfig::from_json(
+            r#"{"auths":{"https://index.docker.io/v1/":{"username":"canon","password":"pw1"},"docker.io":{"username":"alias","password":"pw2"}}}"#,
+        )
+        .unwrap();
+        let cred = both
+            .credential_for_with("docker.io", |_, _| panic!("no helper configured"))
+            .unwrap();
+        assert_eq!(
+            (cred.username.as_str(), cred.secret.as_str()),
+            ("canon", "pw1")
+        );
     }
 
     #[test]
