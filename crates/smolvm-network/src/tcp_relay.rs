@@ -76,6 +76,10 @@ const GUEST_CLOSED_KEEPALIVE: Duration = Duration::from_secs(60);
 /// keeps its host socket and its queued payloads for as long as the remote
 /// stays connected.
 pub(crate) const GUEST_GONE_LINGER: Duration = Duration::from_secs(10);
+/// How much later than expected a guest still waiting to connect may repeat
+/// its SYN (see [`HeldHandshake`]): its first one-second timeout, and slack for
+/// a busy guest.
+const GUEST_SYN_LIMIT: Duration = Duration::from_secs(5);
 /// The shortest gap between two "relay table is full" warnings.
 const FULL_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 /// Payloads a flow may queue each way between the poll loop and its relay.
@@ -222,9 +226,11 @@ const INTERCEPT_VERDICT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Newly established guest connection ready for a host relay thread.
 ///
-/// The poll loop emits these once the guest-side smoltcp socket reaches
-/// `Established`. At that point we can safely create the host-side relay
-/// thread and give it channel endpoints for payload exchange.
+/// The poll loop emits these once the guest's SYN is in, or, for a flow whose
+/// decider is shown the guest's first bytes and for a published one, once the
+/// guest-side smoltcp socket reaches `Established`. At that point we can safely
+/// create the host-side relay thread and give it channel endpoints for payload
+/// exchange.
 pub struct NewTcpConnection {
     /// Destination originally requested by the guest.
     pub destination: SocketAddr,
@@ -244,6 +250,27 @@ pub struct NewTcpConnection {
     pub watch_opening: Option<EgressPolicy>,
 }
 
+/// A guest's SYN left unanswered while the host side is dialed. Answering first
+/// would tell the guest it is connected to a host that may not be reachable,
+/// and a program choosing between a name's IPv6 and IPv4 addresses settles on
+/// the first that connects: on a network without IPv6 it would never try IPv4.
+///
+/// A guest that gives up waiting says nothing, but one still waiting repeats
+/// its SYN, each time after at most as long again as it has waited so far (and
+/// a second at first). One that misses that is gone, and its flow is dropped
+/// rather than kept until the host's own connect times out.
+#[derive(Clone, Copy, Debug)]
+struct HeldHandshake {
+    since: smoltcp::time::Instant,
+    last_syn: smoltcp::time::Instant,
+}
+
+impl HeldHandshake {
+    fn given_up_at(&self) -> smoltcp::time::Instant {
+        self.last_syn + (self.last_syn - self.since) + GUEST_SYN_LIMIT.into()
+    }
+}
+
 #[derive(Debug)]
 struct TrackedConnection {
     // the peer the guest dialed, or the guest endpoint of a published flow
@@ -253,7 +280,7 @@ struct TrackedConnection {
 
     // host -> guest relay payloads
     from_proxy: Receiver<Vec<u8>>,
-    // endpoints are held here until the guest-side handshake completes
+    // endpoints are held here until the host side is to be opened
     pending_proxy_endpoints: Option<PendingProxyEndpoints>,
     // once true, a dedicated host relay thread exists
     relay_spawned: bool,
@@ -262,6 +289,10 @@ struct TrackedConnection {
     buffered_guest_data: Option<Vec<u8>>,
     // partial host->guest payload not yet fully accepted by smoltcp
     buffered_proxy_data: Option<(Vec<u8>, usize)>,
+    // whether the guest's SYN waits for the host side to connect, and since
+    // when once the SYN is in
+    hold_handshake: bool,
+    held: Option<HeldHandshake>,
     // set once the relay ended gracefully: when to give the flow up unless the
     // guest is heard from first, which clears it
     give_up_at: Option<smoltcp::time::Instant>,
@@ -406,6 +437,9 @@ pub struct RelayExitState {
     /// of the flow (the guest closed or reset it): the host side then has no
     /// one left to talk to.
     guest_gone: Arc<OnceLock<Instant>>,
+    /// Set by the relay once its host socket is connected, for the poll loop
+    /// to answer a guest handshake it held until then.
+    host_connected: Arc<AtomicBool>,
     /// Which sides of the flow are over, as [`GUEST_OVER`] and [`HOST_OVER`].
     over: Arc<AtomicU8>,
     /// The table's count of flows whose host side outlived their guest side.
@@ -504,6 +538,7 @@ impl RelayExitState {
             inner: Arc::new(AtomicU8::new(RelayExitMode::Running as u8)),
             host_blocked: Arc::new(AtomicBool::new(false)),
             guest_gone: Arc::new(OnceLock::new()),
+            host_connected: Arc::default(),
             over: Arc::default(),
             outlived: Arc::default(),
             poll: None,
@@ -546,6 +581,17 @@ impl RelayExitState {
         // `QueueBudget`, so that one side always sees what the other wrote.
         self.host_blocked.store(true, Ordering::SeqCst);
         self.to_guest.room()
+    }
+
+    /// The host socket is connected: let the poll loop finish opening the
+    /// guest side.
+    pub(crate) fn mark_host_connected(&self, relay_wake: &WakePipe) {
+        self.host_connected.store(true, Ordering::Release);
+        self.notify(relay_wake);
+    }
+
+    fn host_connected(&self) -> bool {
+        self.host_connected.load(Ordering::Acquire)
     }
 
     /// Tell the poll loop this flow has news for it, and wake it.
@@ -662,7 +708,7 @@ impl TcpRelayTable {
         self
     }
 
-    /// Hand an established flow to its host relay: the shared reactor when
+    /// Hand a flow to its host relay: the shared reactor when
     /// there is one, otherwise a dedicated thread.
     pub(crate) fn start_relay(
         &self,
@@ -862,12 +908,12 @@ impl TcpRelayTable {
         )
     }
 
-    /// The relay target for an outbound flow whose guest handshake just
-    /// completed, under the policy in force now, or `None` (recorded as a
-    /// denial) when that policy no longer admits it: a live allow-list change
-    /// can revoke a destination between the guest's SYN and its ACK. So can a
-    /// `block` entry added to the watchlist, recorded as the watchlist match.
-    fn admit_established(&self, destination: SocketAddr) -> Option<RelayTarget> {
+    /// The relay target for an outbound flow about to be dialed, under the
+    /// policy in force now, or `None` (recorded as a denial) when that policy
+    /// no longer admits it: a live allow-list change can revoke a destination
+    /// between the guest's SYN and then. So can a `block` entry added to the
+    /// watchlist, recorded as the watchlist match.
+    fn admit_dial(&self, destination: SocketAddr) -> Option<RelayTarget> {
         if !self.destination_allowed(destination) {
             tracing::debug!(
                 %destination,
@@ -877,8 +923,8 @@ impl TcpRelayTable {
                 .record_denial("connect", &format_args!("to {destination}"));
             return None;
         }
-        // The SYN was checked against the list of its time, and a flow the
-        // guest reset before its ACK waits in `Listen` for a later SYN that
+        // The SYN was checked against the list of its time, and a mediated flow
+        // the guest reset before its ACK waits in `Listen` for a later SYN that
         // is not checked at all, so this is the check every dial passes.
         if self.egress.observe_destination(destination) {
             return None;
@@ -958,6 +1004,16 @@ impl TcpRelayTable {
         };
         let result = interface.poll_ingress_single(now, device, &mut connection.set);
         connection.give_up_at = None;
+        if connection.hold_handshake {
+            // Before its SYN is answered, a SYN is all a waiting guest sends.
+            connection
+                .held
+                .get_or_insert(HeldHandshake {
+                    since: now,
+                    last_syn: now,
+                })
+                .last_syn = now;
+        }
         self.touched.insert(id);
         result
     }
@@ -985,9 +1041,9 @@ impl TcpRelayTable {
     }
 
     /// Service every flow with work: move bytes between its socket and its
-    /// relay, send what smoltcp has for the guest, start relays for flows the
-    /// guest finished opening (returned), reap finished flows, and schedule
-    /// each flow's next timer.
+    /// relay, send what smoltcp has for the guest, start relays for flows ready
+    /// for one (returned), reap finished flows, and schedule each flow's next
+    /// timer.
     pub(crate) fn service<D: Device + ?Sized>(
         &mut self,
         interface: &mut Interface,
@@ -1026,14 +1082,14 @@ impl TcpRelayTable {
             let Some(connection) = self.connections.get_mut(&id) else {
                 continue;
             };
-            let established = take_if_established(connection);
+            let ready = take_if_ready(connection);
             let outbound = connection.reserved_published_port.is_none();
-            if let Some(mut new_connection) = established {
-                // The guest chose when to finish its handshake, and the allow
-                // list or the watchlist may have changed since its SYN was
-                // admitted, so the flow is judged again, on the policy now in
-                // force, before anything is dialed.
-                match outbound.then(|| self.admit_established(new_connection.destination)) {
+            if let Some(mut new_connection) = ready {
+                // The allow list or the watchlist may have changed since the
+                // guest's SYN was admitted, and a mediated flow's guest chose
+                // when to finish its handshake, so the flow is judged again, on
+                // the policy now in force, before anything is dialed.
+                match outbound.then(|| self.admit_dial(new_connection.destination)) {
                     None => new_connections.push(new_connection),
                     Some(Some(relay_target)) => {
                         new_connection.relay_target = relay_target;
@@ -1053,6 +1109,7 @@ impl TcpRelayTable {
             let Some(connection) = self.connections.get_mut(&id) else {
                 continue;
             };
+            settle_held_handshake(connection, now);
             // After the flow is opened: what the guest sent along with its
             // handshake ACK may already be acknowledged, and then neither the
             // guest nor a timer brings this flow back for it.
@@ -1069,7 +1126,12 @@ impl TcpRelayTable {
                 self.reap(id);
                 continue;
             }
-            let mut next = interface.poll_at(now, &connection.set);
+            // smoltcp calls a held SYN-ACK due at once, which would spin the
+            // poll loop until the host answers.
+            let mut next = match connection.held {
+                Some(held) => Some(held.given_up_at()),
+                None => interface.poll_at(now, &connection.set),
+            };
             if connection.exit_state.load() == RelayExitMode::Graceful {
                 if connection.give_up_at.is_none() {
                     connection.give_up_at = next_resend(connection, next, now)
@@ -1126,8 +1188,10 @@ impl TcpRelayTable {
     ///   receive it
     /// - the poll loop therefore pre-creates a listening socket keyed to the
     ///   destination the guest is trying to reach
-    /// - only after the guest-facing connection reaches `Established` do we
-    ///   spawn the host relay thread
+    /// - the SYN is answered only once the host relay has connected (see
+    ///   [`HeldHandshake`]). A flow whose decider is shown the guest's first
+    ///   bytes cannot wait for that: it is answered at once, and its relay
+    ///   starts when the guest-facing connection reaches `Established`
     ///
     /// Data path after creation:
     ///
@@ -1184,11 +1248,15 @@ impl TcpRelayTable {
             return false;
         }
 
+        let relay_target = self.outbound_target(destination);
+        let hold_handshake = !relay_target.is_mediated();
+
         let (rx_bytes, tx_bytes) = self.next_buffer_bytes();
         let rx_buffer = tcp::SocketBuffer::new(vec![0u8; rx_bytes]);
         let tx_buffer = tcp::SocketBuffer::new(vec![0u8; tx_bytes]);
         let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
         socket.set_nagle_enabled(false);
+        socket.pause_synack(hold_handshake);
 
         let listen_endpoint = IpListenEndpoint {
             addr: Some(destination.ip().into()),
@@ -1221,13 +1289,15 @@ impl TcpRelayTable {
                 pending_proxy_endpoints: Some(PendingProxyEndpoints {
                     from_smoltcp: to_proxy_rx,
                     to_smoltcp: from_proxy_tx,
-                    relay_target: self.outbound_target(destination),
+                    relay_target,
                     proxy_wake,
                     watch_opening: Some(self.opening_policy(destination)),
                 }),
                 relay_spawned: false,
                 buffered_guest_data: None,
                 buffered_proxy_data: None,
+                hold_handshake,
+                held: None,
                 give_up_at: None,
                 guest_send_closed: false,
                 exit_state,
@@ -1339,6 +1409,8 @@ impl TcpRelayTable {
                 relay_spawned: false,
                 buffered_guest_data: None,
                 buffered_proxy_data: None,
+                hold_handshake: false,
+                held: None,
                 give_up_at: None,
                 guest_send_closed: false,
                 exit_state,
@@ -1416,13 +1488,27 @@ fn relay_socket_data(
             socket.abort();
             return;
         }
+        // What the relay left goes out at the guest's pace, in as many passes
+        // as its acknowledgements take; only silence ends it early.
+        RelayExitMode::Graceful if connection.give_up_at.is_some_and(|at| now >= at) => {
+            socket.abort();
+            return;
+        }
+        _ => {}
+    }
+    match socket.state() {
+        // The relay is there before the guest's handshake is done. Nothing
+        // moves until it is, and not being able to send yet is not a close.
+        tcp::State::SynReceived => return,
+        // The guest reset its handshake, so the relay has no one to serve.
+        tcp::State::Listen => {
+            socket.abort();
+            return;
+        }
+        _ => {}
+    }
+    match connection.exit_state.load() {
         RelayExitMode::Graceful => {
-            // What the relay left goes out at the guest's pace, in as many
-            // passes as its acknowledgements take; only silence ends it early.
-            if connection.give_up_at.is_some_and(|at| now >= at) {
-                socket.abort();
-                return;
-            }
             flush_proxy_data(socket, connection);
             if connection.buffered_proxy_data.is_none() {
                 socket.close();
@@ -1442,7 +1528,7 @@ fn relay_socket_data(
                 connection.guest_send_closed = true;
             }
         }
-        RelayExitMode::Running => {}
+        RelayExitMode::Running | RelayExitMode::Abort => {}
     }
 
     flush_guest_data(connection);
@@ -1479,15 +1565,20 @@ fn relay_socket_data(
     flush_proxy_data(socket, connection);
 }
 
-/// A flow the guest finished opening (`Established`, or already `CloseWait`
-/// for a guest that sent its FIN at once) gets its host relay now: the guest
-/// handshake is accepted first, and only then is the host side opened.
-fn take_if_established(connection: &mut TrackedConnection) -> Option<NewTcpConnection> {
+/// A flow gets its host relay once its guest's SYN is in, when the answer to it
+/// waits for the host side; otherwise once the guest finished opening it
+/// (`Established`, or already `CloseWait` for a guest that sent its FIN at once).
+fn take_if_ready(connection: &mut TrackedConnection) -> Option<NewTcpConnection> {
     if connection.relay_spawned {
         return None;
     }
     let state = connection.set.get::<tcp::Socket>(connection.handle).state();
-    if state != tcp::State::Established && state != tcp::State::CloseWait {
+    let ready = match state {
+        tcp::State::SynReceived => connection.hold_handshake,
+        tcp::State::Established | tcp::State::CloseWait => true,
+        _ => false,
+    };
+    if !ready {
         return None;
     }
     connection.relay_spawned = true;
@@ -1501,6 +1592,27 @@ fn take_if_established(connection: &mut TrackedConnection) -> Option<NewTcpConne
         proxy_wake: endpoints.proxy_wake,
         watch_opening: endpoints.watch_opening,
     })
+}
+
+/// Answer a held SYN once the host side is connected, or drop its flow once the
+/// guest stopped waiting for the answer.
+fn settle_held_handshake(connection: &mut TrackedConnection, now: smoltcp::time::Instant) {
+    let Some(held) = connection.held else {
+        return;
+    };
+    let socket = connection.set.get_mut::<tcp::Socket>(connection.handle);
+    if connection.exit_state.load() == RelayExitMode::Abort {
+        // The caller resets the guest, which reads as a refused connection.
+    } else if connection.exit_state.host_connected() {
+        socket.pause_synack(false);
+    } else if now >= held.given_up_at() {
+        connection.exit_state.store(RelayExitMode::Abort);
+        socket.abort();
+    } else {
+        return;
+    }
+    connection.hold_handshake = false;
+    connection.held = None;
 }
 
 /// When a flow whose next timer is due at `next` sends the guest something it
@@ -1613,7 +1725,7 @@ fn handle_relay_spawn_result<T>(
             destination,
             err
         );
-        // `take_if_established` has already marked this entry as having a
+        // `take_if_ready` has already marked this entry as having a
         // relay. Without an explicit terminal state, a failed OS thread
         // creation leaves the entry in Running forever and eventually
         // exhausts the bounded relay table.
@@ -1896,6 +2008,7 @@ fn tcp_relay_loop(
     )?;
     let stream = opened.connect()?;
     prepare_host_stream(&stream)?;
+    exit_state.mark_host_connected(&relay_wake);
     let pump = RelayPump::new(
         stream,
         from_smoltcp,
@@ -2781,6 +2894,8 @@ mod tests {
             }),
             from_proxy,
             pending_proxy_endpoints: None,
+            hold_handshake: false,
+            held: None,
             relay_spawned: true,
             buffered_guest_data: None,
             buffered_proxy_data: None,
@@ -4253,6 +4368,21 @@ mod tests {
         new_connections
     }
 
+    /// [`poll_round`] with a host that takes every connection it is asked for.
+    fn poll_round_with_host(
+        table: &mut TcpRelayTable,
+        interface: &mut Interface,
+        link: &mut TestLink,
+        guest: &mut SocketSet<'_>,
+        now_ms: i64,
+    ) -> Vec<NewTcpConnection> {
+        let new_connections = poll_round(table, interface, link, guest, now_ms);
+        for connection in &new_connections {
+            connection.exit_state.mark_host_connected(&WakePipe::new());
+        }
+        new_connections
+    }
+
     #[test]
     fn aborted_connection_sends_rst_to_the_guest_before_cleanup() {
         use smoltcp::wire::IpAddress;
@@ -4285,7 +4415,7 @@ mod tests {
         let mut new_connections = Vec::new();
         for _ in 0..20 {
             now_ms += 10;
-            new_connections.extend(poll_round(
+            new_connections.extend(poll_round_with_host(
                 &mut table,
                 &mut interface,
                 &mut link,
@@ -4312,7 +4442,7 @@ mod tests {
         new_connections[0].exit_state.notify(&WakePipe::new());
         for _ in 0..20 {
             now_ms += 10;
-            poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms);
+            poll_round_with_host(&mut table, &mut interface, &mut link, &mut guest, now_ms);
             if guest.get::<tcp::Socket>(client).state() == tcp::State::Closed {
                 break;
             }
@@ -4353,12 +4483,24 @@ mod tests {
             )
             .unwrap();
         let mut now_ms = 0;
+        let mut opened = Vec::new();
         while guest.get::<tcp::Socket>(client).state() != tcp::State::Established {
             now_ms += 1;
             assert!(now_ms < 5_000, "the guest never saw the SYN-ACK");
-            let opened = poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms);
-            assert!(opened.is_empty(), "the relay already has the guest's ACK");
+            opened.extend(poll_round_with_host(
+                &mut table,
+                &mut interface,
+                &mut link,
+                &mut guest,
+                now_ms,
+            ));
         }
+        let flow = &table.connections[&table.flow_for(source, destination).unwrap()];
+        assert_eq!(
+            flow.set.get::<tcp::Socket>(flow.handle).state(),
+            tcp::State::SynReceived,
+            "the relay already has the guest's ACK"
+        );
         let message = vec![7u8; bytes];
         let socket = guest.get_mut::<tcp::Socket>(client);
         assert_eq!(socket.send_slice(&message).unwrap(), bytes);
@@ -4372,11 +4514,10 @@ mod tests {
             ) {}
         }
 
-        let mut opened = Vec::new();
         let mut received = Vec::new();
         let deadline = now_ms + 120_000;
         while now_ms < deadline && received.len() < bytes {
-            opened.extend(poll_round(
+            opened.extend(poll_round_with_host(
                 &mut table,
                 &mut interface,
                 &mut link,
@@ -4437,7 +4578,8 @@ mod tests {
         let mut established = 0;
         for now_ms in (10..400).step_by(10) {
             established +=
-                poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+                poll_round_with_host(&mut table, &mut interface, &mut link, &mut guest, now_ms)
+                    .len();
         }
         assert_eq!(established, 50);
         // Every flow is open and quiet: nothing is queued for the next pass.
@@ -4474,7 +4616,8 @@ mod tests {
         let mut established = 0;
         for now_ms in (10..400).step_by(10) {
             established +=
-                poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+                poll_round_with_host(&mut table, &mut interface, &mut link, &mut guest, now_ms)
+                    .len();
         }
         assert_eq!(established, 1);
         assert!(table.touched.is_empty());
@@ -4532,7 +4675,9 @@ mod tests {
             .unwrap();
         let mut dialed = 0;
         for now_ms in (10..400).step_by(10) {
-            dialed += poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+            dialed +=
+                poll_round_with_host(&mut table, &mut interface, &mut link, &mut guest, now_ms)
+                    .len();
         }
         (dialed, guest.get::<tcp::Socket>(client).state())
     }
@@ -4551,7 +4696,7 @@ mod tests {
     /// A guest opens a flow to a destination the watchlist does not list, the
     /// list is rewritten, and the guest finishes a handshake on that flow: the
     /// one its SYN started or, with `reset_first`, a second one after it
-    /// answered the first SYN-ACK with a reset, which leaves the flow
+    /// answered the first SYN-ACK with a reset, which leaves a mediated flow
     /// listening. Returns the dials, the guest's state and the signals.
     fn handshake_after_watchlist_change(
         blocked: &str,
@@ -4576,6 +4721,18 @@ mod tests {
         let mut interface = test_interface(&mut link);
         let mut guest = SocketSet::new(vec![]);
         let mut table = TcpRelayTable::new(None, policy.clone(), vec![], None);
+        if reset_first {
+            table = table.with_intercept(Some(crate::StreamInterception::Mediated(
+                crate::MediatedBinding {
+                    endpoint: crate::InterceptEndpoint {
+                        addr: "127.0.0.1:43123".parse().unwrap(),
+                        token: [9; 32],
+                    },
+                    machine_id: [7; 16],
+                    parent_id: [0; 16],
+                },
+            )));
+        }
         let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
         let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1)), 40_000);
         // Admitted at the SYN, as the poll loop does.
@@ -4599,14 +4756,16 @@ mod tests {
             for _ in 0..2 {
                 now_ms += 10;
                 dialed +=
-                    poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+                    poll_round_with_host(&mut table, &mut interface, &mut link, &mut guest, now_ms)
+                        .len();
             }
             link.queue.clear();
             guest.get_mut::<tcp::Socket>(client).abort();
             for _ in 0..4 {
                 now_ms += 10;
                 dialed +=
-                    poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+                    poll_round_with_host(&mut table, &mut interface, &mut link, &mut guest, now_ms)
+                        .len();
             }
             assert!(
                 table.has_socket_for(&source, &destination),
@@ -4624,7 +4783,9 @@ mod tests {
             .unwrap();
         for _ in 0..40 {
             now_ms += 10;
-            dialed += poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+            dialed +=
+                poll_round_with_host(&mut table, &mut interface, &mut link, &mut guest, now_ms)
+                    .len();
         }
         let signals = std::fs::read_to_string(dir.path().join(crate::EGRESS_SIGNALS_LOG));
         (
@@ -4950,6 +5111,79 @@ mod tests {
                 self.table.service(&mut self.interface, &mut self.link, now);
             }
             self.table.active_connections() > 0
+        }
+    }
+
+    /// A guest picks between a name's addresses (IPv6 first, then IPv4) by which
+    /// one connects, so a host side that failed must fail the connect itself: a
+    /// connection that opened and was then reset is never retried elsewhere.
+    #[test]
+    fn a_host_that_refuses_fails_the_guests_connect_rather_than_an_open_connection() {
+        let closed = {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.local_addr().unwrap()
+        };
+        let mut flow = RelayedFlow::open(0);
+        flow.relay_until(closed, |flow| {
+            assert_ne!(flow.client().state(), tcp::State::Established);
+            flow.client().state() == tcp::State::Closed
+        });
+        assert_eq!(flow.table.active_connections(), 0);
+    }
+
+    /// A loopback host that never answers: Linux drops the SYNs a listener's
+    /// full accept queue has no room for. Keep both for as long as it is needed.
+    #[cfg(target_os = "linux")]
+    fn silent_host() -> (SocketAddr, socket2::Socket, TcpStream) {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        listener
+            .bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+            .unwrap();
+        listener.listen(0).unwrap();
+        let address = listener.local_addr().unwrap().as_socket().unwrap();
+        let fills_the_queue = TcpStream::connect(address).unwrap();
+        (address, listener, fills_the_queue)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_host_leaves_the_guest_connecting_until_the_guest_gives_up() {
+        let (silent, _listener, _queue) = silent_host();
+        let mut flow = RelayedFlow::open(0);
+        let id = flow.id;
+        flow.relay_until(silent, |flow| flow.tracked().relay_spawned);
+        // The guest repeats its SYN and stays unconnected for as long as it does.
+        let waits = flow.clock + Duration::from_secs(60);
+        while flow.clock < waits {
+            flow.clock += Duration::from_millis(100);
+            assert!(flow.poll().is_none());
+            assert_eq!(flow.client().state(), tcp::State::SynSent);
+            assert!(flow.table.connections.contains_key(&id));
+        }
+        // It closes its socket, which sends nothing. The flow goes soon after,
+        // not when the host's own connect times out.
+        let exit_state = flow.tracked().exit_state.clone();
+        flow.client().abort();
+        assert!(!flow.held_without_guest(Duration::from_secs(70)));
+        assert!(exit_state.guest_gone());
+    }
+
+    /// A program racing IPv6 against IPv4 drops the loser mid-handshake.
+    #[test]
+    fn a_guest_that_resets_an_answered_handshake_frees_its_flow() {
+        let mut flow = RelayedFlow::open(0);
+        flow.relay_until(echo_server(), |flow| {
+            flow.tracked().exit_state.host_connected() && flow.tracked().held.is_none()
+        });
+        // The SYN-ACK is on the link; the guest no longer wants it.
+        assert_eq!(flow.client().state(), tcp::State::SynSent);
+        let client = flow.client;
+        flow.guest.remove(client);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while flow.table.active_connections() > 0 {
+            assert!(Instant::now() < deadline, "the flow was kept");
+            assert!(flow.poll().is_none());
         }
     }
 

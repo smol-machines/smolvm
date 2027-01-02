@@ -165,7 +165,7 @@ impl RelayReactor {
         }
     }
 
-    /// Take over an established guest flow.
+    /// Take over a guest flow whose host side is to be opened.
     pub fn adopt(&self, connection: NewTcpConnection) {
         let id = match &connection.proxy_wake {
             RelayWaker::Reactor { id, .. } => *id,
@@ -508,6 +508,7 @@ impl Reactor {
     ) {
         match started.and_then(|pump| self.register(id, pump)) {
             Ok(pump) => {
+                exit_state.mark_host_connected(&self.relay_wake);
                 self.flows.insert(
                     id,
                     Flow {
@@ -642,6 +643,7 @@ impl Reactor {
                 match started {
                     // Already registered under this id while connecting.
                     Ok(pump) => {
+                        flow.exit_state.mark_host_connected(&self.relay_wake);
                         self.flows.insert(
                             id,
                             Flow {

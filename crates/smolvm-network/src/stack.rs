@@ -672,8 +672,7 @@ fn run_network_stack(
             &icmp_channels.from_relay,
         );
 
-        // Once the guest-side TCP handshake is established inside smoltcp, we
-        // can spawn the corresponding host relay thread.
+        // Flows ready for their host side: start the relay that dials it.
         for connection in new_connections {
             relay_spawn_attempts = relay_spawn_attempts.saturating_add(1);
             if relays.start_relay(connection, relay_wake.clone()).is_ok() {

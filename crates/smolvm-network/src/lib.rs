@@ -95,7 +95,7 @@ use socket2::Socket;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -482,23 +482,37 @@ pub const STRATUM_SIGNAL: &str = "stratum";
 /// NECESSARY condition; when it passes, a real TCP handshake — the same
 /// operation the relay performs per flow — confirms the path actually works.
 ///
-/// The result is cached for the process: within one smolvm run the host's v6
-/// capability is effectively stable, and a stale cache is harmless because the
-/// guest is also configured v4-first (see the agent's gai.conf handling), so a
-/// wrongly-advertised v6 never causes a hard hang.
+/// The result is kept for as long as the host would send v6 from the same
+/// address, so a process that outlives a change of network (another Wi-Fi, a
+/// VPN turned off) asks again for the next machine it starts. A machine already
+/// running keeps the v6 address it booted with. That is safe: the relay answers
+/// a guest's connection only once its own has succeeded, so a program whose v6
+/// attempt fails moves on to v4.
 pub fn host_has_ipv6_route() -> bool {
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(probe_ipv6_reachable)
+    static LAST: Mutex<Option<(IpAddr, bool)>> = Mutex::new(None);
+    // Cheap necessary condition: no v6 default route at all → no v6, no latency.
+    let Some(source) = ipv6_source_address() else {
+        return false;
+    };
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match *last {
+        Some((probed_from, reachable)) if probed_from == source => reachable,
+        _ => {
+            let reachable = probe_ipv6_reachable();
+            *last = Some((source, reachable));
+            reachable
+        }
+    }
+}
+
+/// The address the host would reach the v6 internet from, if it has a route.
+fn ipv6_source_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("[::]:0").ok()?;
+    socket.connect("[2606:4700:4700::1111]:53").ok()?;
+    Some(socket.local_addr().ok()?.ip())
 }
 
 fn probe_ipv6_reachable() -> bool {
-    // Cheap necessary condition: no v6 default route at all → no v6, no latency.
-    let has_route = UdpSocket::bind("[::]:0")
-        .and_then(|s| s.connect("[2606:4700:4700::1111]:53"))
-        .is_ok();
-    if !has_route {
-        return false;
-    }
     // A route exists but may be non-functional. Confirm with a real TCP
     // handshake to well-known v6 anycast endpoints, raced with a short timeout.
     // A false negative (v6 works but these targets are filtered) is safe — the

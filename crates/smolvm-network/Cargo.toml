@@ -28,6 +28,7 @@ smoltcp = { package = "smolvm-smoltcp", path = "../../vendor/smoltcp", version =
     "assembler-max-segment-count-32",
     "proto-ipv6",
     "socket-tcp",
+    "socket-tcp-pause-synack",
     "socket-udp",
     # Raw IP sockets capture the guest's ICMP echo traffic so the gateway can
     # relay ping to real host ICMP sockets (see `icmp_relay`).
