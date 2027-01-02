@@ -295,6 +295,17 @@ impl PruneFilters {
         self.all
     }
 
+    /// Network prune also used to read `key!=value` as a negative label.
+    /// Only remove a network if both interpretations allow it.
+    pub(crate) fn admits_network(&self, created: &str, labels: &BTreeMap<String, String>) -> bool {
+        self.admits(created, labels)
+            && self
+                .labels
+                .iter()
+                .filter(|filter| filter.contains("!="))
+                .all(|filter| label_matches(filter, labels))
+    }
+
     /// Whether the prune may remove what was created at `created` and carries
     /// `labels`: it is no newer than `until`, every `label` filter holds, and
     /// it does not carry all of the `label!` filters. Something whose creation

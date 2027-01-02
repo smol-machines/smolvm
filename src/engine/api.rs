@@ -239,7 +239,10 @@ fn filters(q: &HashMap<String, String>) -> ApiResult<Filters> {
 
 /// The filters of a prune that takes the `accepted` keys; any other, or a
 /// repeated `filters` query parameter, is refused.
-fn prune_filters(pairs: &[(String, String)], accepted: &[&str]) -> ApiResult<PruneFilters> {
+pub(crate) fn prune_filters(
+    pairs: &[(String, String)],
+    accepted: &[&str],
+) -> ApiResult<PruneFilters> {
     let mut values = pairs
         .iter()
         .filter(|(k, _)| k == "filters")
@@ -2007,7 +2010,11 @@ mod auth_tests {
 #[cfg(test)]
 mod prune_tests {
     use super::*;
-    use crate::engine::{images::ImageRecord, test_engine, util};
+    use crate::engine::{
+        containers::{Container, ContainerRecord},
+        images::ImageRecord,
+        test_engine, util,
+    };
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
@@ -2196,5 +2203,243 @@ mod prune_tests {
         assert!(engine.find_container(&container).is_some());
         assert!(engine.images.resolve(&image).is_some());
         assert!(engine.volumes.get("data").is_some());
+    }
+
+    async fn network(engine: &Arc<Engine>, name: &str, created: &str, labels: Value) -> String {
+        let body = json!({"Name": name, "Labels": labels});
+        let request = axum::http::Request::post("/v1.51/networks/create")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router(engine.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let created_body: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = created_body["Id"].as_str().unwrap().to_string();
+        let mut record = engine.networks.find(&id).unwrap();
+        record.created = created.to_string();
+        engine
+            .store
+            .save_object("networks", &record.id, &record)
+            .unwrap();
+        engine.networks.refresh(&engine.store).unwrap();
+        id
+    }
+
+    fn tag_builtin_network(engine: &Engine, name: &str, created: &str, labels: Value) {
+        let mut record = engine.networks.find(name).unwrap();
+        assert!(record.builtin);
+        record.created = created.to_string();
+        record.labels = serde_json::from_value(labels).unwrap();
+        engine
+            .store
+            .save_object("networks", &record.id, &record)
+            .unwrap();
+        engine.networks.refresh(&engine.store).unwrap();
+    }
+
+    fn attach_container(engine: &Engine, name: &str, status: &str, network_name: &str) {
+        let mut networks = serde_json::Map::new();
+        networks.insert(
+            network_name.to_string(),
+            json!({
+                "network_id": network_name,
+                "endpoint_id": util::new_id(),
+                "aliases": []
+            }),
+        );
+        let record: ContainerRecord = serde_json::from_value(json!({
+            "id": util::new_id(), "name": name, "created": OLD,
+            "config": {"Labels": {}},
+            "image": "", "image_id": "", "pull_ref": "", "machine": "",
+            "host_config": {}, "host_config_raw": {}, "networks": networks,
+            "path": "sh", "args": [], "restart_count": 0, "ports": [], "mounts": [],
+            "state": {
+                "status": status, "pid": 0, "exit_code": 0, "error": "",
+                "started_at": OLD, "finished_at": OLD, "oom_killed": false
+            }
+        }))
+        .unwrap();
+        engine.store.save_container(&record).unwrap();
+        engine
+            .containers
+            .write()
+            .insert(record.id.clone(), Container::from_record(record));
+    }
+
+    #[tokio::test]
+    async fn network_prune_keeps_recent_and_excluded_networks() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let old = network(&engine, "old-net", OLD, json!({"stage": "ci"})).await;
+        let recent = network(
+            &engine,
+            "recent-net",
+            &util::now_rfc3339(),
+            json!({"stage": "ci"}),
+        )
+        .await;
+        let pinned = network(
+            &engine,
+            "pinned-net",
+            OLD,
+            json!({"stage": "ci", "keep": ""}),
+        )
+        .await;
+        let other = network(&engine, "other-net", OLD, json!({"stage": "prod"})).await;
+
+        let filters = json!({
+            "until": {"24h": true},
+            "label": {"stage=ci": true},
+            "label!": {"keep": true}
+        });
+        let report = prune(&engine, "networks", filters, StatusCode::OK).await;
+        assert_eq!(report["NetworksDeleted"], json!(["old-net"]));
+        assert!(engine.networks.find(&old).is_none());
+        assert!(engine.networks.find(&recent).is_some());
+        assert!(engine.networks.find(&pinned).is_some());
+        assert!(engine.networks.find(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn network_prune_preserves_matching_builtin_and_in_use_networks() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let labels = json!({"stage": "ci"});
+        tag_builtin_network(&engine, "bridge", OLD, labels.clone());
+        let in_use_running = network(&engine, "in-use-running", OLD, labels.clone()).await;
+        let in_use_stopped = network(&engine, "in-use-stopped", OLD, labels.clone()).await;
+        let idle = network(&engine, "idle-net", OLD, labels).await;
+        attach_container(&engine, "running-box", "running", "in-use-running");
+        attach_container(&engine, "stopped-box", "exited", "in-use-stopped");
+
+        let report = prune(
+            &engine,
+            "networks",
+            json!({
+                "until": {"24h": true},
+                "label": {"stage=ci": true},
+                "label!": {"keep": true}
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(report["NetworksDeleted"], json!(["idle-net"]));
+        assert!(engine.networks.find(&idle).is_none());
+        assert!(engine.networks.find("bridge").is_some());
+        assert!(engine.networks.find(&in_use_running).is_some());
+        assert!(engine.networks.find(&in_use_stopped).is_some());
+    }
+
+    async fn check_network_prune_ambiguous_label(filters: serde_json::Value) {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let dual = network(
+            &engine,
+            "dual-net",
+            OLD,
+            json!({"keep": "true", "keep!": "true"}),
+        )
+        .await;
+        let literal = network(&engine, "literal-net", OLD, json!({"keep!": "true"})).await;
+        let other = network(&engine, "other-net", OLD, json!({})).await;
+        let report = prune(&engine, "networks", filters, StatusCode::OK).await;
+        assert_eq!(report["NetworksDeleted"], json!(["literal-net"]));
+        assert!(engine.networks.find(&dual).is_some());
+        assert!(engine.networks.find(&literal).is_none());
+        assert!(engine.networks.find(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn network_prune_keeps_protected_networks_with_list_labels() {
+        check_network_prune_ambiguous_label(json!({"label": ["keep!=true"]})).await;
+    }
+
+    #[tokio::test]
+    async fn network_prune_keeps_protected_networks_with_map_labels() {
+        check_network_prune_ambiguous_label(json!({"label": {"keep!=true": true}})).await;
+    }
+
+    #[tokio::test]
+    async fn network_prune_matches_literal_values_and_exclusions() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let old = network(&engine, "old-net", OLD, json!({"note": "a!=b"})).await;
+        let pinned = network(
+            &engine,
+            "pinned-net",
+            OLD,
+            json!({"note": "a!=b", "keep!": "true"}),
+        )
+        .await;
+        let other = network(&engine, "other-net", OLD, json!({"note": "x!=b"})).await;
+
+        let filters = json!({"label": ["note=a!=b"], "label!": ["keep!=true"]});
+        let report = prune(&engine, "networks", filters, StatusCode::OK).await;
+        assert_eq!(report["NetworksDeleted"], json!(["old-net"]));
+        assert!(engine.networks.find(&old).is_none());
+        assert!(engine.networks.find(&pinned).is_some());
+        assert!(engine.networks.find(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn network_prune_uses_daemon_local_time_for_until_without_a_timezone() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let zone = *chrono::Local::now().offset();
+        let cutoff = format!("2017-01-04T00:00:00{zone}");
+        let after = format!("2017-01-04T00:00:00.000000001{zone}");
+        let at = network(&engine, "at-net", &cutoff, json!({})).await;
+        let newer = network(&engine, "after-net", &after, json!({})).await;
+
+        let filters = json!({"until": {"2017-01-04T00:00:00": true}});
+        let report = prune(&engine, "networks", filters, StatusCode::OK).await;
+        assert_eq!(report["NetworksDeleted"], json!(["at-net"]));
+        assert!(engine.networks.find(&at).is_none());
+        assert!(engine.networks.find(&newer).is_some());
+    }
+
+    #[tokio::test]
+    async fn network_prune_refuses_invalid_and_duplicate_filters_with_400() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let old = network(&engine, "keep-me", OLD, json!({})).await;
+
+        for filters in [
+            json!({"name": {"web": true}}),
+            json!({"label": "stage=ci"}),
+            json!({"until": {"yesterday": true}}),
+        ] {
+            prune(&engine, "networks", filters, StatusCode::BAD_REQUEST).await;
+        }
+
+        let duplicate_url = reqwest::Url::parse_with_params(
+            "http://localhost/v1.51/networks/prune",
+            [
+                ("filters", r#"{"until":{"24h":true}}"#),
+                ("filters", r#"{"label":{"stage=ci":true}}"#),
+            ],
+        )
+        .unwrap();
+        let request = axum::http::Request::post(duplicate_url.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let response = router(engine.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_json_url = reqwest::Url::parse_with_params(
+            "http://localhost/v1.51/networks/prune",
+            [("filters", "{not-json")],
+        )
+        .unwrap();
+        let request = axum::http::Request::post(invalid_json_url.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let response = router(engine.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        assert!(engine.networks.find(&old).is_some());
     }
 }
