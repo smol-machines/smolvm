@@ -8400,7 +8400,7 @@ fn run_in_keepalive_container(
     let exec_pid_file = crun::ExecPidFile::new()?;
     // `_process_file` lives until the wait below has seen crun exit, then
     // removes the exec's process file (when it has one).
-    let (mut child, _process_file, namespace_exec) = if !unprivileged {
+    let (mut child, _process_file) = if !unprivileged {
         if let Some(mut command) = restored_container_exec_command(&cid, &launch)? {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             if stdin_data.is_some() {
@@ -8408,20 +8408,15 @@ fn run_in_keepalive_container(
             } else {
                 command.stdin(Stdio::null());
             }
-            (command.spawn()?, None, true)
+            // No pid file: this child is the command's own parent, so ending its
+            // tree ends the command.
+            (command.spawn()?, None)
         } else {
-            let (child, process_file) =
-                spawn_crun_foreground_exec(&cid, &launch, &exec_pid_file, stdin_data)?;
-            (child, process_file, false)
+            spawn_crun_foreground_exec(&cid, &launch, &exec_pid_file, stdin_data)?
         }
     } else {
-        let (child, process_file) =
-            spawn_crun_foreground_exec(&cid, &launch, &exec_pid_file, stdin_data)?;
-        (child, process_file, false)
+        spawn_crun_foreground_exec(&cid, &launch, &exec_pid_file, stdin_data)?
     };
-    if namespace_exec {
-        std::fs::write(exec_pid_file.path(), child.id().to_string())?;
-    }
     if let (Some(data), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
         let _ = stdin.write_all(data.as_bytes());
         // Drop closes the pipe → the command sees EOF.

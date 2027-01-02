@@ -447,6 +447,31 @@ test_exec_join_timeout_does_not_kill_main_container() {
     fi
 }
 
+# A command enters a branch's container through nsenter, not crun. A timeout there
+# must also end a process whose parent has already exited. Missing one was a race, so
+# it takes 20 rounds.
+test_exec_timeout_on_branch_leaves_nothing_running() (
+    local source="exec-timeout-$$" branch="exec-timeout-$$-branch" i code left
+    cleanup_exec_timeout() {
+        $SMOLVM machine delete --name "$branch" -f >/dev/null 2>&1 || true
+        $SMOLVM machine delete --name "$source" -f >/dev/null 2>&1 || true
+    }
+
+    $SMOLVM machine create --name "$source" --image alpine:3.20 --net || return 1
+    trap cleanup_exec_timeout EXIT
+    run_with_timeout 120 $SMOLVM machine start --name "$source" --branchable || return 1
+    run_with_timeout 60 $SMOLVM machine branch --from "$source" --name "$branch" || return 1
+
+    for ((i=0; i<20; i++)); do
+        code=0
+        run_with_timeout 30 $SMOLVM machine exec --name "$branch" --timeout 1s -- \
+            sh -c 'sleep 7001 & setsid sleep 7001 & (sleep 7001 &); (setsid sleep 7001 &); wait' >/dev/null || code=$?
+        [[ $code -eq 124 ]] || { echo "Timed-out exec returned $code"; return 1; }
+        left=$(run_with_timeout 30 $SMOLVM machine exec --name "$branch" -- sh -c 'ps -o args | grep -c "^sleep 7001" || true') || return 1
+        [[ "$left" == 0 ]] || { echo "$left processes outlived the timeout"; return 1; }
+    done
+)
+
 test_exec_join_documents_user_behavior() {
     # Document current crun exec user behavior for images with a non-root USER.
     # Some crun versions may run joined exec as root unless --user is explicit.
@@ -603,6 +628,7 @@ run_test "Exec-join: background process visible across execs" test_background_pr
 run_test "Exec-join: ephemeral run is namespace-isolated" test_ephemeral_run_is_isolated || true
 run_test "Exec-join: exec recovers after main container exits" test_exec_recovers_after_main_container_exits || true
 run_test "Exec-join: timeout does not kill main container (orphan documented)" test_exec_join_timeout_does_not_kill_main_container || true
+run_test "Exec-join: timeout on a branch leaves nothing running" test_exec_timeout_on_branch_leaves_nothing_running || true
 run_test "Exec-join: joined exec user behavior (crun exec runs as root)" test_exec_join_documents_user_behavior || true
 run_test "Exec: execs do not write the machine's disks" test_exec_does_not_write_disks || true
 
