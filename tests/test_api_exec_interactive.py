@@ -7,7 +7,7 @@ Run against a dedicated local serve:
 
 Creates one small machine (bare, or from IMAGE to cover image machines, which run
 the command in a container), checks the endpoint, and deletes the machine. With IMAGE
-it also opens terminals on a branch of the machine and on a restored copy of it. The
+it also checks sessions on a branch of the machine and on a restored copy of it. The
 WebSocket client is the few dozen lines of RFC 6455 this needs, so the test has no
 dependencies.
 
@@ -157,8 +157,14 @@ def receive_until(ws, text):
         data += message
 
 
-def check_terminals(base, machine):
-    """Ctrl-C reaches what each terminal runs, and a later terminal still answers."""
+def check_sessions(base, machine):
+    """Each command has a session of its own, with or without a terminal."""
+    # Without a terminal: `kill 0` ends the command (128 + SIGTERM), not the machine.
+    ws = session(base, machine, tty='false', cmd='/bin/sh',
+                 arg=['-c', "trap 'kill 0' EXIT; sleep 600 & echo done"])
+    stdout, stderr, code = transcript(ws)
+    assert (stdout, stderr, code) == (b'done\n', '', 143), (stdout, stderr, code)
+    # Ctrl-C reaches what each terminal runs, and a later terminal still answers.
     for _ in range(2):
         ws = session(base, machine, cmd='/bin/sh')
         ws.send_binary(b'echo go$((1+1)); sleep 600\n')
@@ -267,12 +273,14 @@ def main():
         finally:
             ws.close()
 
+        check_sessions(base, name)
+        print('PASS sessions', flush=True)
+
         if image:
-            check_terminals(base, name)
             status, result = call('POST', '/' + name + '/branches', {'name': name + '-branch'})
             assert status == 200, result
-            check_terminals(base, name + '-branch')
-            print('PASS terminals on a branch', flush=True)
+            check_sessions(base, name + '-branch')
+            print('PASS sessions on a branch', flush=True)
 
             request = urllib.request.Request(api + '/' + name + '/checkpoint', method='POST')
             with urllib.request.urlopen(request, timeout=300) as response:
@@ -281,8 +289,8 @@ def main():
             assert status == 200, result
             status, result = call('POST', '/' + name + '-restored/start')
             assert status == 200, result
-            check_terminals(base, name + '-restored')
-            print('PASS terminals on a restored machine', flush=True)
+            check_sessions(base, name + '-restored')
+            print('PASS sessions on a restored machine', flush=True)
     finally:
         if image:
             for suffix in ('-branch', '-restored'):

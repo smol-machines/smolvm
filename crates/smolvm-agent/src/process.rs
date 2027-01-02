@@ -141,8 +141,9 @@ fn parse_exec_as(args: &[String]) -> Result<ExecAs<'_>, String> {
     })
 }
 
-/// Entry point for `smolvm-agent exec-as`: make a terminal on stdin the
-/// command's own, set the credentials, then exec the command (searching `PATH`).
+/// Entry point for `smolvm-agent exec-as`: give the command its own session, with
+/// a terminal on stdin as its controlling one, set the credentials, then exec the
+/// command (searching `PATH`).
 /// Returns only on failure, with the shell's exit codes: 127 for a command that
 /// does not exist, 126 otherwise.
 #[cfg(target_os = "linux")]
@@ -162,14 +163,18 @@ pub fn run_exec_as() -> i32 {
             return 126;
         }
     };
-    // Claimed here and not before nsenter: in the terminal's session, nsenter
-    // would die of a Ctrl-C that the command itself handles.
+    // Its own session, as crun gives a command, so `kill 0` stops at the command
+    // and never reaches the agent. Started here and not before nsenter: in the
+    // terminal's session, nsenter would die of a Ctrl-C that the command handles.
     // SAFETY: isatty only inspects stdin.
-    if unsafe { libc::isatty(0) } == 1 {
-        if let Err(error) = crate::pty::slave_pre_exec(0)() {
-            eprintln!("smolvm: claim terminal: {error}");
-            return 126;
-        }
+    let session = if unsafe { libc::isatty(0) } == 1 {
+        crate::pty::slave_pre_exec(0)()
+    } else {
+        start_session()
+    };
+    if let Err(error) = session {
+        eprintln!("smolvm: start a session: {error}");
+        return 126;
     }
     let groups: Vec<libc::gid_t> = groups.into_iter().map(|g| g as libc::gid_t).collect();
     // SAFETY: plain credential syscalls on this single-threaded process; the
@@ -202,6 +207,18 @@ pub fn run_exec_as() -> i32 {
 #[cfg(not(target_os = "linux"))]
 pub fn run_exec_as() -> i32 {
     126
+}
+
+/// Give this process a session and process group of its own, so a signal it
+/// sends its group (`kill 0`) reaches only what it started. Without one it is in
+/// the agent's group, and the agent takes that signal as a shutdown. Only
+/// `setsid`, so it can run between fork and exec.
+pub(crate) fn start_session() -> std::io::Result<()> {
+    // SAFETY: setsid takes no pointers.
+    if unsafe { libc::setsid() } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Exit code used when a command is killed due to timeout.
