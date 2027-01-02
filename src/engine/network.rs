@@ -1385,12 +1385,12 @@ async fn remove(
 
 async fn prune(
     axum::extract::State(engine): S,
-    axum::extract::Query(q): Q,
+    axum::extract::Query(pairs): axum::extract::Query<Vec<(String, String)>>,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
-    let f = Filters::parse(q.get("filters").map(String::as_str)).map_err(ApiError::bad_request)?;
+    let f = super::api::prune_filters(&pairs, &["label", "label!", "until"])?;
     let mut deleted = Vec::new();
     for n in engine.networks.all() {
-        if n.builtin || !f.labels_match("label", &n.labels) || in_use(&engine, &n) {
+        if n.builtin || !f.admits_network(&n.created, &n.labels) || in_use(&engine, &n) {
             continue;
         }
         {
