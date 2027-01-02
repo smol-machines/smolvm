@@ -4180,8 +4180,8 @@ impl AgentManager {
     }
 
     fn verify_no_persisted_process(&self) -> Result<()> {
-        if let Some((pid, _)) = self.read_pid_file_with_start_time() {
-            refuse_live_launch_pid(pid)?;
+        if let Some((pid, start_time)) = self.read_pid_file_with_start_time() {
+            refuse_live_launch_pid(pid, start_time)?;
         }
         // The database can retain identity when a PID file is missing.
         if let Some(name) = self.name() {
@@ -4191,7 +4191,7 @@ impl AgentManager {
             super::state_probe::refuse_start_while_held(&db, name)?;
             if let Some(record) = db.get_vm(name)? {
                 if let Some(pid) = record.pid {
-                    refuse_live_launch_pid(pid)?;
+                    refuse_live_launch_pid(pid, record.pid_start_time)?;
                 }
             }
         }
@@ -6489,13 +6489,13 @@ fn owned_extra_disks(
         .collect()
 }
 
-fn refuse_live_launch_pid(pid: crate::process::Pid) -> Result<()> {
+fn refuse_live_launch_pid(pid: crate::process::Pid, start_time: Option<u64>) -> Result<()> {
     if let Some(held) = process::held_after_kill(pid) {
         // Its files and published ports stay open until the kernel lets it
         // go, and a write it had in flight can still land on the disks.
         return Err(Error::agent("start agent", held.start_refusal()));
     }
-    if process::is_alive(pid) {
+    if process::is_alive(pid) && !process::is_reused_pid(pid, start_time) {
         return Err(Error::agent(
             "start agent",
             format!("recorded VMM process {pid} is still alive; refusing a second launch on its disks; use machine start to recover an unreachable machine or stop it first"),
