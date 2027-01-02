@@ -56,8 +56,8 @@ pub fn normalize_image_ref(image: &str) -> String {
     let (ref_no_tag, tag, digest) = split_suffix(image);
 
     // 4. Detect registry: the first '/'-delimited component is a registry
-    //    hostname when it contains '.' or ':' (port).  Everything else is
-    //    an implicit docker.io reference.
+    //    hostname when it contains '.', ':' (port), or is "localhost".
+    //    Everything else is an implicit docker.io reference.
     let (registry, path) = split_registry(ref_no_tag);
 
     // 5. Single-component docker.io paths get the `library/` prefix.
@@ -120,7 +120,7 @@ pub fn image_repo(image: &str) -> &str {
 fn split_registry(image: &str) -> (&str, &str) {
     if let Some(slash) = image.find('/') {
         let prefix = &image[..slash];
-        if prefix.contains('.') || prefix.contains(':') {
+        if prefix.contains('.') || prefix.contains(':') || prefix == "localhost" {
             return (prefix, &image[slash + 1..]);
         }
     }
@@ -167,6 +167,23 @@ mod tests {
                 "normalize_image_ref({input:?})"
             );
         }
+    }
+
+    #[test]
+    fn test_normalize_localhost_registry() {
+        assert_eq!(
+            normalize_image_ref("localhost/myimage"),
+            "localhost/myimage:latest"
+        );
+        assert_eq!(
+            normalize_image_ref("localhost/org/myimage:v1"),
+            "localhost/org/myimage:v1"
+        );
+        // A repository literally named "localhost" under a user namespace stays on docker.io.
+        assert_eq!(
+            normalize_image_ref("myuser/localhost:v1"),
+            "docker.io/myuser/localhost:v1"
+        );
     }
 
     #[test]
